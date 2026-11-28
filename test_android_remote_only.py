@@ -189,9 +189,13 @@ def test_android_campaign_and_intents_are_sqlite_backed():
     # Serialize once for the durable commit and derive the observer's isolated
     # view from those exact bytes. A duplicate stringify in this hot path added
     # avoidable allocation on devices with a large historical intent archive.
-    assert "val durableSnapshot = array.toString()" in coordinator
+    assert "durableSnapshot: String = array.toString()" in coordinator
     assert "executionStore.writeState(intentsKey, durableSnapshot)" in coordinator
     assert "observationSink?.invoke(JSONArray(durableSnapshot))" in coordinator
+    # New-entry commits are revision-bound in the same SQLite database.
+    assert "executionStore.compareAndSwapState(intentsKey, journalSnapshot, durableSnapshot)" in coordinator
+    assert "state_revision INTEGER NOT NULL" in store
+    assert "override fun compareAndSwapState(" in store
     assert "SQLiteOpenHelper" in store
     assert "CREATE TABLE IF NOT EXISTS runtime_state" in store
     assert "db.transaction {" in store

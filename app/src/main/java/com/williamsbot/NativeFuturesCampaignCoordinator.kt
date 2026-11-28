@@ -4517,7 +4517,21 @@ internal class NativeFuturesCampaignCoordinator(
         williamsNewRiskSymbolBlocker(plan.symbol)?.let {
             return@synchronized safePreflightRejection(it)
         }
-        val currentIntents = intents()
+        var journalSnapshot = executionStore.readVersionedState(intentsKey)
+        val currentIntents = intents(journalSnapshot.value ?: "[]")
+        var quoteRiskJournalConflict = false
+        fun persistEntry() {
+            val durableSnapshot = currentIntents.toString()
+            val committed = executionStore.compareAndSwapState(intentsKey, journalSnapshot, durableSnapshot)
+            if (committed == null) {
+                quoteRiskJournalConflict = true
+                state = State.RECONCILE_REQUIRED
+                lastBlocker = "QUOTE_RISK_LEDGER_JOURNAL_CHANGED"
+                error(lastBlocker)
+            }
+            journalSnapshot = committed
+            runCatching { observationSink?.invoke(JSONArray(durableSnapshot)) }
+        }
         if(plan.strategyProfile==williamsTc2Profile && plan.signalType!="OPERATOR_FORCED_DIRECTION") {
             williamsTc2TerminalSignalBlocker(currentIntents,plan.signalId)?.let {
                 return@synchronized safePreflightRejection(it)
@@ -4844,14 +4858,13 @@ internal class NativeFuturesCampaignCoordinator(
             }
         }
         currentIntents.put(intent)
-        saveIntents(currentIntents)
+        persistEntry()
         state = State.ENTRY_PENDING
         lastBlocker = "pending_entry_submission_in_progress"
 
         val adapter = adapterFactory()
         var orderSubmissionAttempted = false
         var finalContextCheckStarted = false
-        var quoteRiskJournalConflict = false
         var tc2SourceReceipt: Tc2H1SourceReceipt? = null
         val receiptRequired = requireTc2SourceReceipt
         try {
@@ -4868,7 +4881,7 @@ internal class NativeFuturesCampaignCoordinator(
             }
             intent.put("confirmed_leverage", leverageConfirmation.getInt("leverage"))
                 .put("leverage_confirmed_at_ms", clock())
-            saveIntents(currentIntents)
+            persistEntry()
             finalContextCheckStarted = true
             check(entryTimePolicyProvider().allows(clock())) { "ENTRY_TIME_POLICY_BLOCKED_BEFORE_SUBMISSION" }
             if(requireM15FractalForAutomatedEntries && !isReversal && !isAddition && plan.signalType!="OPERATOR_FORCED_DIRECTION") {
@@ -4897,7 +4910,7 @@ internal class NativeFuturesCampaignCoordinator(
                 receipt.blocker(plan)?.let { error(it) }
                 tc2SourceReceipt=receipt
                 intent.put("tc2_source_receipt",receipt.toJson())
-                saveIntents(currentIntents)
+                persistEntry()
             }
             if(isReversal) checkBookReversalDoor(plan,currentIntents,adapter,true)?.let { error(it) }
             if(isAddition && plan.strategyProfile in williamsExecutionProfiles) {
@@ -4931,14 +4944,13 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("quantity", plan.quantity).put("price", plan.entryPrice).put("leverage", plan.leverage),
                 marginLiabilities, (System.nanoTime() - marginStartedNs) / 1_000_000L)
             intent.put("half_margin_proof", marginProof)
-            saveIntents(currentIntents)
+            persistEntry()
             check(marginProof.getBoolean("allowed")) { marginProof.getString("blocker") }
             val riskEquity=minOf(marginFirst.equity,marginSecond.equity).toDouble()
             futuresQuoteRiskTransportBlocker(currentIntents,plan.clientId,riskEquity)?.let { error(it) }
             intent.put("quote_risk_equity_usdt",riskEquity)
                 .put("quote_risk_verified_at_ms",clock())
-            val riskJournalSnapshot=currentIntents.toString()
-            saveIntents(currentIntents,riskJournalSnapshot)
+            persistEntry()
             adapter.halfMarginTransportFence = { params ->
                 if(receiptRequired) {
                     val receipt=tc2SourceReceipt ?: error("TC2_CANONICAL_ADMISSION:RECEIPT_REQUIRED")
@@ -4963,12 +4975,12 @@ internal class NativeFuturesCampaignCoordinator(
                 }
                 // The same durable journal and signed equity basis are checked
                 // again after any rate/clock wait, before exposure mutation.
-                // Compare exact committed bytes, not a parsed and reserialized JSON object:
-                // JSONObject may reorder fields or normalize number representations.
-                val durableRiskRaw=executionStore.readState(intentsKey)
-                quoteRiskJournalConflict = durableRiskRaw != riskJournalSnapshot
+                // The SQLite revision prevents stale writes and identical-byte ABA.
+                // Compare the committed snapshot, never reserialized JSON.
+                val durableRisk=executionStore.readVersionedState(intentsKey)
+                quoteRiskJournalConflict = durableRisk != journalSnapshot
                 check(!quoteRiskJournalConflict) { "QUOTE_RISK_LEDGER_JOURNAL_CHANGED" }
-                val durableRiskRows=JSONArray(checkNotNull(durableRiskRaw))
+                val durableRiskRows=JSONArray(checkNotNull(durableRisk.value))
                 futuresQuoteRiskTransportBlocker(durableRiskRows,plan.clientId,riskEquity)?.let { error(it) }
                 // The margin GETs (and a rate/clock wait) must not extend the
                 // lifetime of the earlier source/time admission.
@@ -5033,7 +5045,7 @@ internal class NativeFuturesCampaignCoordinator(
                 .put("exchange_order_id", result.optString("orderId", result.optString("algoId", "")))
                 .put("submitted_at_ms", clock())
                 .put("executed_qty",result.optString("executedQty","0"))
-            saveIntents(currentIntents)
+            persistEntry()
             lastBlocker = "entry pending exchange fill and confirmed protective stop"
             JSONObject()
                 .put("accepted", true)
@@ -5052,15 +5064,16 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("all_in_risk_pct", riskCheck.estimatedAllInRiskPct)
                     .put("initial_margin_usdt", riskCheck.initialMarginUsdt))
         } catch (failure: Exception) {
-            if (quoteRiskJournalConflict && failure is FuturesExposureNotSubmittedException) {
-                // Preserve the newer durable journal. Never overwrite another writer or
-                // release its reservations from a stale in-memory entry attempt.
+            if (quoteRiskJournalConflict) {
+                // Preserve newer state even if the exchange already accepted our POST.
+                // A failed post-POST CAS is ambiguous, not a proven rejection or a retry.
+                val mayHaveSent = orderSubmissionAttempted && failure !is FuturesExposureNotSubmittedException
                 state = State.RECONCILE_REQUIRED
                 lastBlocker = "QUOTE_RISK_LEDGER_JOURNAL_CHANGED"
                 return@synchronized JSONObject().put("accepted",false)
-                    .put("safe_rejection",true).put("mutation_attempted",true)
-                    .put("order_mutation_attempted",false).put("state",state.name)
-                    .put("blocker",lastBlocker).put("error",lastBlocker)
+                    .put("safe_rejection",!mayHaveSent).put("mutation_attempted",true)
+                    .put("order_mutation_attempted",mayHaveSent).put("outcome_unknown",mayHaveSent)
+                    .put("state",state.name).put("blocker",lastBlocker).put("error",lastBlocker)
             }
             if (!orderSubmissionAttempted || failure is FuturesExposureNotSubmittedException) {
                 // Account configuration can fail or time out, but no entry was
@@ -5070,7 +5083,7 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("entry_submission_attempted",false).put("executed_qty","0")
                     .put("campaign_status", "CLOSED_OR_STOPPED")
                     .put("error", failure.message ?: failure.javaClass.simpleName)
-                saveIntents(currentIntents)
+                persistEntry()
                 state = State.RECONCILE_REQUIRED
                 lastBlocker = if(finalContextCheckStarted) "FUTURES_ENTRY_CONTEXT_REJECTED: "+safeDiagnosticText(intent.optString("error"))
                     else "futures_account_configuration_failed_before_order"
@@ -5084,7 +5097,7 @@ internal class NativeFuturesCampaignCoordinator(
                 .put("campaign_status", "ENTRY_PENDING")
                 .put("error", failure.message ?: failure.javaClass.simpleName)
                 .put("failed_at_ms", clock())
-            saveIntents(currentIntents)
+            persistEntry()
             state = State.RECONCILE_REQUIRED
             lastBlocker = "ambiguous_entry_submission_reconcile_before_any_retry"
             JSONObject()
@@ -7032,8 +7045,7 @@ internal class NativeFuturesCampaignCoordinator(
         ("W2PS_" + symbol + "_" + entryClientId.takeLast(10))
             .take(36)
 
-    private fun intents(): JSONArray {
-        val raw = executionStore.readState(intentsKey) ?: "[]"
+    private fun intents(raw: String = executionStore.readState(intentsKey) ?: "[]"): JSONArray {
         return try {
             JSONArray(raw)
         } catch (failure: Exception) {

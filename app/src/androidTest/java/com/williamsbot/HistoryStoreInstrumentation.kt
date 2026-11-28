@@ -19,12 +19,47 @@ class HistoryStoreInstrumentation : Instrumentation() {
         val result=Bundle()
         try {
             exerciseHistory()
+            exerciseExecutionRevision()
             result.putString("history_result","HISTORY_SQLITE_PASS")
             result.putString("stream","\nHISTORY_SQLITE_PASS\n")
             finish(Activity.RESULT_OK,result)
         } catch(failure:Throwable) {
             result.putString("stream","\nHISTORY_SQLITE_FAIL: "+failure.stackTraceToString()+"\n")
             finish(Activity.RESULT_CANCELED,result)
+        }
+    }
+
+    private fun exerciseExecutionRevision() {
+        val app = targetContext
+        val name = "williams_execution_revision_instrumentation.db"
+        val key = "futures_campaign_intents_v2"
+        app.deleteDatabase(name)
+        try {
+            // Actual v2 schema with an existing intent journal, then upgrade in place.
+            app.openOrCreateDatabase(name, 0, null).use { db ->
+                db.execSQL("CREATE TABLE runtime_state(state_key TEXT PRIMARY KEY NOT NULL,state_value TEXT NOT NULL,updated_at_ms INTEGER NOT NULL)")
+                db.execSQL("INSERT INTO runtime_state VALUES(?,?,?)", arrayOf(key,"[]",1L))
+                db.version = 2
+            }
+            FuturesExecutionStore(app,name).use { first ->
+                val base = first.readVersionedState(key)
+                check(base.value == "[]" && base.revision == 1L)
+                FuturesExecutionStore(app,name).use { second ->
+                    check(second.compareAndSwapState(key,base,"[]")?.revision == 2L)
+                    check(first.compareAndSwapState(key,base,"[]") == null)
+                    val current = first.readVersionedState(key)
+                    check(current.value == "[]" && current.revision == 2L)
+                    // Invalid intent projection must roll back both bytes and revision.
+                    check(first.compareAndSwapState(key,current,"not-json") == null)
+                    check(second.readVersionedState(key) == current)
+                    check(first.compareAndSwapState(key,current,"[]")?.revision == 3L)
+                }
+            }
+            FuturesExecutionStore(app,name).use { restarted ->
+                check(restarted.readVersionedState(key) == FuturesStateSnapshot("[]",3L))
+            }
+        } finally {
+            app.deleteDatabase(name)
         }
     }
 

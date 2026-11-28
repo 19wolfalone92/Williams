@@ -567,6 +567,29 @@ class NativeFuturesCoordinatorLifecycleTest {
         }
     }
 
+    @Test fun quoteRiskIdenticalBytesAbaAtTransportRejectsWithoutOrder() {
+        for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val journal=Journal()
+            val exchange=Exchange(direction)
+            val key="futures_campaign_intents_v2"
+            val coordinator=NativeFuturesCampaignCoordinator(journal) {
+                BinanceUsdMFuturesTestnetAdapter("key","secret",exchange.client,
+                    beforeExposureTransport={
+                        val raw=checkNotNull(journal.readState(key))
+                        val changed=JSONArray(raw)
+                        changed.getJSONObject(0).put("risk_quote_usdt",9999.0)
+                        check(journal.writeState(key,changed.toString()))
+                        check(journal.writeState(key,raw))
+                    })
+            }
+            assertTrue(coordinator.reconcile().getBoolean("ok"))
+            val result=coordinator.submitPendingEntry(plan(direction))
+            assertFalse(result.toString(),result.getBoolean("accepted"))
+            assertTrue(result.toString(),result.optString("error").contains("QUOTE_RISK_LEDGER_JOURNAL_CHANGED"))
+            assertEquals(0,exchange.posts("/fapi/v1/algoOrder")+exchange.posts("/fapi/v1/order"))
+        }
+    }
+
     @Test fun acceptedEntryPersistsAccountWideProofBeforeTransport() {
         val journal = Journal()
         val exchange = Exchange(NativeFuturesCampaignCoordinator.Direction.LONG)
@@ -826,14 +849,24 @@ class NativeFuturesCoordinatorLifecycleTest {
     }
     private class Journal : FuturesCampaignStateStore {
         private val values = mutableMapOf<String, String>()
+        private val revisions = mutableMapOf<String, Long>()
         var rejectWrites = false
         var rejectDecisionWrites = false
         var intentsWriteCount = 0
         var afterWrite: ((String, String) -> Unit)? = null
         @Synchronized override fun readState(key: String): String? = values[key]
+        @Synchronized override fun readVersionedState(key: String) =
+            FuturesStateSnapshot(values[key], revisions[key] ?: 0L)
+        @Synchronized override fun compareAndSwapState(key: String, expected: FuturesStateSnapshot, value: String): FuturesStateSnapshot? {
+            if (readVersionedState(key) != expected) return null
+            val next = checkNotNull(expected.revision) + 1L
+            if (!writeState(key,value)) return null
+            return FuturesStateSnapshot(value,next)
+        }
         @Synchronized override fun writeState(key: String, value: String): Boolean {
             if (rejectWrites || rejectDecisionWrites && key.startsWith("decision_execution_")) return false
             values[key] = value
+            revisions[key] = (revisions[key] ?: 0L) + 1L
             if (key == "futures_campaign_intents_v2") intentsWriteCount++
             afterWrite?.invoke(key, value)
             return true
