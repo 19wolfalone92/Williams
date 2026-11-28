@@ -364,6 +364,7 @@ class Database:
         if not self._transaction_active:
             self.conn.commit()
 
+    @_db_locked
     def prepare_campaign_intent(self, intent, campaign, *, trigger_price):
         """Persist the exact new-risk intent in the already-open reservation transaction.
 
