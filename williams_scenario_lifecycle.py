@@ -14,7 +14,8 @@ class LevelEvent:
 
 
 def evaluate_level_event(side, trigger, signal_closed_at, scope_started_at, mark,
-                         history, now, expires_at, frame_ms=3_600_000, invalidation=None):
+                         history, now, expires_at, frame_ms=3_600_000, invalidation=None,
+                         invalidate_before_trigger=True):
     if (side not in {"LONG", "SHORT"} or not isfinite(trigger) or trigger <= 0
             or not isfinite(mark) or mark <= 0 or scope_started_at <= 0
             or not scope_started_at < signal_closed_at <= now
@@ -38,12 +39,12 @@ def evaluate_level_event(side, trigger, signal_closed_at, scope_started_at, mark
         known = b.t+frame_ms
         if hit_trigger(b.o):
             return LevelEvent("TRIGGERED", known, "CLOSED_BAR_OPEN")
-        if hit_invalid(b.o):
+        if invalidate_before_trigger and hit_invalid(b.o):
             return LevelEvent("INVALIDATED", known, "CLOSED_BAR_OPEN")
         crossed, broken = hit_trigger(b.h if long else b.l), hit_invalid(b.l if long else b.h)
         if crossed and broken:
             return LevelEvent("AMBIGUOUS", known, "BOTH_BOUNDARIES_IN_ONE_BAR")
-        if broken:
+        if invalidate_before_trigger and broken:
             return LevelEvent("INVALIDATED", known, "CLOSED_BAR_BOUNDARY")
         if crossed:
             return LevelEvent("TRIGGERED", known, "CLOSED_BAR_EXTREME")
@@ -52,7 +53,7 @@ def evaluate_level_event(side, trigger, signal_closed_at, scope_started_at, mark
         return LevelEvent("UNVERIFIED", basis="CLOSED_HISTORY_NOT_PROVEN")
     if expires_at > 0 and now >= expires_at:
         return LevelEvent("EXPIRED")
-    if hit_invalid(mark):
+    if invalidate_before_trigger and hit_invalid(mark):
         return LevelEvent("INVALIDATED", now, "LIVE_MARK")
     if hit_trigger(mark):
         return LevelEvent("TRIGGERED", now, "LIVE_MARK")
@@ -104,7 +105,7 @@ def assess_scenario_opposition(direction, started_at, signals, bars, mark, now, 
         else "H1_OPPOSITION_HISTORY_UNVERIFIED" if uncertain else None)
     return {"opposition":opposition,"uncertain":uncertain,"blocker":blocker}
 
-def pending_tc2_level_event(side, signal_at, trigger, invalidation, contract, history, now):
+def pending_tc2_level_event(side, signal_at, trigger, invalidation, contract, history, now, family=""):
     """Objective lifecycle of an already resting TC2 STOP, not an admission.
 
     A scanner omission, a missing prefix or a stale history is not cancellation
@@ -119,8 +120,12 @@ def pending_tc2_level_event(side, signal_at, trigger, invalidation, contract, hi
             or any(b.t-a.t != frame for a,b in zip(history, history[1:]))
             or not 0 <= now-(history[-1].t+frame) < frame):
         return LevelEvent("UNVERIFIED", basis="PENDING_CLOSED_H1_HISTORY_UNVERIFIED")
+    # TC2 ch.11 p.139: a planned WM3 position stop is not a pre-fill
+    # invalidation. Retain geometry validation and dual-touch ambiguity.
+    wm3 = family in {"FRACTAL", "SHORT_FRACTAL", "LONG_FRACTAL"}
     return evaluate_level_event(side, trigger, signal_at+frame, signal_at,
-                                contract, history, now, 2**63-1, frame, invalidation)
+                                contract, history, now, 2**63-1, frame, invalidation,
+                                invalidate_before_trigger=not wm3)
 
 
 def pending_tc2_cancel_reason(event, family, side, trigger, activation_teeth):

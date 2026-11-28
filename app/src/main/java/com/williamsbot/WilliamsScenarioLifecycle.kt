@@ -15,7 +15,8 @@ internal data class WilliamsLevelEvent(
 internal fun evaluateWilliamsLevelEvent(
     side:String, trigger:Double, signalClosedAt:Long, scopeStartedAt:Long,
     mark:Double, history:List<WilliamsWaveBar>, now:Long, expiresAt:Long,
-    frameMs:Long=3_600_000L, invalidation:Double?=null
+    frameMs:Long=3_600_000L, invalidation:Double?=null,
+    invalidateBeforeTrigger:Boolean=true
 ):WilliamsLevelEvent {
     fun event(state:String,at:Long=0L,basis:String="NONE")=WilliamsLevelEvent(state,at,basis)
     if(side !in listOf("LONG","SHORT") || !trigger.isFinite() || trigger<=0 ||
@@ -40,17 +41,17 @@ internal fun evaluateWilliamsLevelEvent(
             return event("UNVERIFIED",basis="CLOSED_HISTORY_NOT_PROVEN")
         val known=b.t+frameMs
         if(hitTrigger(b.o)) return event("TRIGGERED",known,"CLOSED_BAR_OPEN")
-        if(hitInvalid(b.o)) return event("INVALIDATED",known,"CLOSED_BAR_OPEN")
+        if(invalidateBeforeTrigger && hitInvalid(b.o)) return event("INVALIDATED",known,"CLOSED_BAR_OPEN")
         val crossed=hitTrigger(if(long) b.h else b.l)
         val broken=hitInvalid(if(long) b.l else b.h)
         if(crossed && broken) return event("AMBIGUOUS",known,"BOTH_BOUNDARIES_IN_ONE_BAR")
-        if(broken) return event("INVALIDATED",known,"CLOSED_BAR_BOUNDARY")
+        if(invalidateBeforeTrigger && broken) return event("INVALIDATED",known,"CLOSED_BAR_BOUNDARY")
         if(crossed) return event("TRIGGERED",known,"CLOSED_BAR_EXTREME")
         expected=known
     }
     if(expected<=horizon-frameMs) return event("UNVERIFIED",basis="CLOSED_HISTORY_NOT_PROVEN")
     if(expiresAt>0L && now>=expiresAt) return event("EXPIRED")
-    if(hitInvalid(mark)) return event("INVALIDATED",now,"LIVE_MARK")
+    if(invalidateBeforeTrigger && hitInvalid(mark)) return event("INVALIDATED",now,"LIVE_MARK")
     if(hitTrigger(mark)) return event("TRIGGERED",now,"LIVE_MARK")
     return event("WAITING")
 }
@@ -114,7 +115,8 @@ internal fun assessWilliamsScenarioOpposition(
 /** Same objective resting TC2 STOP lifecycle as Python. Age/technical
  * freshness and exchange status remain independent of strategy cancellation. */
 internal fun pendingTc2LevelEvent(direction:String,signalAt:Long,trigger:Double,
-    invalidation:Double,contract:Double,history:List<WilliamsWaveBar>,now:Long):WilliamsLevelEvent {
+    invalidation:Double,contract:Double,history:List<WilliamsWaveBar>,now:Long,
+    family:String=""):WilliamsLevelEvent {
     val frame=WILLIAMS_H1_MS
     if(signalAt<=0 || signalAt%frame!=0L || history.size<45 ||
         history.any { b -> b.t<=0 || b.t%frame!=0L || b.t+frame>now ||
@@ -123,8 +125,12 @@ internal fun pendingTc2LevelEvent(direction:String,signalAt:Long,trigger:Double,
         history.zipWithNext().any { (x,y) -> y.t-x.t!=frame } ||
         now-(history.last().t+frame) !in 0 until frame)
         return WilliamsLevelEvent("UNVERIFIED",basis="PENDING_CLOSED_H1_HISTORY_UNVERIFIED")
+    // Unfilled WM3: a protective-only touch cannot consume the signal.
+    // Still validate STOP geometry, preserve same-bar ambiguity, and never
+    // equate an observed trigger to a signed fill.
+    val wm3=family.removePrefix("SHORT_").removePrefix("LONG_")=="FRACTAL"
     return evaluateWilliamsLevelEvent(direction,trigger,signalAt+frame,signalAt,contract,
-        history,now,Long.MAX_VALUE,frame,invalidation)
+        history,now,Long.MAX_VALUE,frame,invalidation,invalidateBeforeTrigger=!wm3)
 }
 
 internal fun pendingTc2CancelReason(event:WilliamsLevelEvent,family:String,direction:String,

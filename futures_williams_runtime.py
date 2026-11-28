@@ -3634,7 +3634,11 @@ class FuturesWilliamsRuntime:
                         direction="LONG" if campaign.side=="BUY" else "SHORT"
                         trigger=float((signal_payload or {}).get("trigger_price",0) or 0)
                         stop=float((signal_payload or {}).get("protective_reference",0) or 0)
-                        event=pending_tc2_level_event(direction,signal_at_ms,trigger,stop,contract,bars,observed_now)
+                        # Only an initial, unfilled WM3 entry has a planned (not active) STOP.
+                        # Additions to an existing position keep the previous protection policy.
+                        event=pending_tc2_level_event(direction,signal_at_ms,trigger,stop,contract,bars,observed_now,
+                            family=family if (signal_payload or {}).get("role")=="ENTRY"
+                                and campaign.position_qty==0 else "")
                         teeth=float("nan")
                         if family=="FRACTAL" and event.state=="WAITING":
                             indicators=calculate_indicators(closed,canonical_indicator_config_from_env())

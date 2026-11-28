@@ -37,8 +37,8 @@ internal fun latestConfirmedTc2FractalId(
  * Retire a confirmed-cancel re-anchor fence only when market structure proves
  * that its exact replacement is no longer actionable. TC2 signals have no
  * arbitrary wall-clock expiry: an unknown or incomplete history keeps the
- * fence in place, while a newer confirmed WM3, structural invalidation, or
- * already-consumed trigger retires it immediately.
+ * fence in place; a newer confirmed WM3 or an already-consumed trigger
+ * retires it. A planned position STOP touch alone does not retire WM3.
  */
 internal fun tc2ReanchorTargetRetirementReason(
     direction:String,
@@ -60,10 +60,8 @@ internal fun tc2ReanchorTargetRetirementReason(
         !validWilliamsEditionBars(closedH1Bars) ||
         closedH1Bars.firstOrNull()?.t?.let { it<=signalAt+WILLIAMS_H1_MS }!=true)
         return null
-    val parent=WilliamsH1Parent(signalId,direction,signalAt,trigger,protective,Long.MAX_VALUE)
-    val invalidation=williamsH1ParentInvalidation(parent,closedH1Bars,closedH1Bars.last().c,now)
-    if(invalidation=="H1_PARENT_STRUCTURAL_INVALIDATION")
-        return "REANCHOR_TARGET_STRUCTURALLY_INVALIDATED"
+    // TC2 ch.11 p.139: keep this exact replacement target until a newer
+    // confirmed WM3 or a proven trigger. Do not resurrect a previously filled ID.
     if(williamsBookH1TriggerConsumed(direction,signalAt,trigger,now,closedH1Bars))
         return "REANCHOR_TARGET_TRIGGER_ALREADY_CONSUMED"
     return null
@@ -142,7 +140,7 @@ internal fun tc2ReanchorMarketBlocker(
             oldTrigger,now,closed,recent)!=null)
         return "REANCHOR_OLD_ORDER_TRIGGER_OR_HISTORY_UNVERIFIED"
     val parent=WilliamsH1Parent(replacement.optString("signal_id"),direction,at,trigger,stop,Long.MAX_VALUE)
-    williamsH1ParentInvalidation(parent,closed,contract,now)?.let { return it }
+    williamsH1ParentInvalidation(parent,closed,contract,now,protectiveBoundaryActive=false)?.let { return it }
     williamsBookH1ObservedBreakoutBlocker(direction,at,trigger,now,closed,recent)?.let { return it }
     return williamsBookFractalTeethBlocker(replacement.optString("type"),direction,trigger,
         williamsBookH1ActivationTeeth(closed,now),tick)

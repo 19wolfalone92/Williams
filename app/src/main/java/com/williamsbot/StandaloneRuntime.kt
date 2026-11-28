@@ -2033,6 +2033,8 @@ private class NativeEngine(
     @Volatile private var lastScanDailyRiskCheckAtMs = 0L
     @Volatile private var lastScanDailyRiskCheckAllowed = false
     @Volatile private var lastNativeManagementAttemptMs = 0L
+    @Volatile private var nativeManagementPostReconcile = false
+    @Volatile private var lastProtectionSupervisorAttemptMs = 0L
     @Volatile private var lastProtectedRiskCapManagementAtMs = 0L
     @Volatile private var lastExternalStopManagementAtMs = 0L
     private val deepWatchTopN = 10
@@ -2061,6 +2063,11 @@ private class NativeEngine(
     @Volatile
     private var lastScanAt = 0L
 
+    private val protectionSupervisor=FuturesProtectionSupervisor(
+        active={ generation -> running && generation==runtimeGeneration },
+        tick={ generation -> protectionSupervisorTick(generation) },
+        failure={ failure -> lastError="PROTECTION_SUPERVISOR: "+safeDiagnosticText(failure.message.orEmpty()) }
+    )
     @Volatile private var worker: Thread? = null
     @Volatile private var lastWorkerLoopElapsedMs=0L
     // Once per generation. A stalled old worker must terminate before recovery
@@ -3312,21 +3319,7 @@ private class NativeEngine(
                             scannerState = "WAITING_FOR_HISTORY"
                             scannerError = historyLastError ?: "Waiting for the first closed H1 working set"
                         }
-                        // Never initiate account-wide reconciliation INSIDE an H1 scan:
-                        // the old scanner raced its own signed safety audit and finished
-                        // READY_BLOCKED on every pass. Manage exposure independently,
-                        // after read-only discovery gets priority. User-stream event
-                        // reconciliation remains independent and immediate.
-                        if (!nativeManagementRunning &&
-                            shouldScheduleIndependentFuturesMonitor(
-                                nowMs = System.currentTimeMillis(),
-                                lastSuccessfulMs = lastRestReconcileMs,
-                                lastAttemptMs = lastNativeManagementAttemptMs,
-                                coordinatorState = futuresCampaignCoordinator.state.name,
-                                scanning = scanning,
-                                reconciliationActive = futuresReconciliationRunning || futuresStreamReconcileRunning,
-                                safetyLatchUnresolved = reconcileRequired
-                            )) scheduleNativePositionManagement()
+                        // Protection scheduling is owned by the independent P0 lane.
                     } catch (x: Exception) {
                         lastError = x.javaClass.simpleName + ": " + (x.message ?: "")
                     }
@@ -3336,6 +3329,7 @@ private class NativeEngine(
                 if (running && generation == runtimeGeneration) {
                     lastWorkerLoopElapsedMs=0L
                     running = false
+                    protectionSupervisor.stop()
                     scannerState = "FAILED"
                     scannerError = "Runtime worker exited unexpectedly"
                     lastError = "Runtime worker exited unexpectedly; scheduling safe recovery"
@@ -3348,6 +3342,8 @@ private class NativeEngine(
             name = "williams-futures-native-engine"
             start()
         }
+        lastProtectionSupervisorAttemptMs=0L
+        protectionSupervisor.start(generation)
         // A newly started monitoring worker proves the Android runtime can
         // initialize again. Execution gates remain separate and fail-closed.
         RuntimeServiceState.refreshLease?.invoke()
@@ -3441,6 +3437,7 @@ private class NativeEngine(
         }
         ++runtimeGeneration
         running = false
+        protectionSupervisor.stop()
         deviceWaveReplayTask?.cancel(false)
         deviceWaveReplayState="STOPPED"
         paused = false
@@ -5692,8 +5689,15 @@ private class NativeEngine(
         purpose: String,
         allowStopped: Boolean = false,
         allowKillLatched: Boolean = false,
-        waitForDoorMs: Long = 50_000L
+        waitForDoorMs: Long = 50_000L,
+        expectedRuntimeGeneration:Long?=null
     ): JSONObject {
+        fun currentGeneration()=expectedRuntimeGeneration==null ||
+            (running && expectedRuntimeGeneration==runtimeGeneration)
+        fun obsolete()=JSONObject().put("ok",false).put("safe_rejection",true)
+            .put("mutation_attempted",false).put("stale_generation",true)
+            .put("blocker","PROTECTION_SUPERVISOR_GENERATION_CHANGED")
+        if(!currentGeneration()) return obsolete()
         // Bound lock acquisition so a stalled account-wide reconciliation cannot strand
         // queued private-stream work indefinitely. Unknown exchange state remains blocked.
         val waitStartedAtMs = System.currentTimeMillis()
@@ -5722,6 +5726,7 @@ private class NativeEngine(
                 .put("blocker", "exchange_reconciliation_in_progress")
         }
         if (!lockAcquired) {
+            if(!currentGeneration()) return obsolete()
             val baseReason = if (Thread.currentThread().isInterrupted) {
                 "Futures reconciliation ($purpose) was interrupted while waiting for the account-wide reconciliation lock"
             } else {
@@ -5751,6 +5756,7 @@ private class NativeEngine(
         lastReconciliationResult = "RUNNING"
         lastReconciliationLockWaitFailure = null
         try {
+            if(!currentGeneration()) return obsolete()
             // The Door may reject before invoking the lambda (e.g. reservation timeout,
             // interrupted wait, or failed durable lease). Record that concrete blocker in
             // the coordinator; otherwise its previous "exchange_reconciliation_in_progress"
@@ -5765,9 +5771,10 @@ private class NativeEngine(
                     allowReconcileRequired = true,
                     waitForDoorMs = waitForDoorMs
                 ) {
-                    futuresCampaignCoordinator.reconcile()
+                    if(!currentGeneration()) obsolete() else futuresCampaignCoordinator.reconcile()
                 }
             } catch (failure: Exception) {
+                if(!currentGeneration()) return obsolete()
                 val reason = "Execution Door prevented Futures reconciliation ($purpose): " +
                     (failure.message ?: failure.javaClass.simpleName)
                 val blocked = futuresCampaignCoordinator.recordReconciliationBlocker(reason)
@@ -5777,9 +5784,11 @@ private class NativeEngine(
             // The reconciliation Door has been released. Each verified safety
             // exit gets its own durable Door and stable id; the original blocked
             // result remains blocked until a subsequent fresh snapshot is safe.
+            if(result.optBoolean("stale_generation") || !currentGeneration()) return result
             val requiredExits = result.optJSONArray("required_safety_exits") ?: JSONArray()
             val safetyExitResults = JSONArray()
             for (index in 0 until requiredExits.length()) {
+                if(!currentGeneration()) return result
                 val request = requiredExits.getJSONObject(index)
                 val outcome = runCatching {
                     val unprotected = request.optString("reason") == "UNPROTECTED_POSITION_GUARD"
@@ -5788,7 +5797,8 @@ private class NativeEngine(
                         allowPaused = true, allowStopped = true, allowKillLatched = true,
                         allowReconcileRequired = true, waitForDoorMs = waitForDoorMs
                     ) {
-                        if(unprotected) futuresCampaignCoordinator.executeRequiredUnprotectedSafetyExit(request)
+                        if(!currentGeneration()) obsolete()
+                        else if(unprotected) futuresCampaignCoordinator.executeRequiredUnprotectedSafetyExit(request)
                         else futuresCampaignCoordinator.executeRequiredSafetyExit(request)
                     }
                 }.getOrElse { JSONObject().put("ok", false).put("blocker", it.message ?: it.javaClass.simpleName) }
@@ -5846,6 +5856,7 @@ private class NativeEngine(
             // a periodic management tick can be coalesced behind a continuous
             // private-stream reconciliation and never reach its failure branch.
             // Neither the reconciliation result nor entry authority is relaxed.
+            if(!currentGeneration()) return result
             runOperatorStopSupervisionIfDue()
             // Diagnostics 24: maintenance reconciliation repeats every ~6-7s.
             // Clearing the read-only signed position cache on EVERY result
@@ -6845,6 +6856,7 @@ private class NativeEngine(
             // this fallback. A slow protected-state reconciliation no longer
             // immediately self-repeats solely because its first GET was >3s ago.
             // Signed risk-admission freshness still starts at the first GET.
+            nativeManagementPostReconcile=true
             runCatching { journalClosedNativeFuturesTrades() }
             return true
         }
@@ -6874,6 +6886,7 @@ private class NativeEngine(
             reconcileRequired = true
             persistSafetyFlag("reconcile_required", true)
             stateMachine.force(TradingState.RECONCILE_REQUIRED, scannerError ?: "Futures reconciliation failed")
+            nativeManagementPostReconcile=true
             val riskManagementNowMs = System.currentTimeMillis()
             val riskManagementLastMs = lastProtectedRiskCapManagementAtMs
             if (reconciliation.optBoolean("protected_over_cap_management_allowed", false) &&
@@ -7008,6 +7021,7 @@ private class NativeEngine(
                 }
             }
         }
+        nativeManagementPostReconcile=true
         runCatching { journalClosedNativeFuturesTrades() }
             .onFailure { lastError = "Futures trade audit backfill failed: " + (it.message ?: it.javaClass.simpleName) }
         val positions = futuresCampaignCoordinator.positionsSnapshot()
@@ -7104,7 +7118,9 @@ private class NativeEngine(
                             val waveBars=closed.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) }
                             val direction=pending.optString("direction")
                             val event=pendingTc2LevelEvent(direction,signalAt,price,stop,
-                                futuresMarketData.price(symbol),waveBars,now)
+                                futuresMarketData.price(symbol),waveBars,now,
+                                if(pending.optString("intent_role","ENTRY")=="ENTRY" && exchangeRowsValid)
+                                    pending.optString("signal_type") else "")
                             if(event.state=="WAITING" && !canonicalAlligatorWarmupReady(closed.size)) null
                             else {
                                 val teeth=if(event.state=="WAITING") williamsBookH1ActivationTeeth(waveBars,now) else Double.NaN
@@ -7516,6 +7532,7 @@ private class NativeEngine(
     }
 
     private var lastOperatorSupervisionAttemptMs:Long=0L
+    private val operatorSupervisionReviewInFlight=AtomicBoolean(false)
     @Volatile private var autonomousOrphanAnalysisRunning=false
     @Volatile private var autonomousOrphanAnalysisStartedAtMs=0L
     @Volatile private var autonomousRecoveredCandidateCursor=0
@@ -7663,19 +7680,39 @@ private class NativeEngine(
         if(futuresCampaignCoordinator.operatorSupervisionsSnapshot().length()==0) return
         // One failed maintenance observation must not erase the signed account
         // reconciliation result. Every mutation still acquires its own Door.
-        runCatching { futuresCampaignCoordinator.refreshOperatorClosedTradeHistory() }
-        runCatching { manageOperatorSupervisedPositions() }.onFailure {
-            lastError="OPERATOR_STOP_SUPERVISION_BLOCKED: "+(it.message ?: it.javaClass.simpleName)
+        // Resolve uncertain replacements in the safety lane before optional
+        // review. Fetching H1/H4 must not hold the reconciliation lock.
+        manageOperatorSupervisedPositions(recoveryOnly=true)
+        val generation=runtimeGeneration
+        if(!running || !operatorSupervisionReviewInFlight.compareAndSet(false,true)) return
+        try {
+            Thread {
+                try {
+                    if(running && generation==runtimeGeneration) {
+                        manageOperatorSupervisedPositions(recoveryOnly=false,expectedGeneration=generation)
+                        if(running && generation==runtimeGeneration)
+                            futuresCampaignCoordinator.refreshOperatorClosedTradeHistory()
+                    }
+                } catch(failure:Exception) {
+                    lastError="OPERATOR_STOP_SUPERVISION_BLOCKED: "+(failure.message ?: failure.javaClass.simpleName)
+                } finally { operatorSupervisionReviewInFlight.set(false) }
+            }.apply { isDaemon=true; name="williams-stop-structure-review"; start() }
+        } catch(failure:Exception) {
+            operatorSupervisionReviewInFlight.set(false)
+            lastError="OPERATOR_STOP_SUPERVISION_START_FAILED: "+(failure.message ?: failure.javaClass.simpleName)
         }
     }
 
-    private fun manageOperatorSupervisedPositions() {
+    private fun manageOperatorSupervisedPositions(recoveryOnly:Boolean,expectedGeneration:Long?=null) {
+        fun currentGeneration()=expectedGeneration==null || (running && expectedGeneration==runtimeGeneration)
         val records=futuresCampaignCoordinator.operatorSupervisionsSnapshot()
         for(i in 0 until records.length()) {
+            if(!currentGeneration()) return
             val record=records.optJSONObject(i) ?: continue
             val symbol=record.optString("symbol")
             if(symbol !in coreSymbols) continue
             if(record.optString("state")=="REPLACEMENT_UNRESOLVED") {
+                if(!recoveryOnly) continue
                 runCatching {
                     val result=withCampaignMutation(
                         symbol,"OPERATOR_STOP_ACK_RECOVERY",
@@ -7696,7 +7733,7 @@ private class NativeEngine(
                 }
                 continue
             }
-            if(record.optString("state")!="ACTIVE") continue
+            if(recoveryOnly || record.optString("state")!="ACTIVE") continue
             runCatching {
                 val direction=NativeFuturesCampaignCoordinator.Direction.valueOf(record.getString("direction"))
                 val bars=fetchCandles(symbol,"1h",180)
@@ -7717,6 +7754,7 @@ private class NativeEngine(
                     },
                     feeAndSlippagePct=2.0*feeBufferPerSidePct+maxSlippagePct
                 )
+                if(!currentGeneration()) return
                 val plan=review.proposal
                 val trailClientId=if(plan!=null) ("W2T_"+symbol.take(8)+"_"+
                     System.nanoTime().toString(36).takeLast(14)).take(36) else null
@@ -7747,10 +7785,13 @@ private class NativeEngine(
                     val outcome=try {
                         withCampaignMutation(
                             symbol,"OPERATOR_EXISTING_STOP_ONLY_TRAIL",
-                            allowPaused=true,allowStopped=true,allowKillLatched=true,
+                            allowPaused=true,allowStopped=false,allowKillLatched=true,
                             allowReconcileRequired=true,waitForDoorMs=15_000L
                         ) {
-                            futuresCampaignCoordinator.trailOperatorSupervisedStop(
+                            if(!currentGeneration()) JSONObject().put("ok",false)
+                                .put("safe_rejection",true).put("mutation_attempted",false)
+                                .put("blocker","PROTECTION_REVIEW_GENERATION_CHANGED")
+                            else futuresCampaignCoordinator.trailOperatorSupervisedStop(
                                 symbol,direction,submittedStop ?: error("NO_SUBMITTED_STOP"),clientId)
                         }
                     } catch(failure:Exception) {
@@ -9165,9 +9206,31 @@ private class NativeEngine(
         return allowed
     }
 
+    /** Periodic signed reconciliation does not wait for the scanner worker
+     * or the post-reconciliation analytics phase of position management. */
+    private fun protectionSupervisorTick(generation:Long) {
+        if(!running || generation!=runtimeGeneration) return
+        val now=System.currentTimeMillis()
+        if(!shouldScheduleIndependentFuturesMonitor(
+                nowMs=now,lastSuccessfulMs=lastRestReconcileMs,
+                lastAttemptMs=maxOf(lastNativeManagementAttemptMs,lastProtectionSupervisorAttemptMs),
+                coordinatorState=futuresCampaignCoordinator.state.name,scanning=scanning,
+                reconciliationActive=futuresReconciliationRunning || futuresStreamReconcileRunning,
+                safetyLatchUnresolved=reconcileRequired)) return
+        if(!nativeManagementRunning) {
+            scheduleNativePositionManagement()
+            return
+        }
+        if(!nativeManagementPostReconcile || !running || generation!=runtimeGeneration) return
+        lastProtectionSupervisorAttemptMs=now
+        reconcileFuturesThroughDoor("POSITION_MANAGEMENT_RECONCILIATION",allowKillLatched=true,
+            expectedRuntimeGeneration=generation)
+    }
+
     private fun scheduleNativePositionManagement() {
         synchronized(this) {
             if (nativeManagementRunning) return
+            nativeManagementPostReconcile=false
             nativeManagementRunning = true
         }
         Thread {
@@ -9177,6 +9240,7 @@ private class NativeEngine(
                         (failure.message ?: failure.javaClass.simpleName)
                     false
                 }
+                nativeManagementPostReconcile=true
                 runCatching { cancelPendingEntriesOutsideWilliamsSession() }
                     .onFailure { failure ->
                         lastError = lastError ?: "Futures pending-entry monitor: " +
@@ -9188,7 +9252,10 @@ private class NativeEngine(
                         ?: "Futures position reconciliation/protection incomplete"
                 }
             } finally {
-                synchronized(this) { nativeManagementRunning = false }
+                synchronized(this) {
+                    nativeManagementPostReconcile=false
+                    nativeManagementRunning = false
+                }
             }
         }.apply {
             isDaemon = true
@@ -11044,7 +11111,8 @@ private class NativeEngine(
                             bars.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) },contractPrice,now)==null)
                 else williamsH1SignalTimeEligible(signal.signalBarTimeMs,signal.type,signal.strategyProfile,now) &&
                     williamsH1ParentInvalidation(h1EntryParent(signal),
-                        bars.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) },contractPrice,now)==null
+                        bars.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) },contractPrice,now,
+                        protectiveBoundaryActive=!williamsStructuralFractal(signal.type,signal.strategyProfile))==null
             }
         }
         val oppositeCandidates=h1OppositionCandidates(symbol,bars,tick,williamsProfile)
@@ -11082,7 +11150,8 @@ private class NativeEngine(
                     signal.type,signal.strategyProfile,now) -> "H1_SIGNAL_TIME_NOT_ELIGIBLE"
                 else -> {
                     val blocker = runCatching { williamsH1ParentInvalidation(
-                        h1EntryParent(signal),waveBars,contractPrice,now) }
+                        h1EntryParent(signal),waveBars,contractPrice,now,
+                        protectiveBoundaryActive=!williamsStructuralFractal(signal.type,signal.strategyProfile)) }
                     when {
                         blocker.isFailure -> "PARENT_INVALIDATION_CHECK_UNVERIFIED"
                         blocker.getOrNull()!=null -> "PARENT_INVALIDATED:" +

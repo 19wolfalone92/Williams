@@ -114,6 +114,34 @@ class WilliamsScenarioLifecycleTest {
                 }
             }
     }
+    @Test fun wm3PlannedStopIsNotUnfilledSignalInvalidation() {
+        val now=1000*hour+1000L
+        val at=995*hour
+        for(side in listOf("LONG","SHORT")) {
+            val long=side=="LONG"
+            val trigger=if(long) 105.0 else 95.0
+            val stop=if(long) 95.0 else 105.0
+            val family=if(long) "FRACTAL" else "SHORT_FRACTAL"
+            val history=(0 until 60).map { i ->
+                val t=(940+i)*hour
+                WilliamsWaveBar(t,100.0,if(!long && t==at+hour) 106.0 else 101.0,
+                    if(long && t==at+hour) 94.0 else 99.0,100.0,1.0)
+            }
+            val parent=WilliamsH1Parent("wm3",side,at,trigger,stop,Long.MAX_VALUE)
+            assertEquals("H1_PARENT_STRUCTURAL_INVALIDATION",williamsH1ParentInvalidation(parent,history,100.0,now))
+            assertNull(williamsH1ParentInvalidation(parent,history,100.0,now,protectiveBoundaryActive=false))
+            assertNotNull(williamsH1ParentInvalidation(parent.copy(invalidation=trigger),history,100.0,now,protectiveBoundaryActive=false))
+            val waiting=pendingTc2LevelEvent(side,at,trigger,stop,100.0,history,now,family)
+            assertEquals("WAITING",waiting.state)
+            assertNull(pendingTc2CancelReason(waiting,family,side,trigger,100.0))
+            assertEquals("INVALIDATED",pendingTc2LevelEvent(side,at,trigger,stop,100.0,history,now,"REVERSAL").state)
+            val both=history.map { if(it.t==at+hour) it.copy(h=106.0,l=94.0) else it }
+            assertEquals("AMBIGUOUS",pendingTc2LevelEvent(side,at,trigger,stop,100.0,both,now,family).state)
+            val triggered=history.map { if(it.t==at+2*hour) it.copy(h=if(long) 106.0 else 101.0,l=if(long) 99.0 else 94.0) else it }
+            assertEquals("TRIGGERED",pendingTc2LevelEvent(side,at,trigger,stop,100.0,triggered,now,family).state)
+            assertEquals("UNVERIFIED",pendingTc2LevelEvent(side,at,trigger,stop,100.0,history.filter { it.t!=at+hour },now,family).state)
+        }
+    }
     @Test fun zeroExpiryMeansCausalValidityCanSurviveTwentyFiveBars() {
         val signalClosed=2*hour
         val scopeStarted=hour

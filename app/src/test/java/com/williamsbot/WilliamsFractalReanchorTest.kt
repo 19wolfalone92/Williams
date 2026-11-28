@@ -136,14 +136,13 @@ class WilliamsFractalReanchorTest {
         ))
     }
 
-    @Test fun structurallyInvalidatedReanchorTargetIsRetiredWithoutWaitingForTtl() {
+    @Test fun plannedStopTouchAloneDoesNotRetireUnfilledWm3ReanchorTarget() {
         val last=now/WILLIAMS_H1_MS*WILLIAMS_H1_MS-WILLIAMS_H1_MS
         val signalAt=last-8*WILLIAMS_H1_MS
         val history=reanchorHistory(now,signalAt,invalidation=true)
-        assertEquals("REANCHOR_TARGET_STRUCTURALLY_INVALIDATED",
-            tc2ReanchorTargetRetirementReason(
-                "LONG","locked-wm3",signalAt,105.0,95.0,history,now
-            ))
+        assertNull(tc2ReanchorTargetRetirementReason(
+            "LONG","locked-wm3",signalAt,105.0,95.0,history,now
+        ))
     }
 
     @Test fun consumedReanchorTriggerIsRetiredAndCannotBeReused() {
