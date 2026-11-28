@@ -1294,3 +1294,80 @@ def test_r53_failed_prepared_event_rolls_back_reservation(half_margin_entry, mon
     assert bot.db.campaign_risk_reserved_quote()==0
     assert bot.db.conn.execute("SELECT COUNT(*) FROM execution_intents WHERE purpose='CAMPAIGN_ENTRY'").fetchone()[0]==0
     assert not any(m=="POST" and p.endswith("algoOrder") for m,p,_ in exchange.calls)
+
+
+@pytest.mark.parametrize("side",["BUY","SELL"])
+@pytest.mark.parametrize("phase",["PREPARED","PENDING","DISPATCHING","AMBIGUOUS","CORRUPT"])
+def test_r54_recovery_only_retires_proven_undispatched_intents(half_margin_entry,monkeypatch,side,phase):
+    bot,exchange,candidate=half_margin_entry
+    captured=[]
+    def interrupt(intent,*args,**kwargs):
+        captured.append(intent)
+        if phase in {"PENDING","DISPATCHING","AMBIGUOUS"}:
+            assert bot.db.save_execution_intent(intent,"PENDING") is True
+        if phase in {"DISPATCHING","AMBIGUOUS"}:
+            assert bot.db.save_execution_intent(intent,"DISPATCHING") is True
+        if phase=="AMBIGUOUS":
+            assert bot.db.save_execution_intent(intent,"AMBIGUOUS") is True
+        if phase=="CORRUPT":
+            bot.db.conn.execute("UPDATE execution_events SET payload_json='{}' WHERE event='OUTBOX_PREPARED'")
+            bot.db.conn.commit()
+        raise RuntimeError("modeled interruption before response")
+    monkeypatch.setattr(bot,"_submit",interrupt)
+    with pytest.raises(RuntimeError,match="modeled interruption"):
+        bot._arm_entry(candidate(side))
+    intent=captured[0]
+    [(symbol,cid)]=bot._pending_entries()
+    reserve=bot.db.campaign_risk_reserved_quote()
+    assert reserve>0
+    from db import Database
+    path=bot.db.conn.execute("PRAGMA database_list").fetchone()["file"]
+    bot.db.conn.close()
+    bot.db=Database(path)
+    bot.engine.db=bot.db
+    bot.execution_barrier.db=bot.db
+    monkeypatch.setattr(time,"time",lambda:(intent.created_at_ms+intent.max_age_ms+1001)/1000)
+    def missing(*args,**kwargs):
+        raise BinanceAPIError("modeled uncertain lookup",unknown_execution=True)
+    monkeypatch.setattr(bot.client,"get_order",missing)
+    before=len(exchange.calls)
+    results=bot._reconcile_pending()
+    assert len(exchange.calls)==before
+    assert len(results)==1
+    row=bot.db.conn.execute("SELECT status FROM execution_intents WHERE intent_id=?",(intent.intent_id,)).fetchone()
+    if phase in {"PREPARED","PENDING"}:
+        assert results[0]["reason"]=="R54_RECOVERY_NOT_DISPATCHED"
+        assert bot.db.campaign_risk_reserved_quote()==0 and bot._pending_entries()==[]
+        assert row["status"]=="BLOCKED" and not bot.db.open_campaigns()
+        assert bot.db.save_execution_intent(intent,"PENDING") is False
+        assert bot.db.save_execution_intent(intent,"DISPATCHING") is False
+        assert bot._reconcile_pending()==[]
+    else:
+        assert results[0]["state"]=="RECONCILE_REQUIRED"
+        assert bot.db.campaign_risk_reserved_quote()==reserve and bot._pending_entries()==[(symbol,cid)]
+        assert row["status"]==("PREPARED" if phase=="CORRUPT" else phase)
+
+
+@pytest.mark.parametrize("side",["BUY","SELL"])
+def test_r54_recovery_release_failure_rolls_back_dispatch_claim(half_margin_entry,monkeypatch,side):
+    bot,exchange,candidate=half_margin_entry
+    captured=[]
+    def interrupt(intent,*args,**kwargs):
+        captured.append(intent)
+        raise RuntimeError("modeled crash")
+    monkeypatch.setattr(bot,"_submit",interrupt)
+    with pytest.raises(RuntimeError,match="modeled crash"):
+        bot._arm_entry(candidate(side))
+    intent=captured[0];reserve=bot.db.campaign_risk_reserved_quote()
+    monkeypatch.setattr(time,"time",lambda:(intent.created_at_ms+intent.max_age_ms+1001)/1000)
+    retire=bot._retire_unsubmitted_exposure
+    def fail(*args,**kwargs):
+        retire(*args,**kwargs)
+        raise RuntimeError("modeled failure before recovery commit")
+    monkeypatch.setattr(bot,"_retire_unsubmitted_exposure",fail)
+    assert bot._reconcile_pending()[0]["state"]=="RECONCILE_REQUIRED"
+    assert bot.db.campaign_risk_reserved_quote()==reserve and bot._pending_entries()
+    assert bot.db.conn.execute("SELECT status FROM execution_intents WHERE intent_id=?",(intent.intent_id,)).fetchone()["status"]=="PREPARED"
+    monkeypatch.setattr(bot,"_retire_unsubmitted_exposure",retire)
+    assert bot._reconcile_pending()[0]["reason"]=="R54_RECOVERY_NOT_DISPATCHED"
+    assert bot.db.campaign_risk_reserved_quote()==0 and bot._pending_entries()==[]

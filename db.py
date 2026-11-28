@@ -391,6 +391,71 @@ class Database:
             {"payload": raw, "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()})
 
     @_db_locked
+    def claim_expired_undispatched_campaign_intent(self, campaign, client_id, now_ms):
+        """CAS-retire a proven pre-POST intent in the owner's transaction.
+
+        Legacy PENDING, DISPATCHING/AMBIGUOUS, changed revisions or corrupt
+        receipts prove nothing. Caller retires the reserve in this transaction.
+        """
+        from execution_barrier import OrderIntent
+        import hashlib
+        if not self._transaction_active:
+            raise RuntimeError("OUTBOX_RECOVERY_REQUIRES_TRANSACTION")
+        rows=self.conn.execute(
+            "SELECT * FROM execution_intents WHERE client_order_id=? AND symbol=? "
+            "AND purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON')",
+            (client_id,campaign.symbol)).fetchall()
+        if len(rows)!=1 or rows[0]["status"] not in {"PREPARED","PENDING"}:
+            return None
+        row=rows[0]
+        events=self.conn.execute(
+            "SELECT payload_json FROM execution_events WHERE intent_id=? AND event='OUTBOX_PREPARED'",
+            (row["intent_id"],)).fetchall()
+        if len(events)!=1:return None
+        try:
+            event=json.loads(events[0]["payload_json"]);raw=event["payload"]
+            if hashlib.sha256(raw.encode("utf-8")).hexdigest()!=event["sha256"]:return None
+            receipt=json.loads(raw)
+            if receipt["schema"]!="CAMPAIGN_INTENT_V1":return None
+            intent=OrderIntent(**receipt["intent"])
+            if (intent.intent_id!=row["intent_id"] or intent.client_order_id!=client_id
+                or intent.campaign_id!=campaign.campaign_id or intent.symbol!=campaign.symbol
+                or intent.side!=campaign.side or intent.purpose!=row["purpose"]
+                or intent.signal_id!=campaign.current_signal_id
+                or type(intent.created_at_ms) is not int or type(intent.max_age_ms) is not int
+                or intent.created_at_ms<=0 or intent.max_age_ms<=0
+                or now_ms-intent.created_at_ms<=intent.max_age_ms):
+                return None
+            stored=self.get_campaign(campaign.campaign_id)
+            if (stored is None or stored["state_revision"]!=campaign.state_revision
+                or receipt["campaign_revision"]!=campaign.state_revision
+                or stored["symbol"]!=intent.symbol or stored["side"]!=intent.side
+                or stored["state"]!=("ENTRY_PENDING" if intent.purpose=="CAMPAIGN_ENTRY" else "ADD_ON_PENDING")
+                or (stored["position_qty"]!=0 if intent.purpose=="CAMPAIGN_ENTRY" else stored["position_qty"]<=0)
+                or json.loads(stored["tags_json"] or "{}").get("pending_order_client_id")!=client_id
+                or self.state_get("entry_client_order_id:"+campaign.symbol,"")!=client_id
+                or not math.isfinite(float(intent.risk_quote)) or float(intent.risk_quote)<=0
+                or stored["pending_risk_quote"]!=float(intent.risk_quote)
+                or stored["capital_reserved_quote"]!=float(intent.capital_reserved_quote)):
+                return None
+        except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+            return None
+        if self.conn.execute("SELECT 1 FROM campaign_orders WHERE symbol=? AND client_order_id=?",
+                             (campaign.symbol,client_id)).fetchone() is not None:
+            return None
+        if self.conn.execute("SELECT 1 FROM execution_events WHERE intent_id=? AND event='BINANCE_SUBMITTED'",
+                             (intent.intent_id,)).fetchone() is not None:
+            return None
+        if self.conn.execute(
+                "UPDATE execution_intents SET status='BLOCKED',reason='R54_RECOVERY_NOT_DISPATCHED' "
+                "WHERE intent_id=? AND status=?",(intent.intent_id,row["status"])).rowcount!=1:
+            return None
+        self.save_execution_event(intent.intent_id,"OUTBOX_RECOVERED_NOT_DISPATCHED",
+            {"previous_status":row["status"],"campaign_revision":campaign.state_revision,
+             "client_order_id":client_id,"observed_at_ms":now_ms})
+        return intent
+
+    @_db_locked
     def save_execution_intent(self, intent, status, reason=''):
         # Exposure transport must never overwrite a previous accepted or
         # uncertain operation, even from a second process using the same ID.

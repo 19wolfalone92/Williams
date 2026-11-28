@@ -3576,6 +3576,18 @@ class FuturesWilliamsRuntime:
                     results.append({"symbol": symbol, "state": "RECONCILE_REQUIRED", "reason": "pending order has no campaign"})
                     continue
 
+                # The CAS and reserve release are one SQLite transaction.
+                # A stale pre-POST operation cannot race a later dispatch.
+                with self.db.transaction():
+                    never_sent=self.db.claim_expired_undispatched_campaign_intent(
+                        campaign,cid,int(time.time()*1000))
+                    if never_sent is not None:
+                        self._retire_unsubmitted_exposure(never_sent,"R54_RECOVERY_NOT_DISPATCHED")
+                if never_sent is not None:
+                    results.append({"symbol":symbol,"campaign_id":campaign.campaign_id,
+                        "state":self.state(symbol),"reason":"R54_RECOVERY_NOT_DISPATCHED"})
+                    continue
+
                 conditional=campaign.tags.get("pending_order_type","STOP_MARKET")!="MARKET"
                 order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                 status = str(order.get("status", "")).upper()
