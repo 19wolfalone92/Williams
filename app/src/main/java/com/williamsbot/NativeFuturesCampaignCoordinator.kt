@@ -4527,7 +4527,7 @@ internal class NativeFuturesCampaignCoordinator(
                 quoteRiskJournalConflict = true
                 state = State.RECONCILE_REQUIRED
                 lastBlocker = "QUOTE_RISK_LEDGER_JOURNAL_CHANGED"
-                error(lastBlocker)
+                error("QUOTE_RISK_LEDGER_JOURNAL_CHANGED")
             }
             journalSnapshot = committed
             runCatching { observationSink?.invoke(JSONArray(durableSnapshot)) }
