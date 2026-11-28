@@ -1,6 +1,6 @@
 {
   "schema": "R54_R44_DEVELOPMENT_RECOVERY",
-  "source": "Binance public USD-M futures kline API via read-only connector; 45 exact request payloads",
+  "source": "Binance public USD-M futures kline API via read-only connector; 75 exact request payloads",
   "original_archive_sha256": "d92030bb41c45e47f8c4ac5da8e7fc0f40fa3942df090399118d8a68b454fff9",
   "cases": [
     {
@@ -1070,5 +1070,9 @@
       "rows": 388,
       "sha256": "80be52d6dbadbd03da1b4f96fcb1421ad7d00a95058b848d6dd263f61d881d01"
     }
+  },
+  "coverage": {
+    "H1_H4_D1_M15": "all 198 causal decision cutoffs, minimum 520 closed rows",
+    "M5": "520 closed rows at the last decision cutoff per symbol; diagnostic only"
   }
 }

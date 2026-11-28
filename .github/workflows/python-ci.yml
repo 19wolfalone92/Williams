@@ -258,3 +258,49 @@ jobs:
             build/r53-evidence/targeted.txt
           if-no-files-found: warn
           retention-days: 7
+
+  r54-recovered-exam:
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 278
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - id: 1
+            symbols: BTCUSDT,ETHUSDT,BNBUSDT
+          - id: 2
+            symbols: SOLUSDT,XRPUSDT,DOGEUSDT
+          - id: 3
+            symbols: ADAUSDT,LINKUSDT,AVAXUSDT
+          - id: 4
+            symbols: LTCUSDT,SUIUSDT,NEARUSDT
+          - id: 5
+            symbols: DOTUSDT,TRXUSDT,BCHUSDT
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Run recovered closed-history scanner, no credentials or orders
+        env:
+          SYMBOLS: ${{ matrix.symbols }}
+          PYTHONPATH: .
+        run: |
+          mkdir -p build/r54-exam
+          git rev-parse HEAD > build/r54-exam/HEAD.txt
+          python tools/exam_r54_recovered.py build/r54-exam "$SYMBOLS"
+      - name: Upload real scanner and sealed mathematical references
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: r54-recovered-exam-${{ matrix.id }}
+          path: build/r54-exam/
+          if-no-files-found: warn
+          retention-days: 14
