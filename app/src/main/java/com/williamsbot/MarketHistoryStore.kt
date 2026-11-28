@@ -31,6 +31,12 @@ internal val closedIndicatorCacheSchema = listOf(
         PRIMARY KEY(symbol,interval,source_first_ms,source_last_ms,source_rows))"""
 )
 
+internal val recursiveChartCheckpointSchema = """CREATE TABLE IF NOT EXISTS recursive_chart_checkpoint(
+    symbol TEXT NOT NULL, interval TEXT NOT NULL,
+    seed_revision INTEGER NOT NULL, source_revision INTEGER NOT NULL,
+    last_open_ms INTEGER NOT NULL, payload BLOB NOT NULL,
+    PRIMARY KEY(symbol,interval))"""
+
 // Gap edges are keyed by their right-hand stored candle. A late INSERT splits
 // or removes the affected edges in the same transaction as OHLCV and revision.
 internal val durableHistoryGapSchema = listOf(
@@ -62,12 +68,6 @@ internal val durableHistoryGapSchema = listOf(
                 AND open_time>NEW.open_time) AND NEW.close_time+1<n.open_time;
     END"""
 )
-
-internal val recursiveChartCheckpointSchema = """CREATE TABLE IF NOT EXISTS recursive_chart_checkpoint(
-    symbol TEXT NOT NULL, interval TEXT NOT NULL,
-    seed_revision INTEGER NOT NULL, source_revision INTEGER NOT NULL,
-    last_open_ms INTEGER NOT NULL, payload BLOB NOT NULL,
-    PRIMARY KEY(symbol,interval))"""
 
 internal const val closedIndicatorModelVersion = "WILLIAMS_CLOSED_INDICATORS_V2"
 
