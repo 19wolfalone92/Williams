@@ -7045,7 +7045,12 @@ internal class NativeFuturesCampaignCoordinator(
         ("W2PS_" + symbol + "_" + entryClientId.takeLast(10))
             .take(36)
 
-    private fun intents(raw: String = executionStore.readState(intentsKey) ?: "[]"): JSONArray {
+    private fun intents(): JSONArray {
+        val raw = executionStore.readState(intentsKey) ?: "[]"
+        return intents(raw)
+    }
+
+    private fun intents(raw: String): JSONArray {
         return try {
             JSONArray(raw)
         } catch (failure: Exception) {
