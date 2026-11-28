@@ -1,0 +1,1074 @@
+{
+  "schema": "R54_R44_DEVELOPMENT_RECOVERY",
+  "source": "Binance public USD-M futures kline API via read-only connector; 45 exact request payloads",
+  "original_archive_sha256": "d92030bb41c45e47f8c4ac5da8e7fc0f40fa3942df090399118d8a68b454fff9",
+  "cases": [
+    {
+      "case_id": "R44-001",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1731949200000
+    },
+    {
+      "case_id": "R44-002",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732042800000
+    },
+    {
+      "case_id": "R44-003",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732114800000
+    },
+    {
+      "case_id": "R44-004",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732186800000
+    },
+    {
+      "case_id": "R44-005",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732219200000
+    },
+    {
+      "case_id": "R44-006",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732287600000
+    },
+    {
+      "case_id": "R44-007",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732395600000
+    },
+    {
+      "case_id": "R44-008",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732424400000
+    },
+    {
+      "case_id": "R44-009",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732518000000
+    },
+    {
+      "case_id": "R44-010",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732564800000
+    },
+    {
+      "case_id": "R44-011",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732629600000
+    },
+    {
+      "case_id": "R44-012",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732719600000
+    },
+    {
+      "case_id": "R44-013",
+      "symbol": "BTCUSDT",
+      "cutoff_ms": 1732791600000
+    },
+    {
+      "case_id": "R44-014",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1731985200000
+    },
+    {
+      "case_id": "R44-015",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732017600000
+    },
+    {
+      "case_id": "R44-016",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732096800000
+    },
+    {
+      "case_id": "R44-017",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732158000000
+    },
+    {
+      "case_id": "R44-018",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732248000000
+    },
+    {
+      "case_id": "R44-019",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732323600000
+    },
+    {
+      "case_id": "R44-020",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732334400000
+    },
+    {
+      "case_id": "R44-021",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732464000000
+    },
+    {
+      "case_id": "R44-022",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732528800000
+    },
+    {
+      "case_id": "R44-023",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732586400000
+    },
+    {
+      "case_id": "R44-024",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732597200000
+    },
+    {
+      "case_id": "R44-025",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732719600000
+    },
+    {
+      "case_id": "R44-026",
+      "symbol": "ETHUSDT",
+      "cutoff_ms": 1732766400000
+    },
+    {
+      "case_id": "R44-027",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1731963600000
+    },
+    {
+      "case_id": "R44-028",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732039200000
+    },
+    {
+      "case_id": "R44-029",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732075200000
+    },
+    {
+      "case_id": "R44-030",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732176000000
+    },
+    {
+      "case_id": "R44-031",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732194000000
+    },
+    {
+      "case_id": "R44-032",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732244400000
+    },
+    {
+      "case_id": "R44-033",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732352400000
+    },
+    {
+      "case_id": "R44-034",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732370400000
+    },
+    {
+      "case_id": "R44-035",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732442400000
+    },
+    {
+      "case_id": "R44-036",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732539600000
+    },
+    {
+      "case_id": "R44-037",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732611600000
+    },
+    {
+      "case_id": "R44-038",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732672800000
+    },
+    {
+      "case_id": "R44-039",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732687200000
+    },
+    {
+      "case_id": "R44-040",
+      "symbol": "BNBUSDT",
+      "cutoff_ms": 1732784400000
+    },
+    {
+      "case_id": "R44-041",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1731960000000
+    },
+    {
+      "case_id": "R44-042",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732039200000
+    },
+    {
+      "case_id": "R44-043",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732118400000
+    },
+    {
+      "case_id": "R44-044",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732140000000
+    },
+    {
+      "case_id": "R44-045",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732204800000
+    },
+    {
+      "case_id": "R44-046",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732273200000
+    },
+    {
+      "case_id": "R44-047",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732312800000
+    },
+    {
+      "case_id": "R44-048",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732402800000
+    },
+    {
+      "case_id": "R44-049",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732438800000
+    },
+    {
+      "case_id": "R44-050",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732500000000
+    },
+    {
+      "case_id": "R44-051",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732575600000
+    },
+    {
+      "case_id": "R44-052",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732676400000
+    },
+    {
+      "case_id": "R44-053",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732734000000
+    },
+    {
+      "case_id": "R44-054",
+      "symbol": "SOLUSDT",
+      "cutoff_ms": 1732784400000
+    },
+    {
+      "case_id": "R44-055",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1731956400000
+    },
+    {
+      "case_id": "R44-056",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732010400000
+    },
+    {
+      "case_id": "R44-057",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732075200000
+    },
+    {
+      "case_id": "R44-058",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732183200000
+    },
+    {
+      "case_id": "R44-059",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732248000000
+    },
+    {
+      "case_id": "R44-060",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732327200000
+    },
+    {
+      "case_id": "R44-061",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732388400000
+    },
+    {
+      "case_id": "R44-062",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732424400000
+    },
+    {
+      "case_id": "R44-063",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732485600000
+    },
+    {
+      "case_id": "R44-064",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732557600000
+    },
+    {
+      "case_id": "R44-065",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732604400000
+    },
+    {
+      "case_id": "R44-066",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732687200000
+    },
+    {
+      "case_id": "R44-067",
+      "symbol": "XRPUSDT",
+      "cutoff_ms": 1732770000000
+    },
+    {
+      "case_id": "R44-068",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1731967200000
+    },
+    {
+      "case_id": "R44-069",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732017600000
+    },
+    {
+      "case_id": "R44-070",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732075200000
+    },
+    {
+      "case_id": "R44-071",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732136400000
+    },
+    {
+      "case_id": "R44-072",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732201200000
+    },
+    {
+      "case_id": "R44-073",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732302000000
+    },
+    {
+      "case_id": "R44-074",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732356000000
+    },
+    {
+      "case_id": "R44-075",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732413600000
+    },
+    {
+      "case_id": "R44-076",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732435200000
+    },
+    {
+      "case_id": "R44-077",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732503600000
+    },
+    {
+      "case_id": "R44-078",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732579200000
+    },
+    {
+      "case_id": "R44-079",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732644000000
+    },
+    {
+      "case_id": "R44-080",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732687200000
+    },
+    {
+      "case_id": "R44-081",
+      "symbol": "DOGEUSDT",
+      "cutoff_ms": 1732788000000
+    },
+    {
+      "case_id": "R44-082",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1731967200000
+    },
+    {
+      "case_id": "R44-083",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732021200000
+    },
+    {
+      "case_id": "R44-084",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732082400000
+    },
+    {
+      "case_id": "R44-085",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732165200000
+    },
+    {
+      "case_id": "R44-086",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732233600000
+    },
+    {
+      "case_id": "R44-087",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732312800000
+    },
+    {
+      "case_id": "R44-088",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732345200000
+    },
+    {
+      "case_id": "R44-089",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732410000000
+    },
+    {
+      "case_id": "R44-090",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732510800000
+    },
+    {
+      "case_id": "R44-091",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732557600000
+    },
+    {
+      "case_id": "R44-092",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732640400000
+    },
+    {
+      "case_id": "R44-093",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732680000000
+    },
+    {
+      "case_id": "R44-094",
+      "symbol": "ADAUSDT",
+      "cutoff_ms": 1732744800000
+    },
+    {
+      "case_id": "R44-095",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1731938400000
+    },
+    {
+      "case_id": "R44-096",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732014000000
+    },
+    {
+      "case_id": "R44-097",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732068000000
+    },
+    {
+      "case_id": "R44-098",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732161600000
+    },
+    {
+      "case_id": "R44-099",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732244400000
+    },
+    {
+      "case_id": "R44-100",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732284000000
+    },
+    {
+      "case_id": "R44-101",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732374000000
+    },
+    {
+      "case_id": "R44-102",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732464000000
+    },
+    {
+      "case_id": "R44-103",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732503600000
+    },
+    {
+      "case_id": "R44-104",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732561200000
+    },
+    {
+      "case_id": "R44-105",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732615200000
+    },
+    {
+      "case_id": "R44-106",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732694400000
+    },
+    {
+      "case_id": "R44-107",
+      "symbol": "LINKUSDT",
+      "cutoff_ms": 1732791600000
+    },
+    {
+      "case_id": "R44-108",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1731992400000
+    },
+    {
+      "case_id": "R44-109",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732017600000
+    },
+    {
+      "case_id": "R44-110",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732082400000
+    },
+    {
+      "case_id": "R44-111",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732172400000
+    },
+    {
+      "case_id": "R44-112",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732208400000
+    },
+    {
+      "case_id": "R44-113",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732287600000
+    },
+    {
+      "case_id": "R44-114",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732356000000
+    },
+    {
+      "case_id": "R44-115",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732446000000
+    },
+    {
+      "case_id": "R44-116",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732489200000
+    },
+    {
+      "case_id": "R44-117",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732543200000
+    },
+    {
+      "case_id": "R44-118",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732600800000
+    },
+    {
+      "case_id": "R44-119",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732665600000
+    },
+    {
+      "case_id": "R44-120",
+      "symbol": "AVAXUSDT",
+      "cutoff_ms": 1732770000000
+    },
+    {
+      "case_id": "R44-121",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1731988800000
+    },
+    {
+      "case_id": "R44-122",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732024800000
+    },
+    {
+      "case_id": "R44-123",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732111200000
+    },
+    {
+      "case_id": "R44-124",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732197600000
+    },
+    {
+      "case_id": "R44-125",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732248000000
+    },
+    {
+      "case_id": "R44-126",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732309200000
+    },
+    {
+      "case_id": "R44-127",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732384800000
+    },
+    {
+      "case_id": "R44-128",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732435200000
+    },
+    {
+      "case_id": "R44-129",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732482000000
+    },
+    {
+      "case_id": "R44-130",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732550400000
+    },
+    {
+      "case_id": "R44-131",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732611600000
+    },
+    {
+      "case_id": "R44-132",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732719600000
+    },
+    {
+      "case_id": "R44-133",
+      "symbol": "LTCUSDT",
+      "cutoff_ms": 1732770000000
+    },
+    {
+      "case_id": "R44-134",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1731945600000
+    },
+    {
+      "case_id": "R44-135",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732042800000
+    },
+    {
+      "case_id": "R44-136",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732075200000
+    },
+    {
+      "case_id": "R44-137",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732183200000
+    },
+    {
+      "case_id": "R44-138",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732208400000
+    },
+    {
+      "case_id": "R44-139",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732273200000
+    },
+    {
+      "case_id": "R44-140",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732363200000
+    },
+    {
+      "case_id": "R44-141",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732431600000
+    },
+    {
+      "case_id": "R44-142",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732521600000
+    },
+    {
+      "case_id": "R44-143",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732557600000
+    },
+    {
+      "case_id": "R44-144",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732611600000
+    },
+    {
+      "case_id": "R44-145",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732712400000
+    },
+    {
+      "case_id": "R44-146",
+      "symbol": "SUIUSDT",
+      "cutoff_ms": 1732741200000
+    },
+    {
+      "case_id": "R44-147",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1731996000000
+    },
+    {
+      "case_id": "R44-148",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732032000000
+    },
+    {
+      "case_id": "R44-149",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732078800000
+    },
+    {
+      "case_id": "R44-150",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732197600000
+    },
+    {
+      "case_id": "R44-151",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732226400000
+    },
+    {
+      "case_id": "R44-152",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732320000000
+    },
+    {
+      "case_id": "R44-153",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732381200000
+    },
+    {
+      "case_id": "R44-154",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732417200000
+    },
+    {
+      "case_id": "R44-155",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732474800000
+    },
+    {
+      "case_id": "R44-156",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732550400000
+    },
+    {
+      "case_id": "R44-157",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732647600000
+    },
+    {
+      "case_id": "R44-158",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732712400000
+    },
+    {
+      "case_id": "R44-159",
+      "symbol": "NEARUSDT",
+      "cutoff_ms": 1732730400000
+    },
+    {
+      "case_id": "R44-160",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1731981600000
+    },
+    {
+      "case_id": "R44-161",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732035600000
+    },
+    {
+      "case_id": "R44-162",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732100400000
+    },
+    {
+      "case_id": "R44-163",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732161600000
+    },
+    {
+      "case_id": "R44-164",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732237200000
+    },
+    {
+      "case_id": "R44-165",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732320000000
+    },
+    {
+      "case_id": "R44-166",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732352400000
+    },
+    {
+      "case_id": "R44-167",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732424400000
+    },
+    {
+      "case_id": "R44-168",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732518000000
+    },
+    {
+      "case_id": "R44-169",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732543200000
+    },
+    {
+      "case_id": "R44-170",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732615200000
+    },
+    {
+      "case_id": "R44-171",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732669200000
+    },
+    {
+      "case_id": "R44-172",
+      "symbol": "DOTUSDT",
+      "cutoff_ms": 1732755600000
+    },
+    {
+      "case_id": "R44-173",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1731949200000
+    },
+    {
+      "case_id": "R44-174",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732003200000
+    },
+    {
+      "case_id": "R44-175",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732118400000
+    },
+    {
+      "case_id": "R44-176",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732150800000
+    },
+    {
+      "case_id": "R44-177",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732248000000
+    },
+    {
+      "case_id": "R44-178",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732294800000
+    },
+    {
+      "case_id": "R44-179",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732366800000
+    },
+    {
+      "case_id": "R44-180",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732431600000
+    },
+    {
+      "case_id": "R44-181",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732471200000
+    },
+    {
+      "case_id": "R44-182",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732579200000
+    },
+    {
+      "case_id": "R44-183",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732604400000
+    },
+    {
+      "case_id": "R44-184",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732698000000
+    },
+    {
+      "case_id": "R44-185",
+      "symbol": "TRXUSDT",
+      "cutoff_ms": 1732788000000
+    },
+    {
+      "case_id": "R44-186",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1731949200000
+    },
+    {
+      "case_id": "R44-187",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732028400000
+    },
+    {
+      "case_id": "R44-188",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732125600000
+    },
+    {
+      "case_id": "R44-189",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732197600000
+    },
+    {
+      "case_id": "R44-190",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732237200000
+    },
+    {
+      "case_id": "R44-191",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732287600000
+    },
+    {
+      "case_id": "R44-192",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732392000000
+    },
+    {
+      "case_id": "R44-193",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732402800000
+    },
+    {
+      "case_id": "R44-194",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732514400000
+    },
+    {
+      "case_id": "R44-195",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732557600000
+    },
+    {
+      "case_id": "R44-196",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732608000000
+    },
+    {
+      "case_id": "R44-197",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732680000000
+    },
+    {
+      "case_id": "R44-198",
+      "symbol": "BCHUSDT",
+      "cutoff_ms": 1732752000000
+    }
+  ],
+  "h1_overlap": {
+    "BTCUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 399,
+      "sha256": "1a1bd83cbed0640519a6f15c7648992aef53c6c085bb8813eb8e5bced8bb3647"
+    },
+    "ETHUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 392,
+      "sha256": "1a97d646819fa408259e4bb7bf5ae40e2b688d3c712da944f4a59d0075752730"
+    },
+    "BNBUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 397,
+      "sha256": "d55f3230a1eb3540f858697161fb742f22b8d3c7bebaf679e887b292cd53a0c3"
+    },
+    "SOLUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 397,
+      "sha256": "1bc910141985bebe6900726065e1718465017959174004bc662c87a3d95425ce"
+    },
+    "XRPUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 393,
+      "sha256": "d9b73ed4cfa317bcef6e1c07c3605538da40ba7e2b8e4312f1d104ac1d739eda"
+    },
+    "DOGEUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 398,
+      "sha256": "a12df02d7e1364f32bf9a37f33d3dcffca84aa3b1d151a8d1a4583919ed45269"
+    },
+    "ADAUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 386,
+      "sha256": "4f678320f582e1dc75de5e88feef9eddc53eb97d54ca3d72136496df17c28098"
+    },
+    "LINKUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 399,
+      "sha256": "e0d3e9777ca6e7d78614383f3e66d01fc2a3286f409a9eeb88bc7362c67f8787"
+    },
+    "AVAXUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 393,
+      "sha256": "65a4258db6754294f3dee79331d4a28bf6e9171a177c763fa91db6893b79f3e9"
+    },
+    "LTCUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 393,
+      "sha256": "4b6af72a8136756a13b82672af8d224a1f6606a917b6b581a5591dbe844d16dd"
+    },
+    "SUIUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 385,
+      "sha256": "9f9d3300304285c00ff6a9e1b1728683737f68886ff086ef763afe9725f18e72"
+    },
+    "NEARUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 382,
+      "sha256": "83d1747df04bf13b89b4fb56b68af61272ae8b05d27699166f428fbf3b79bd78"
+    },
+    "DOTUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 389,
+      "sha256": "a705f537cb131fe526cd060e6d3d1370f8d47a0986983ceb394fb06f1a134e0c"
+    },
+    "TRXUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 398,
+      "sha256": "1bbba77ae95f1ff946970240af2dd09e9da9240509c4a89945ff60b8295b9671"
+    },
+    "BCHUSDT": {
+      "first_open_ms": 1731355200000,
+      "rows": 388,
+      "sha256": "80be52d6dbadbd03da1b4f96fcb1421ad7d00a95058b848d6dd263f61d881d01"
+    }
+  }
+}

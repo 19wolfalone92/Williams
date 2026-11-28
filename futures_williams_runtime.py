@@ -308,6 +308,7 @@ class FuturesWilliamsScanner:
             client, base_interval=self.interval, intervals=[self.interval]
         )
         self.latest_directional_view: dict[str, dict] = {}
+        self.history_readiness: dict[str, dict] = {}
         self.decision_traces: dict[str,dict] = {}
         self.latest_edition_observations: dict[str,list] = {}
         self.wave_reports: dict[str, WaveHierarchy] = {}
@@ -467,21 +468,53 @@ class FuturesWilliamsScanner:
 
     def analyse(self, symbol: str) -> list[FuturesCandidate]:
         symbol = str(symbol).upper()
+        self.last_signal_profile_error = None
+        self.decision_traces.pop(symbol, None)
+        self.latest_directional_view.pop(symbol, None)
+        self.latest_edition_observations.pop(symbol, None)
+        self.latest_ntd_research.pop(symbol, None)
+        readiness = {"state":"NOT_VERIFIED", "reason":"HISTORY_NOT_READ",
+                     "raw_count":0, "closed_count":0, "attempts":0}
+        self.history_readiness[symbol] = readiness
+
+        def blocked(reason):
+            self.last_signal_profile_error = reason
+            readiness.update(state="BLOCKED", reason=reason)
+            self.decision_traces[symbol] = {"state":"ANALYSIS_FAILED","reason":reason,
+                                            "books":[],"can_place_orders":False}
+            return []
+
         info = self.client.exchange_info(symbol)
         tick = self._tick(info)
-        if tick <= 0:
-            return []
+        if not math.isfinite(tick) or tick <= 0:
+            return blocked("SYMBOL_TICK_UNVERIFIED")
 
         requested_limit = (canonical_alligator_raw_history_limit() if self.interval == "1h"
                            else max(180, int(os.getenv("SCANNER_KLINE_LIMIT", "220"))))
-        frame = fetch_klines(self.client, symbol, self.interval, limit=requested_limit)
-        if self.interval == "1h" and len(frame) < CANONICAL_ALLIGATOR_RAW_BARS:
-            return []
-        if self.interval != "1h" and len(frame) < 110:
-            return []
-        closed = closed_strategy_frame(frame,self.interval,int(time.time()*1000)+int(getattr(self.client,"time_offset_ms",0)))
-        if self.interval == "1h" and len(closed) < CANONICAL_ALLIGATOR_WARMUP_BARS:
-            return []
+        def load(limit):
+            readiness["attempts"] += 1
+            raw = fetch_klines(self.client, symbol, self.interval, limit=limit)
+            now = int(time.time()*1000)+int(getattr(self.client,"time_offset_ms",0))
+            bars = closed_strategy_frame(raw,self.interval,now)
+            readiness.update(raw_count=len(raw),closed_count=len(bars),requested_limit=limit)
+            return raw,bars
+        try:
+            frame,closed = load(requested_limit)
+            # One bounded recovery read, isolated to the affected symbol.
+            # Do not synthesize candles or reduce the source warmup.
+            if self.interval == "1h" and requested_limit < 1000 and (
+                    len(frame)<CANONICAL_ALLIGATOR_RAW_BARS or
+                    len(closed)<CANONICAL_ALLIGATOR_WARMUP_BARS):
+                frame,closed = load(1000)
+        except Exception as exc:
+            readiness["error_type"] = type(exc).__name__
+            return blocked("HISTORY_FETCH_FAILED")
+        if self.interval == "1h" and (len(frame)<CANONICAL_ALLIGATOR_RAW_BARS or
+                len(closed)<CANONICAL_ALLIGATOR_WARMUP_BARS):
+            return blocked("H1_HISTORY_WARMUP_INSUFFICIENT")
+        if self.interval != "1h" and len(closed)<110:
+            return blocked("HISTORY_WARMUP_INSUFFICIENT")
+        readiness.update(state="DEPTH_READY",reason=None)
         ind = calculate_indicators(closed, self.config)
         # Do not mix NTD fifth-dimension entries into TC2 exchange order gate.
         # A diagnostic error must not abort existing position protection.
@@ -510,8 +543,8 @@ class FuturesWilliamsScanner:
             except Exception:
                 source_error = "H1_HISTORY_UNVERIFIED"
             if source_error:
-                self.last_signal_profile_error = source_error
-                return []
+                return blocked(source_error)
+        readiness.update(state="READY",reason=None)
         observer_errors = {}
         try:
             wave_snapshot = self.wave_engine.build_snapshot(self.interval,closed,degree="EXECUTION")
@@ -726,6 +759,7 @@ class FuturesWilliamsScanner:
     def scan(self) -> list[FuturesCandidate]:
         result: list[FuturesCandidate] = []
         self.latest_directional_view = {}
+        self.history_readiness = {}
         self.last_scan_status = {
             "state": "RUNNING",
             "reason": None,
@@ -775,6 +809,7 @@ class FuturesWilliamsScanner:
             "failures": failures,
             "directional_context": dict(self.latest_directional_view),
             "decision_traces":dict(self.decision_traces),
+            "history_readiness":dict(self.history_readiness),
             "execution_policy":execution_policy_snapshot(),
             "edition_observations":dict(self.latest_edition_observations),
             "wave_hierarchy": {s: r.to_dict() for s,r in self.wave_reports.items()},
