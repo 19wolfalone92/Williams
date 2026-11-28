@@ -364,8 +364,89 @@ class Database:
         if not self._transaction_active:
             self.conn.commit()
 
+    def prepare_campaign_intent(self, intent, campaign, *, trigger_price):
+        """Persist the exact new-risk intent in the already-open reservation transaction.
+
+        PREPARED proves no admission started; DISPATCHING/AMBIGUOUS require
+        reconciliation, never an automatic POST retry. The event is a durable
+        audit record, not a second order queue or an exchange acknowledgment.
+        """
+        from dataclasses import asdict
+        import hashlib
+        if not self._transaction_active or intent.purpose not in {"CAMPAIGN_ENTRY","CAMPAIGN_ADD_ON"}:
+            raise RuntimeError("OUTBOX_REQUIRES_RESERVATION_TRANSACTION")
+        row = self.get_campaign(intent.campaign_id)
+        if (row is None or row["state_revision"] != campaign.state_revision
+                or row["symbol"] != intent.symbol or row["side"] != intent.side
+                or json.loads(row["tags_json"] or "{}").get("pending_order_client_id") != intent.client_order_id
+                or row["pending_risk_quote"] != float(intent.risk_quote)):
+            raise RuntimeError("OUTBOX_RESERVATION_MISMATCH")
+        payload = {"schema": "CAMPAIGN_INTENT_V1", "intent": asdict(intent),
+                   "campaign_revision": campaign.state_revision, "trigger_price": str(trigger_price)}
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if self.save_execution_intent(intent,"PREPARED") is not True:
+            raise RuntimeError("OUTBOX_INTENT_ID_CONFLICT")
+        self.save_execution_event(intent.intent_id,"OUTBOX_PREPARED",
+            {"payload": raw, "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()})
+
     @_db_locked
     def save_execution_intent(self, intent, status, reason=''):
+        # Exposure transport must never overwrite a previous accepted or
+        # uncertain operation, even from a second process using the same ID.
+        exposure = {"CAMPAIGN_ENTRY","CAMPAIGN_ADD_ON"}
+        if intent.purpose in exposure:
+            with self.transaction():
+                row = self.conn.execute("SELECT * FROM execution_intents WHERE intent_id=?",
+                                        (intent.intent_id,)).fetchone()
+                if row is not None:
+                    if (row["symbol"],row["side"],row["order_type"],row["purpose"],
+                            row["required_context_versions_json"],row["hypothesis_id"],
+                            row["invalidation_level"],row["client_order_id"]) != (
+                            intent.symbol,intent.side,intent.order_type,intent.purpose,
+                            json.dumps(dict(intent.required_context_versions),sort_keys=True),
+                            intent.hypothesis_id,float(intent.invalidation_level or 0.0),
+                            intent.client_order_id):
+                        return False
+                    allowed = {"PREPARED": {"PENDING"}, "PENDING": {"DISPATCHING","BLOCKED"},
+                               "DISPATCHING": {"SUBMITTED","AMBIGUOUS","BLOCKED"}}
+                    if status not in allowed.get(row["status"],set()):
+                        return False
+                    if row["status"] == "PREPARED":
+                        from dataclasses import asdict
+                        import hashlib
+                        prepared = self.conn.execute(
+                            "SELECT payload_json FROM execution_events WHERE intent_id=? AND event='OUTBOX_PREPARED'",
+                            (intent.intent_id,)).fetchall()
+                        if len(prepared) != 1:
+                            return False
+                        try:
+                            saved = json.loads(prepared[0]["payload_json"])
+                            raw = saved["payload"]
+                            if hashlib.sha256(raw.encode("utf-8")).hexdigest()!=saved["sha256"]:
+                                return False
+                            expected = json.loads(raw)["intent"]
+                            actual = json.loads(json.dumps(asdict(intent),allow_nan=False))
+                            if expected != actual:
+                                return False
+                        except (TypeError,ValueError,KeyError):
+                            return False
+                    return self.conn.execute(
+                        "UPDATE execution_intents SET status=?,reason=? WHERE intent_id=? AND status=?",
+                        (status,reason,intent.intent_id,row["status"])).rowcount==1
+                if status not in {"PREPARED","PENDING"}:
+                    return False
+                if intent.client_order_id and self.conn.execute(
+                        "SELECT 1 FROM execution_intents WHERE client_order_id=? AND purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON')",
+                        (intent.client_order_id,)).fetchone() is not None:
+                    return False
+                self.conn.execute(
+                    "INSERT INTO execution_intents(intent_id,symbol,side,order_type,purpose,"
+                    "required_context_versions_json,hypothesis_id,invalidation_level,status,reason,client_order_id)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (intent.intent_id,intent.symbol,intent.side,intent.order_type,intent.purpose,
+                     json.dumps(dict(intent.required_context_versions),sort_keys=True),intent.hypothesis_id,
+                     float(intent.invalidation_level or 0.0),status,reason,intent.client_order_id))
+                return True
         self.conn.execute(
             '''INSERT OR REPLACE INTO execution_intents(
                 intent_id,symbol,side,order_type,purpose,

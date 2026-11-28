@@ -2300,22 +2300,23 @@ class FuturesWilliamsRuntime:
             self.engine.arm_entry(campaign, signal)
             self._set_state(symbol, "ENTRY_PENDING")
 
-        intent = OrderIntent.new(
-            symbol,
-            signal.side,
-            "MARKET" if market_close else "STOP_MARKET",
-            required_context_versions={},
-            hypothesis_id=f"WILLIAMS_{signal.signal_type.value}",
-            invalidation_level=stop,
-            quantity=self.client.decimal_format(qty),
-            client_order_id=cid,
-            purpose="CAMPAIGN_ENTRY",
-            permission_interval=signal.timeframe,
-            campaign_id=campaign.campaign_id,
-            signal_id=signal.signal_id,
-            risk_quote=risk_quote,
-            capital_reserved_quote=campaign.capital_reserved_quote,
-        )
+            intent = OrderIntent.new(
+                symbol,
+                signal.side,
+                "MARKET" if market_close else "STOP_MARKET",
+                required_context_versions={},
+                hypothesis_id=f"WILLIAMS_{signal.signal_type.value}",
+                invalidation_level=stop,
+                quantity=self.client.decimal_format(qty),
+                client_order_id=cid,
+                purpose="CAMPAIGN_ENTRY",
+                permission_interval=signal.timeframe,
+                campaign_id=campaign.campaign_id,
+                signal_id=signal.signal_id,
+                risk_quote=risk_quote,
+                capital_reserved_quote=campaign.capital_reserved_quote,
+            )
+            self.db.prepare_campaign_intent(intent,campaign,trigger_price=trigger)
         try:
             result = self._submit(
                 intent,
@@ -2505,21 +2506,22 @@ class FuturesWilliamsRuntime:
                 risk_quote=risk_quote,
                 capital_reserved_quote=campaign.capital_reserved_quote,
             )
-        intent = OrderIntent.new(
-            signal.symbol,
-            signal.side,
-            "MARKET" if market_close else "STOP_MARKET",
-            required_context_versions={},
-            hypothesis_id=f"WILLIAMS_ADD_{signal.signal_type.value}",
-            invalidation_level=stop,
-            quantity=self.client.decimal_format(qty),
-            client_order_id=cid,
-            purpose="CAMPAIGN_ADD_ON",
-            campaign_id=campaign.campaign_id,
-            signal_id=signal.signal_id,
-            risk_quote=risk_quote,
-            capital_reserved_quote=campaign.capital_reserved_quote,
-        )
+            intent = OrderIntent.new(
+                signal.symbol,
+                signal.side,
+                "MARKET" if market_close else "STOP_MARKET",
+                required_context_versions={},
+                hypothesis_id=f"WILLIAMS_ADD_{signal.signal_type.value}",
+                invalidation_level=stop,
+                quantity=self.client.decimal_format(qty),
+                client_order_id=cid,
+                purpose="CAMPAIGN_ADD_ON",
+                campaign_id=campaign.campaign_id,
+                signal_id=signal.signal_id,
+                risk_quote=risk_quote,
+                capital_reserved_quote=campaign.capital_reserved_quote,
+            )
+            self.db.prepare_campaign_intent(intent,campaign,trigger_price=trigger)
         try:
             result = self._submit(
                 intent,

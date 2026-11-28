@@ -232,6 +232,12 @@ class ExecutionBarrier:
                     "client_order_id": intent.client_order_id,
                 },
             )
+            # A committed dispatch marker is required before any exposure
+            # transport. Recovery must query the original client order ID.
+            if intent.purpose in {"CAMPAIGN_ENTRY","CAMPAIGN_ADD_ON"} and not self._persist(intent,"DISPATCHING"):
+                reason = "durable_dispatch_claim_failed; exchange mutation blocked"
+                self._record("ERROR","execution_blocked",intent,reason)
+                return ExecutionResult(intent.intent_id,False,reason=reason)
             try:
                 response = submit()
             except ExposureNotSubmittedError as exc:

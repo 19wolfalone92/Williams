@@ -83,10 +83,13 @@ def audit_williams_h1_trade_quality(
     stress_report = _trade_stats(stressed[1], holdout_start)
     count = base_report["trades"]
     insufficient = count < min_holdout_trades
+    incomplete = not (original[2].get("entry_arbitration_complete") is True and
+                      stressed[2].get("entry_arbitration_complete") is True)
     # Healthy or negative numbers are displayed without granting authority.
     return {
         "schema": "WILLIAMS_TC2_CAUSAL_COST_STRESS_V1",
-        "status": "INSUFFICIENT_HOLDOUT_TRADES" if insufficient else
+        "status": "INCOMPLETE_CAUSAL_ENTRY_ORDER" if incomplete else
+                  "INSUFFICIENT_HOLDOUT_TRADES" if insufficient else
                   "RETROSPECTIVE_HOLDOUT_NOT_INDEPENDENTLY_CERTIFIED",
         "timeframe": "H1",
         "holdout_start_utc": holdout_start.isoformat(),
@@ -99,7 +102,7 @@ def audit_williams_h1_trade_quality(
         "baseline_holdout": base_report,
         "stressed_holdout": stress_report,
         "positive_holdout_net_pnl_both_cost_models": (
-            count >= min_holdout_trades and stress_report["trades"]>=min_holdout_trades and
+            not incomplete and count >= min_holdout_trades and stress_report["trades"]>=min_holdout_trades and
             base_report.get("net_pnl_usdt",0)>0 and stress_report.get("net_pnl_usdt",0)>0),
         "assumptions": (
             "Paper fill approximations; no order-book/spread/funding/partial-fill/reboot "

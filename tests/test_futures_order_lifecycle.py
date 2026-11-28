@@ -1260,3 +1260,37 @@ def test_r48_real_source_blocks_fabricated_validated_signal_before_post(monkeypa
     finally:
         bot.client.session.close()
         bot.db.conn.close()
+
+
+@pytest.mark.parametrize("side",["BUY","SELL"])
+def test_r53_prepared_intent_and_reserve_commit_before_submission(half_margin_entry, monkeypatch, side):
+    bot, exchange, candidate = half_margin_entry
+    def interrupt(intent,*args,**kwargs):
+        row=bot.db.conn.execute("SELECT status,client_order_id FROM execution_intents WHERE intent_id=?",
+                               (intent.intent_id,)).fetchone()
+        assert row["status"]=="PREPARED" and row["client_order_id"]==intent.client_order_id
+        owner=bot.db.get_campaign(intent.campaign_id)
+        assert owner["pending_risk_quote"]>0
+        raise RuntimeError("interrupt after durable prepare")
+    monkeypatch.setattr(bot,"_submit",interrupt)
+    with pytest.raises(RuntimeError,match="interrupt after durable prepare"):
+        bot._arm_entry(candidate(side))
+    assert bot.db.conn.execute("SELECT COUNT(*) FROM execution_events WHERE event='OUTBOX_PREPARED'").fetchone()[0]==1
+    assert not any(m=="POST" and p.endswith("algoOrder") for m,p,_ in exchange.calls)
+
+
+@pytest.mark.parametrize("side",["BUY","SELL"])
+def test_r53_failed_prepared_event_rolls_back_reservation(half_margin_entry, monkeypatch, side):
+    bot, exchange, candidate = half_margin_entry
+    old=bot.db.save_execution_event
+    def fail(intent_id,event,payload=None):
+        if event=="OUTBOX_PREPARED":
+            raise RuntimeError("outbox disk failure")
+        return old(intent_id,event,payload)
+    monkeypatch.setattr(bot.db,"save_execution_event",fail)
+    with pytest.raises(RuntimeError,match="outbox disk failure"):
+        bot._arm_entry(candidate(side))
+    assert not bot.db.open_campaigns()
+    assert bot.db.campaign_risk_reserved_quote()==0
+    assert bot.db.conn.execute("SELECT COUNT(*) FROM execution_intents WHERE purpose='CAMPAIGN_ENTRY'").fetchone()[0]==0
+    assert not any(m=="POST" and p.endswith("algoOrder") for m,p,_ in exchange.calls)

@@ -104,3 +104,25 @@ def test_execution_barrier_fails_closed_when_durable_intent_persistence_fails():
     assert result.accepted is False
     assert "durable_intent_persistence_failed" in result.reason
     assert called == []
+
+
+def test_outbox_dispatch_claim_prevents_repeat_after_restart(tmp_path):
+    from execution_barrier import OrderIntent
+    from dataclasses import replace
+    path = str(tmp_path / "outbox.sqlite")
+    a,b = Database(path),Database(path)
+    intent = OrderIntent.new("BTCUSDT","BUY","STOP_MARKET",{},purpose="CAMPAIGN_ENTRY",
+                             client_order_id="test-client",quantity="1")
+    assert a.save_execution_intent(intent,"PENDING") is True
+    assert b.save_execution_intent(intent,"PENDING") is False
+    assert b.save_execution_intent(replace(intent,intent_id="another"),"PENDING") is False
+    assert a.save_execution_intent(intent,"DISPATCHING") is True
+    assert b.save_execution_intent(intent,"DISPATCHING") is False
+    a.conn.close()
+    a=Database(path)
+    assert a.save_execution_intent(intent,"PENDING") is False
+    assert a.save_execution_intent(intent,"AMBIGUOUS") is True
+    assert b.save_execution_intent(intent,"PENDING") is False
+    assert b.save_execution_intent(intent,"BLOCKED") is False
+    assert a.conn.execute("SELECT status FROM execution_intents").fetchone()["status"]=="AMBIGUOUS"
+    a.conn.close();b.conn.close()

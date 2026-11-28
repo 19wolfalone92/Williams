@@ -54,3 +54,13 @@ def test_invalid_quality_parameters_and_bad_history_fail_closed():
     broken=frame().drop(frame().index[2])
     with pytest.raises(ValueError,match="continuous ordered"):
         audit_williams_h1_trade_quality(broken,{},PaperReplayConfig())
+
+
+def test_ambiguous_entry_order_is_not_positive_economic_evidence():
+    data=frame()
+    data.iloc[-2]=[100,102,98,100]
+    long=signal(int(data.index[9].timestamp()*1000))
+    short=replace(long,signal_id="short",side="SELL",trigger_price=99,protective_reference=103)
+    result=audit_williams_h1_trade_quality(data,{9:[long,short]},PaperReplayConfig(),min_holdout_trades=1)
+    assert result["status"]=="INCOMPLETE_CAUSAL_ENTRY_ORDER"
+    assert result["positive_holdout_net_pnl_both_cost_models"] is False
