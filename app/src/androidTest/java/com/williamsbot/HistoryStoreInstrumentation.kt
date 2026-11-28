@@ -21,6 +21,7 @@ class HistoryStoreInstrumentation : Instrumentation() {
             exerciseHistory()
             exerciseExecutionRevision()
             exerciseRecursiveChartCheckpoint()
+            exerciseScannerHistoryRecovery()
             result.putString("history_result","HISTORY_SQLITE_PASS")
             result.putString("stream","\nHISTORY_SQLITE_PASS\n")
             finish(Activity.RESULT_OK,result)
@@ -28,6 +29,45 @@ class HistoryStoreInstrumentation : Instrumentation() {
             result.putString("stream","\nHISTORY_SQLITE_FAIL: "+failure.stackTraceToString()+"\n")
             finish(Activity.RESULT_CANCELED,result)
         }
+    }
+
+    /** Same durable store and readiness loader used by NativeEngine, with a bounded
+     * offline data source. This does not claim network or process-kill coverage. */
+    private fun exerciseScannerHistoryRecovery() {
+        val app = targetContext
+        val name = "williams_scanner_r55_instrumentation.db"
+        val symbol = "BTCUSDT"
+        val hour = 3_600_000L
+        val cutoff = 1001L * hour
+        fun candle(n: Long) = MarketHistoryStore.Candle(n*hour,100.0,101.0,99.0,100.0,1.0,(n+1)*hour-1)
+        fun rows(store: MarketHistoryStore): List<CandleN> {
+            val snapshot = store.loadRecentSnapshot(symbol,"1h",500)
+            check(snapshot.continuous)
+            return snapshot.candles.map { CandleN(it.openTime,it.open,it.high,it.low,it.close,it.volume) }
+        }
+        app.deleteDatabase(name)
+        try {
+            val reads = mutableListOf<Int>()
+            MarketHistoryStore(app,name).use { store ->
+                store.upsertBatch(symbol,"1h",(502L..1000L).map { candle(it) })
+                check(rows(store).size == 499)
+                val recovered = loadScannerH1History({ limit ->
+                    reads += limit
+                    if (limit == 1000) store.upsertBatch(symbol,"1h",listOf(candle(501)))
+                    rows(store)
+                }, { cutoff })
+                check(recovered.size == 500 && reads == listOf(502,1000))
+                check(store.count(symbol,"1h") == 500L)
+            }
+            MarketHistoryStore(app,name).use { reopened ->
+                val restarted = loadScannerH1History({ limit ->
+                    check(limit == 502)
+                    rows(reopened)
+                }, { cutoff })
+                check(restarted.size == 500)
+                check(scannerH1HistoryBlocker(restarted, cutoff+hour) == "H1_SNAPSHOT_STALE")
+            }
+        } finally { app.deleteDatabase(name) }
     }
 
     private fun exerciseExecutionRevision() {

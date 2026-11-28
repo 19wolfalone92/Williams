@@ -4634,11 +4634,17 @@ private class NativeEngine(
                             if (!running || generation != runtimeGeneration) return@Callable false
                             var recent = emptyList<CandleN>()
                             var failure: Throwable? = null
-                            for (attempt in 0 until 3) {
+                            // The H1 loader owns its one bounded recovery read. Optional
+                            // context retains the existing startup retry policy.
+                            val attempts = if (frame == "1h") 1 else 3
+                            for (attempt in 0 until attempts) {
                                 val requiredCount = minStartupHistoryCandles(frame)
                                 val requestedCount = startupHistoryLimit(frame)
                                 val result = runCatching {
-                                    fetchCandles(symbol, frame, requestedCount)
+                                    if (frame == "1h") loadScannerH1History(
+                                        fetch = { rawLimit -> fetchCandles(symbol, frame, requestedCount, rawLimit) },
+                                        now = { futuresMarketData.exchangeNowMs() }
+                                    ) else fetchCandles(symbol, frame, requestedCount)
                                 }
                                 if (result.isSuccess) {
                                     recent = result.getOrDefault(emptyList())
@@ -4649,7 +4655,7 @@ private class NativeEngine(
                                 } else {
                                     failure = result.exceptionOrNull()
                                 }
-                                if (attempt < 2) {
+                                if (attempt + 1 < attempts) {
                                     try { Thread.sleep(500L * (attempt + 1)) }
                                     catch (_: InterruptedException) {
                                         Thread.currentThread().interrupt()
@@ -4967,8 +4973,10 @@ private class NativeEngine(
     private fun fetchCandles(
         symbol: String,
         frame: String,
-        limit: Int = 150
+        limit: Int = 150,
+        scannerRawLimit: Int? = null
     ): List<CandleN> {
+        require(scannerRawLimit == null || (frame == "1h" && scannerRawLimit in 1..1000))
         val normalizedSymbol = symbol.uppercase(Locale.US)
         require(normalizedSymbol in coreSymbols && frame in analysisFrames && limit in 1..1000)
         // Alligator-consuming H1/H4/D1 calculations need a converged closed-bar seed.
@@ -4982,7 +4990,8 @@ private class NativeEngine(
         if(durable.candles.isNotEmpty() &&
             !candleSeriesCurrent(durable.candles,frame,exchangeNowMs)) {
             check(catchUpNativeClosedCandles(normalizedSymbol,frame,durable.candles.last().t)) {
-                "HISTORY_CATCHUP_IN_PROGRESS_OR_UNVERIFIED: $normalizedSymbol/$frame"
+                if (scannerRawLimit != null) "H1_SNAPSHOT_STALE: HISTORY_CATCHUP_IN_PROGRESS_OR_UNVERIFIED: $normalizedSymbol/$frame"
+                else "HISTORY_CATCHUP_IN_PROGRESS_OR_UNVERIFIED: $normalizedSymbol/$frame"
             }
             durable=durableWorkingHistory(normalizedSymbol,frame,effectiveLimit)
         }
@@ -5011,7 +5020,7 @@ private class NativeEngine(
             else -> "1m"
         }
 
-        val sourceLimit = if (frame == sourceFrame) {
+        val sourceLimit = scannerRawLimit ?: if (frame == sourceFrame) {
             // Binance's newest native kline may still be FORMING and is never
             // accepted as a closed bar. Request two extra so a 160-closed-bar
             // M15 audit does not remain 159 new + one stale, gapped SQLite bar.
@@ -5076,7 +5085,9 @@ private class NativeEngine(
         // Never persist or accept an incomplete REST series as healed history.
         // A short outage leaves the old SQLite evidence intact for diagnosis.
         if (source.isNotEmpty() && !cachedFixedFrameKlinesValid(source, sourceFrame)) {
-            throw IllegalStateException("FUTURES_NATIVE_CANDLE_SEQUENCE_GAPPED_OR_INVALID: $normalizedSymbol/$sourceFrame")
+            val reason = if (scannerRawLimit == null) "FUTURES_NATIVE_CANDLE_SEQUENCE_GAPPED_OR_INVALID"
+                else if (source.any { !validNativeCandle(it) }) "H1_OHLC_UNVERIFIED" else "H1_HISTORY_GAP"
+            throw IllegalStateException("$reason: $normalizedSymbol/$sourceFrame")
         }
 
         // This is the missing persistence step diagnosed by the Log branch:
@@ -5127,10 +5138,22 @@ private class NativeEngine(
         val committed=durableWorkingHistory(normalizedSymbol,frame,effectiveLimit)
         val finalNow=futuresMarketData.exchangeNowMs()
         val verified=committed.candles.takeLast(effectiveLimit)
-        check(committed.continuous && cachedFixedFrameKlinesValid(verified,frame) &&
-            candleSeriesCurrent(verified,frame,finalNow) &&
-            historyStore.indicatorCacheRevision(normalizedSymbol,frame)==committed.revision) {
-            "HISTORY_DURABLE_WORKING_SET_NOT_CURRENT: $normalizedSymbol/$frame"
+        if (scannerRawLimit != null) {
+            check(historyStore.indicatorCacheRevision(normalizedSymbol,frame)==committed.revision) {
+                "H1_HISTORY_UNVERIFIED: revision changed during read"
+            }
+            // Return a short, committed prefix only to the readiness loader, never directly to analysis.
+            if (verified.isNotEmpty()) {
+                check(verified.all { validNativeCandle(it) }) { "H1_OHLC_UNVERIFIED" }
+                check(committed.continuous && cachedFixedFrameKlinesValid(verified,frame)) { "H1_HISTORY_GAP" }
+                check(candleSeriesCurrent(verified,frame,finalNow)) { "H1_SNAPSHOT_STALE" }
+            }
+        } else {
+            check(committed.continuous && cachedFixedFrameKlinesValid(verified,frame) &&
+                candleSeriesCurrent(verified,frame,finalNow) &&
+                historyStore.indicatorCacheRevision(normalizedSymbol,frame)==committed.revision) {
+                "HISTORY_DURABLE_WORKING_SET_NOT_CURRENT: $normalizedSymbol/$frame"
+            }
         }
         if(result.isNotEmpty()) candleCache[cacheKey]=now to verified
         return verified
@@ -9194,10 +9217,10 @@ private class NativeEngine(
             completedScans.submit(Callable<BaseAnalysis?> {
                 var stage = "FETCH_H1_CLOSED_CANDLES"
                 try {
-                    // The validated H1 startup history has 150 closed bars.
-                    // Do not trigger extra REST traffic just to demand 180.
-                    val candles = fetchCandles(symbol, "1h", 150)
-                    if (candles.size < 45) throw IllegalStateException("Insufficient closed H1 candles: " + candles.size)
+                    val candles = loadScannerH1History(
+                        fetch = { rawLimit -> fetchCandles(symbol, "1h", WILLIAMS_ALLIGATOR_WARMUP_BARS, rawLimit) },
+                        now = { futuresMarketData.exchangeNowMs() }
+                    )
                     // Observer-only historic TC2 exit study must not consume
                     // the 60s H1 scanner budget or block trade admission on
                     // SQLite/network. Reuse the already fetched immutable bars.
@@ -9253,7 +9276,10 @@ private class NativeEngine(
                     result
                 } catch (x: Exception) {
                     markScanProgress()
-                    symbolErrors[symbol] = h1ScannerExceptionDetail(stage, x)
+                    val detail = h1ScannerExceptionDetail(stage, x)
+                    symbolErrors[symbol] = if (stage == "FETCH_H1_CLOSED_CANDLES" &&
+                        scannerH1FailureReason(x) == "HISTORY_FETCH_FAILED") "HISTORY_FETCH_FAILED: $detail"
+                    else detail
                     null
                 }
             })
@@ -10311,7 +10337,7 @@ private class NativeEngine(
         return ExecutionMath.ceilToStep(price, tick)
     }
 
-    private fun symbolFilters(symbol: String): SymbolRules {
+    private fun symbolFilters(symbol: String, requireVerifiedTick: Boolean = false): SymbolRules {
         val normalized = symbol.uppercase(Locale.US)
         require(normalized in coreSymbols) { "Symbol is outside the approved Futures universe" }
         val now = System.currentTimeMillis()
@@ -10334,6 +10360,7 @@ private class NativeEngine(
         var marketMinQty = 0.0
         var marketMaxQty = Double.POSITIVE_INFINITY
         var tick = 0.000001
+        var verifiedTick = false
         var minPrice = 0.0
         var maxPrice = Double.POSITIVE_INFINITY
         var minNotional = 0.0
@@ -10363,7 +10390,9 @@ private class NativeEngine(
                     marketMaxQty = f.optString("maxQty").toDoubleOrNull() ?: marketMaxQty
                 }
                 "PRICE_FILTER" -> {
-                    tick = f.optString("tickSize").toDoubleOrNull() ?: tick
+                    val observedTick = f.optString("tickSize").toDoubleOrNull()
+                    verifiedTick = observedTick != null && observedTick.isFinite() && observedTick > 0.0
+                    tick = observedTick ?: tick
                     minPrice = f.optString("minPrice").toDoubleOrNull() ?: minPrice
                     maxPrice = f.optString("maxPrice").toDoubleOrNull() ?: maxPrice
                 }
@@ -10381,6 +10410,7 @@ private class NativeEngine(
                 "MAX_POSITION" -> maxPosition = f.optString("maxPosition").toDoubleOrNull() ?: maxPosition
             }
         }
+        if (requireVerifiedTick) check(verifiedTick) { "SYMBOL_TICK_UNVERIFIED" }
         require(step > 0.0 && tick > 0.0 && minQty > 0.0) { "Futures contract filters are incomplete for $normalized" }
         val decimals = ExecutionMath.decimalPlacesForIncrement(step)
         return SymbolRules(
@@ -10598,7 +10628,8 @@ private class NativeEngine(
     private val chartIndicatorMemo=ClosedStructureMemo<String,String>(256)
 
     private fun editionCampaignSignals(symbol:String,candles:List<CandleN>,frame:String,tick:Double,
-        profile:String=williamsUnifiedProfile,exitMode:Boolean=false):List<CampaignSignalN> {
+        profile:String=williamsUnifiedProfile,exitMode:Boolean=false,
+        strictScanner:Boolean=false):List<CampaignSignalN> {
         val bookSeriesBlocker = if(candles.any { !it.exchangeClosed }) "UNCONFIRMED_CLOSED_CANDLE"
             else williamsEditionSignalSeriesBlocker(
                 candles.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) }, frame
@@ -10616,6 +10647,7 @@ private class NativeEngine(
                         .put("as_of_close_ms", candles.lastOrNull()?.let { it.t+WILLIAMS_H1_MS } ?: 0L)
                         .put("signal_count", 0).put("can_place_orders", false).toString())
             }
+            if (strictScanner) error("H1_HISTORY_UNVERIFIED: $bookSeriesBlocker")
             return emptyList()
         }
         if(profile==williamsUnifiedProfile) {
@@ -10629,7 +10661,10 @@ private class NativeEngine(
                     .put("error_type",result.exceptionOrNull()?.javaClass?.simpleName ?: JSONObject.NULL)
                     .put("as_of_close_ms",candles.lastOrNull()?.let { it.t+WILLIAMS_H1_MS } ?: 0L)
                     .put("signal_count",result.getOrNull()?.size ?: 0).put("can_place_orders",false).toString())
-                result.getOrDefault(emptyList())
+                // Optional observers may fail without vetoing TC2. A failed TC2
+                // extractor, however, must not look like a successful empty scan.
+                if (strictScanner && source == williamsTc2Profile) result.getOrThrow()
+                else result.getOrDefault(emptyList())
             }.distinctBy { it.signalId }.sortedWith(
                 compareBy<CampaignSignalN> { it.signalBarTimeMs }.thenBy { it.signalId })
         }
@@ -10978,10 +11013,19 @@ private class NativeEngine(
     /** Reconstruct causal H1 prefixes so crossing the old H1 trigger does not erase the parent
      * while it waits for the next fresh H1 snapshot. Structural invalidation,
      * not age, owns TC2 signal validity. */
-    private fun h1ContextCampaignSignals(symbol:String,input:List<CandleN>,tick:Double):List<CampaignSignalN> {
+    private fun h1ContextCampaignSignals(symbol:String,input:List<CandleN>,tick:Double,
+        strictScanner:Boolean=false):List<CampaignSignalN> {
         val now=futuresMarketData.exchangeNowMs()
+        if (strictScanner) {
+            val blocker = scannerH1HistoryBlocker(input, now)
+            check(blocker == null) { blocker.orEmpty() }
+        }
         val bars=input.filter { it.t>0 && it.t+WILLIAMS_H1_MS<=now }
-        if(williamsClosedH1HistoryBlocker(bars.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) },now)!=null) return emptyList()
+        val historyBlocker=williamsClosedH1HistoryBlocker(bars.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) },now)
+        if (historyBlocker != null) {
+            if (strictScanner) error(historyBlocker)
+            return emptyList()
+        }
         val contractPrice=futuresMarketData.price(symbol)
         val out=mutableListOf<CampaignSignalN>()
         // Preserve the RAW closed-H1 candidates separately from those that
@@ -10990,7 +11034,8 @@ private class NativeEngine(
         val rawCurrent = mutableListOf<CampaignSignalN>()
         for(omitted in 0..minOf(4,bars.size-45)) {
             val prefix=bars.take(bars.size-omitted)
-            val signals=editionCampaignSignals(symbol,prefix,"1h",tick,if(omitted==0) williamsUnifiedProfile else williamsExecutionProfile)
+            val signals=editionCampaignSignals(symbol,prefix,"1h",tick,
+                if(omitted==0) williamsUnifiedProfile else williamsExecutionProfile, strictScanner=strictScanner)
             if (omitted == 0) rawCurrent.addAll(signals)
             out+=signals.filter { signal ->
                 if(signal.strategyProfile!=williamsTc2Profile || signal.role!="ENTRY") omitted==0 &&
@@ -11508,6 +11553,10 @@ private class NativeEngine(
             candle.exchangeClosed &&
                 futuresMarketData.isKlineOpenTimeClosed(candle.t,decisionFrame,decisionNow)
         }
+        if (campaignEngineEnabled) {
+            val blocker = scannerH1HistoryBlocker(workCandles, decisionNow)
+            check(blocker == null) { blocker.orEmpty() }
+        }
         val i = workCandles.lastIndex
         if (i < 40) {
             return BaseAnalysis(
@@ -11537,13 +11586,12 @@ private class NativeEngine(
         val breakoutDistance=closedMetrics.breakoutDistance
         val preliminaryWave=closedMetrics.wave
 
-        val campaignRules = runCatching { symbolFilters(symbol) }.getOrNull()
-        val campaignTick = campaignRules?.tick ?: 0.0
+        val campaignTick = if (campaignEngineEnabled) symbolFilters(symbol, requireVerifiedTick = true).tick else 0.0
         val campaignSignals = if (campaignEngineEnabled && campaignTick > 0.0) {
             // Build both directional hypotheses from the same exchange-confirmed
             // closed H1 series. Candidates reach execution only through the native
             // Futures coordinator after context, risk, and reconciliation gates pass.
-            h1ContextCampaignSignals(symbol,workCandles,campaignTick)
+            h1ContextCampaignSignals(symbol,workCandles,campaignTick, strictScanner=true)
         } else {
             emptyList()
         }
