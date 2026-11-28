@@ -39,7 +39,7 @@ class HistoryStoreInstrumentation : Instrumentation() {
             // Actual v2 schema with an existing intent journal, then upgrade in place.
             app.openOrCreateDatabase(name, 0, null).use { db ->
                 db.execSQL("CREATE TABLE runtime_state(state_key TEXT PRIMARY KEY NOT NULL,state_value TEXT NOT NULL,updated_at_ms INTEGER NOT NULL)")
-                db.execSQL("INSERT INTO runtime_state VALUES(?,?,?)", arrayOf(key,"[]",1L))
+                db.execSQL("INSERT INTO runtime_state VALUES(?,?,?)", arrayOf<Any>(key,"[]",1L))
                 db.version = 2
             }
             FuturesExecutionStore(app,name).use { first ->
