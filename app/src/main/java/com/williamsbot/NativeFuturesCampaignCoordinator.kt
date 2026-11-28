@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 import java.io.IOException
+import java.math.BigDecimal
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -465,16 +466,19 @@ internal fun futuresCampaignReservedRisk(owner:JSONObject,all:JSONArray):Double=
  * quantity/entry/initial stop, without releasing any residual fill liability.
  * Missing/corrupt evidence is UNKNOWN, not zero.
  */
-internal fun futuresQuoteRiskUsdt(row:JSONObject):Double {
-    fun positive(key:String):Double? = row.optDouble(key,Double.NaN).takeIf { it.isFinite() && it>0 }
-    if(row.has("risk_quote_usdt")) return positive("risk_quote_usdt") ?: Double.NaN
+internal fun futuresQuoteRiskDecimal(row:JSONObject):BigDecimal? {
+    // Decimal strings preserve exchange/persisted money exactly. Older
+    // JSON numeric values retain only the precision originally stored.
+    fun positive(key:String):BigDecimal? =
+        row.optString(key,"").toBigDecimalOrNull()?.takeIf { it.signum()>0 && it.precision()<=128 && it.scale() in -128..128 }
+    if(row.has("risk_quote_usdt")) return positive("risk_quote_usdt")
     val budget=positive("risk_budget_usdt")
-    if(row.has("risk_budget_usdt") && budget==null) return Double.NaN
+    if(row.has("risk_budget_usdt") && budget==null) return null
     if(row.has("risk_reservation_adjusted_at_ms")) {
         // Old builds did not persist the adjustment's monetary basis.
         // Keep at least the original budget and observed actual loss.
-        val measured=positive("actual_all_in_stop_loss_usdt") ?: return Double.NaN
-        return maxOf(budget ?: 0.0,measured)
+        val measured=positive("actual_all_in_stop_loss_usdt") ?: return null
+        return maxOf(budget ?: BigDecimal.ZERO,measured)
     }
     if(budget!=null) return budget
     val historic=positive("risk_equity_snapshot_usdt")
@@ -483,20 +487,30 @@ internal fun futuresQuoteRiskUsdt(row:JSONObject):Double {
     val q=positive("quantity")
     val p=positive("entry_price")
     val s=positive("initial_protective_stop")
-    if(q!=null && p!=null && s!=null && pct!=null && pct<=FUTURES_MAX_ENTRY_RISK_PCT)
-        return q*(kotlin.math.abs(p-s)+p*.0035)
+    if(q!=null && p!=null && s!=null && pct!=null && pct<=FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal())
+        return q*((p-s).abs()+p*BigDecimal("0.0035"))
     // An exchange-confirmed orphan can establish its actual monetary loss,
     // but no pending/ambiguous order is released on that basis.
     if(campaignLifecycleStatus(row)=="OPEN_PROTECTED" && exchangeOrderStatus(row)=="FILLED" &&
         row.optString("protection_status")=="PROTECTED")
-        return positive("actual_all_in_stop_loss_usdt") ?: Double.NaN
-    return Double.NaN
+        return positive("actual_all_in_stop_loss_usdt")
+    return null
 }
+// Compatibility projection for existing UI/percentage diagnostics only.
+// The money cap itself never converts decimal reservations to binary64.
+internal fun futuresQuoteRiskUsdt(row:JSONObject):Double =
+    futuresQuoteRiskDecimal(row)?.toDouble() ?: Double.NaN
+
 internal fun futuresCampaignQuoteRiskComponents(owner:JSONObject,all:JSONArray,equity:Double):List<Double> =
     futuresCampaignRiskRows(owner,all).map { futuresQuoteRiskUsdt(it)/equity }
 
-internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equity:Double):String? {
-    if(!equity.isFinite() || equity<=0 || clientId.isBlank()) return "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
+internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equity:Double):String? =
+    if(!equity.isFinite()) "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
+    else futuresQuoteRiskTransportBlocker(all,clientId,equity.toBigDecimal())
+
+internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equity:BigDecimal):String? {
+    if(equity.signum()<=0 || equity.precision()>128 || equity.scale() !in -128..128 ||
+        clientId.isBlank()) return "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
     val active=(0 until all.length()).flatMap { i ->
         val row=all.optJSONObject(i) ?: return "QUOTE_RISK_LEDGER_JOURNAL_UNKNOWN"
         if(row.optString("intent_role","ENTRY")=="ENTRY") futuresCampaignRiskRows(row,all) else emptyList()
@@ -504,13 +518,11 @@ internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equi
     val candidates=active.filter { it.optString("client_id")==clientId }
     if(candidates.size!=1) return "QUOTE_RISK_LEDGER_RESERVATION_IDENTITY"
     // Compare monetary obligations directly, not a sum of rounded ratios.
-    val cap=equity.toBigDecimal()
-    val amounts=active.map { futuresQuoteRiskUsdt(it) }
-    if(amounts.any { !it.isFinite() || it<=0.0 }) return "QUOTE_RISK_LEDGER_RESERVATION_UNKNOWN"
+    val cap=equity
+    val money=active.map { futuresQuoteRiskDecimal(it) ?: return "QUOTE_RISK_LEDGER_RESERVATION_UNKNOWN" }
     val entryCap=cap.multiply(FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal())
     val portfolioCap=cap.multiply(FUTURES_MAX_PORTFOLIO_RISK_PCT.toBigDecimal())
     val tolerance="0.00000001".toBigDecimal()
-    val money=amounts.map { it.toBigDecimal() }
     if(money.any { it>entryCap+tolerance }) return "QUOTE_RISK_LEDGER_ENTRY_CAP"
     if(money.fold(java.math.BigDecimal.ZERO) { sum,amount -> sum+amount }>portfolioCap+tolerance)
         return "QUOTE_RISK_LEDGER_PORTFOLIO_CAP"
@@ -3567,7 +3579,7 @@ internal class NativeFuturesCampaignCoordinator(
                                 // permit risk to exceed the approved per-entry/portfolio limits.
                                 matchingIntent
                                     .put("risk_pct", riskAudit.actualAllInRiskPct)
-                                    .put("risk_quote_usdt", riskAudit.estimatedAllInLossUsdt)
+                                    .put("risk_quote_usdt", riskAudit.estimatedAllInLossUsdt.toBigDecimal().toPlainString())
                                     .put("risk_reservation_adjusted_at_ms", confirmedAt)
                                     .put("risk_reservation_adjustment_reason", "EXCHANGE_CONFIRMED_FILL_COST_RECONCILIATION")
                                     .put("actual_risk_audit_status", "PASS_RESERVATION_ADJUSTED")
@@ -4823,7 +4835,7 @@ internal class NativeFuturesCampaignCoordinator(
             .put("trade_mode", plan.tradeMode)
             .put("wave_context_at_entry", plan.waveContext)
             .put("risk_budget_usdt", preflightAccount.equityUsdt * plan.riskPct)
-            .put("risk_quote_usdt", preflightAccount.equityUsdt * plan.riskPct)
+            .put("risk_quote_usdt", (preflightAccount.equityUsdt.toBigDecimal() * plan.riskPct.toBigDecimal()).toPlainString())
             .put("risk_equity_snapshot_usdt", preflightAccount.equityUsdt)
             .put("risk_available_snapshot_usdt", preflightAccount.availableUsdt)
             .put("risk_gross_stop_loss_usdt", riskCheck.grossStopLossUsdt)
@@ -4946,9 +4958,9 @@ internal class NativeFuturesCampaignCoordinator(
             intent.put("half_margin_proof", marginProof)
             persistEntry()
             check(marginProof.getBoolean("allowed")) { marginProof.getString("blocker") }
-            val riskEquity=minOf(marginFirst.equity,marginSecond.equity).toDouble()
+            val riskEquity=minOf(marginFirst.equity,marginSecond.equity)
             futuresQuoteRiskTransportBlocker(currentIntents,plan.clientId,riskEquity)?.let { error(it) }
-            intent.put("quote_risk_equity_usdt",riskEquity)
+            intent.put("quote_risk_equity_usdt",riskEquity.toPlainString())
                 .put("quote_risk_verified_at_ms",clock())
             persistEntry()
             adapter.halfMarginTransportFence = { params ->

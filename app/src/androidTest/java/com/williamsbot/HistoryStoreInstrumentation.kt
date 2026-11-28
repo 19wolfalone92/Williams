@@ -20,6 +20,7 @@ class HistoryStoreInstrumentation : Instrumentation() {
         try {
             exerciseHistory()
             exerciseExecutionRevision()
+            exerciseRecursiveChartCheckpoint()
             result.putString("history_result","HISTORY_SQLITE_PASS")
             result.putString("stream","\nHISTORY_SQLITE_PASS\n")
             finish(Activity.RESULT_OK,result)
@@ -61,6 +62,67 @@ class HistoryStoreInstrumentation : Instrumentation() {
         } finally {
             app.deleteDatabase(name)
         }
+    }
+
+    private fun exerciseRecursiveChartCheckpoint() {
+        val app=targetContext
+        val name="williams_recursive_chart_instrumentation.db"
+        val symbol="BTCUSDT"
+        val frame="1h"
+        val h=3_600_000L
+        fun candle(n:Long,price:Double=100.0+n/10.0)=MarketHistoryStore.Candle(
+            n*h,price,price+1.0,price-1.0,price,5.0,(n+1)*h-1L)
+        fun med(snapshot:MarketHistoryStore.CandleSnapshot)=snapshot.candles.map {
+            ClosedMedianBar(it.openTime,(it.high+it.low)/2.0)
+        }
+        app.deleteDatabase(name)
+        try {
+            // Simulate v6-to-v7 migration on the existing history database.
+            MarketHistoryStore(app,name).use { store ->
+                store.upsertBatch(symbol,frame,(1L..500L).map { candle(it) })
+            }
+            SQLiteDatabase.openDatabase(app.getDatabasePath(name).path,null,
+                SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.execSQL("DROP TABLE recursive_chart_checkpoint")
+                db.version=6
+            }
+            val initial=MathStateProbe()
+            MarketHistoryStore(app,name).use { store ->
+                val snapshot=store.loadRecentSnapshot(symbol,frame,500)
+                val key="$symbol:$frame:seed=${snapshot.seedRevision}"
+                val state=IncrementalWilliamsMath()
+                initial.seed=state.update(key,med(snapshot))
+                initial.revision=snapshot.seedRevision
+                val payload=requireNotNull(state.checkpoint())
+                check(store.saveRecursiveChartCheckpoint(snapshot,payload))
+                store.upsertBatch(symbol,frame,listOf(candle(501)))
+                check(!store.saveRecursiveChartCheckpoint(snapshot,payload))
+            }
+            MarketHistoryStore(app,name).use { store ->
+                val snapshot=store.loadRecentSnapshot(symbol,frame,500)
+                check(snapshot.seedRevision==initial.revision)
+                val key="$symbol:$frame:seed=${snapshot.seedRevision}"
+                val bytes=checkNotNull(store.loadRecursiveChartCheckpoint(symbol,frame,
+                    snapshot.seedRevision,snapshot.revision,snapshot.candles.last().openTime))
+                val state=IncrementalWilliamsMath()
+                check(state.restore(key,bytes))
+                val full=store.loadRecentSnapshot(symbol,frame,501)
+                val expected=IncrementalWilliamsMath().update(key,med(full)).takeLast(500)
+                check(state.update(key,med(snapshot))==expected)
+                check(state.appendedPoints==1L)
+                check(store.saveRecursiveChartCheckpoint(snapshot,checkNotNull(state.checkpoint())))
+                store.upsertBatch(symbol,frame,listOf(candle(10,102.0)))
+                val corrected=store.loadRecentSnapshot(symbol,frame,500)
+                check(corrected.seedRevision==initial.revision+1L)
+                check(store.loadRecursiveChartCheckpoint(symbol,frame,corrected.seedRevision,
+                    corrected.revision,corrected.candles.last().openTime)==null)
+            }
+        } finally { app.deleteDatabase(name) }
+    }
+
+    private class MathStateProbe {
+        var seed:List<WilliamsMathPoint> = emptyList()
+        var revision:Long=0L
     }
 
     private fun exerciseHistory() {

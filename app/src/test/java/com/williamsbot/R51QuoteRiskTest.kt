@@ -23,6 +23,25 @@ class R51QuoteRiskTest {
         assertNotNull(futuresQuoteRiskTransportBlocker(JSONArray().put(a).put(b),"A",5000.0))
         assertNotNull(futuresQuoteRiskTransportBlocker(JSONArray().put(a).put(a),"A",5000.0))
     }
+    @Test fun decimalReservationAboveExactCapToleranceIsNotRoundedIntoAdmission() {
+        val a=row("A",12.5,5000.0)
+        a.put("risk_quote_usdt","12.5000000100000000001")
+        assertEquals("12.5000000100000000001",futuresQuoteRiskDecimal(a)?.toPlainString())
+        assertEquals("QUOTE_RISK_LEDGER_ENTRY_CAP",
+            futuresQuoteRiskTransportBlocker(JSONArray().put(a),"A","5000".toBigDecimal()))
+        a.put("risk_quote_usdt","12.5000000100000000000")
+        assertNull(futuresQuoteRiskTransportBlocker(JSONArray().put(a),"A","5000".toBigDecimal()))
+    }
+
+    @Test fun decimalPortfolioFenceUsesSignedEquityWithoutBinaryConversion() {
+        val rows=JSONArray().put(row("A",10.0,5000.0)).put(row("B",10.0,5000.0))
+            .put(row("C",10.0,5000.0))
+        assertNull(futuresQuoteRiskTransportBlocker(rows,"C","5000".toBigDecimal()))
+        // Existing 1e-8 quote tolerance is unchanged.
+        assertEquals("QUOTE_RISK_LEDGER_PORTFOLIO_CAP",
+            futuresQuoteRiskTransportBlocker(rows,"C","4999.9999983333333333333".toBigDecimal()))
+    }
+
     @Test fun historicalBasisAndUnresolvedPartialChildAreRetained() {
         val a=row("A",10.0,5000.0)
         a.remove("risk_quote_usdt")

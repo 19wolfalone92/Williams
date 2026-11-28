@@ -116,6 +116,34 @@ class IncrementalWilliamsMathTest {
         assertEquals(1L,another.appendedPoints)
     }
 
+    @Test fun checkpointRestartParityAcrossApprovedUniverseAndFiveFrames() {
+        val frames=mapOf("1d" to 86_400_000L,"4h" to 14_400_000L,
+            "1h" to 3_600_000L,"15m" to 900_000L,"5m" to 300_000L)
+        val symbols=APPROVED_FUTURES_SYMBOLS
+        assertEquals(15,symbols.size)
+        var verified=0
+        for((si,symbol) in symbols.withIndex()) for((frame,ms) in frames) {
+            val rng=Random(si*17+frame.hashCode())
+            val data=(1..900).map { n ->
+                ClosedMedianBar(n*ms,1.0+si*100.0+rng.nextDouble(0.0,100.0))
+            }
+            val reference=full(data)
+            val key="$symbol:$frame:seed=0"
+            var state=IncrementalWilliamsMath()
+            assertEquals(reference.take(500),state.update(key,data.take(500)))
+            for(end in listOf(501,577,638,711,900)) {
+                val recovered=IncrementalWilliamsMath()
+                assertTrue(recovered.restore(key,requireNotNull(state.checkpoint())))
+                assertEquals(reference.take(end).takeLast(500),
+                    recovered.update(key,data.take(end).takeLast(500)))
+                assertEquals(data.first().openMs,recovered.seedOpenMs)
+                state=recovered
+            }
+            verified++
+        }
+        assertEquals(75,verified)
+    }
+
     @Test fun damagedOrDifferentSeedCheckpointCannotReplaceLiveMath() {
         val state=IncrementalWilliamsMath()
         val key="BTC:1h:seed=0"
