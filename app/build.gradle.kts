@@ -46,7 +46,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = resolvedVersionCode
-        versionName = "4.64.63"
+        versionName = "4.64.64"
         buildConfigField("String", "SOURCE_REVISION", "\"$sourceRevision\"")
     }
 

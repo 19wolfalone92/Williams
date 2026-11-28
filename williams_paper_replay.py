@@ -12,6 +12,7 @@ from typing import Mapping, Sequence
 
 import pandas as pd
 from campaign_model import SignalRole, SignalSpec
+from williams_replay_events import ReplayEventJournal
 from williams_execution_policy import tc2_opposite_exit_profit_blocker
 
 
@@ -90,13 +91,56 @@ def _stop_fill(side: str, row, stop: float, slippage: float) -> float | None:
     return stop * (1 + slippage) if h >= stop else None
 
 
+def _resolve_entry_candidates(active, row, recorded_prefix=None):
+    """Select a modeled trigger, never an exchange-confirmed fill."""
+    touched = [p for p in active if (
+        float(row.high) >= p["trigger"] if p["side"] == "BUY"
+        else float(row.low) <= p["trigger"])]
+    if not touched:
+        return ("NONE", None) if recorded_prefix is None else ("AMBIGUOUS", None)
+    if len({(p["symbol"], p["strategy_profile"]) for p in active}) != 1:
+        return "AMBIGUOUS", None
+    at_open = [p for p in touched if (
+        float(row.open) >= p["trigger"] if p["side"] == "BUY"
+        else float(row.open) <= p["trigger"])]
+    if recorded_prefix is not None:
+        journal, stream, watermark = recorded_prefix
+        result = journal.evaluate(stream, complete_through=watermark)
+        if result.get("status") != "KNOWN":
+            return "AMBIGUOUS", None
+        registry = result["registry"]
+        family = {"REVERSAL": "WM1", "SUPER_AO": "WM2", "FRACTAL": "WM3"}
+        if set(registry) != {p["signal_id"] for p in active} or any(
+            registry[p["signal_id"]]["side"] != ("LONG" if p["side"] == "BUY" else "SHORT")
+            or registry[p["signal_id"]]["family"] != family.get(p["signal_type"])
+            for p in active):
+            return "AMBIGUOUS", None
+        first = result.get("first_trigger")
+        if result.get("owner") not in (None, first):
+            return "AMBIGUOUS", None
+        eligible = at_open if at_open else touched
+        chosen = next((p for p in eligible if p["signal_id"] == first), None)
+        return ("RECORDED_TRIGGER_MODEL_FILL", chosen) if chosen else ("AMBIGUOUS", None)
+    if len(at_open) == 1:
+        return "MODELED_OPEN_TRIGGER", at_open[0]
+    if len(at_open) > 1 or len({p["side"] for p in touched}) > 1:
+        return "AMBIGUOUS", None
+    target = (min if touched[0]["side"] == "BUY" else max)(p["trigger"] for p in touched)
+    nearest = [p for p in touched if p["trigger"] == target]
+    return ("MODELED_LEVEL_TRIGGER", nearest[0]) if len(nearest) == 1 else ("AMBIGUOUS", None)
+
+
 def run_williams_paper_replay(
     candles: pd.DataFrame,
     signals_by_bar: Mapping[int, Sequence[SignalSpec]],
     config: PaperReplayConfig | None = None,
+    *,
+    recorded_entry_prefixes: Mapping[int, tuple[ReplayEventJournal, str, int | None]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Replay candles causally; signals at bar i can first fill on bar i+1.
 
+    Ambiguous opposing or tied triggers are excluded and mark replay incomplete.
+    Recorded source triggers produce modeled fills, not signed executions.
     When entry and stop are both inside one OHLC candle, stop-first is assumed.
     This avoids optimistic intrabar ordering and does not substitute a market
     entry after the original conditional trigger has already been crossed.
@@ -127,6 +171,9 @@ def run_williams_paper_replay(
 
     balance = cfg.starting_equity_usdt
     pending = None
+    pending_candidates = {}
+    ambiguous_entry_bars = 0
+    recorded_entry_triggers = 0
     position = None
     used: set[str] = set()
     opposition: dict[str, tuple[int, SignalSpec]] = {}
@@ -241,13 +288,26 @@ def run_williams_paper_replay(
                     if close < proposal < position["stop"]:
                         position["stop"] = proposal
 
-        if position is None and pending is not None and not exited:
-            if pending["expires_at_ms"] and bar_open_ms >= pending["expires_at_ms"]:
-                expired_pending_entries += 1
-                pending = None
-            elif i - pending["created_i"] > cfg.max_pending_bars:
-                pending = None
-            elif i > pending["created_i"]:
+        pending = None
+        if position is None and not exited:
+            for key, candidate in list(pending_candidates.items()):
+                if candidate["expires_at_ms"] and bar_open_ms >= candidate["expires_at_ms"]:
+                    expired_pending_entries += 1
+                    del pending_candidates[key]
+                elif i - candidate["created_i"] > cfg.max_pending_bars:
+                    del pending_candidates[key]
+            active = [p for p in pending_candidates.values() if i > p["created_i"]]
+            prefix = (recorded_entry_prefixes or {}).get(i)
+            decision, pending = _resolve_entry_candidates(active, row, prefix)
+            if decision == "AMBIGUOUS":
+                ambiguous_entry_bars += 1
+                pending_candidates.clear()
+                # Incomplete replay, not proof that the account remained flat.
+                exited = True
+            elif pending is not None:
+                if decision == "RECORDED_TRIGGER_MODEL_FILL":
+                    recorded_entry_triggers += 1
+                pending_candidates.clear()
                 entry = _entry_fill(pending["side"], row, pending["trigger"], slip)
                 if entry is not None:
                     stop_exit = pending["stop"] * (1 - slip if pending["side"] == "BUY" else 1 + slip)
@@ -285,19 +345,22 @@ def run_williams_paper_replay(
 
         # Signal is known only at this bar's close. Never fill it retroactively.
         if position is None and not entered and not exited:
-            fresh = [x for x in candidates if x.signal_id not in used]
-            if fresh:
-                signal = fresh[0]  # extractor order is the strategy's priority order
-                if pending is None or signal.signal_bar_time_ms > pending["signal_time_ms"]:
-                    used.add(signal.signal_id)
-                    pending = {
-                        "symbol": signal.symbol, "side": signal.side.upper(),
-                        "signal_id": signal.signal_id, "signal_type": signal.signal_type.value,
-                        "signal_time_ms": signal.signal_bar_time_ms, "created_i": i,
-                        "expires_at_ms": signal.expires_at_ms,
-                        "strategy_profile":signal.strategy_profile,
-                        "trigger": float(signal.trigger_price), "stop": float(signal.protective_reference),
-                    }
+            for signal in candidates:
+                if signal.signal_id in used:
+                    continue
+                key = (signal.symbol, signal.strategy_profile, signal.side.upper(), signal.signal_type.value)
+                previous = pending_candidates.get(key)
+                if previous is not None and signal.signal_bar_time_ms <= previous["signal_time_ms"]:
+                    continue
+                used.add(signal.signal_id)
+                pending_candidates[key] = {
+                    "symbol": signal.symbol, "side": signal.side.upper(),
+                    "signal_id": signal.signal_id, "signal_type": signal.signal_type.value,
+                    "signal_time_ms": signal.signal_bar_time_ms, "created_i": i,
+                    "expires_at_ms": signal.expires_at_ms,
+                    "strategy_profile": signal.strategy_profile,
+                    "trigger": float(signal.trigger_price), "stop": float(signal.protective_reference),
+                }
 
         # A formation is observed at this close. Its price may trigger only
         # on a later bar, and only under the source that owns this campaign.
@@ -312,7 +375,7 @@ def run_williams_paper_replay(
             "time": timestamp, "balance_usdt": balance, "unrealized_pnl_usdt": unrealized,
             "equity_usdt": balance + unrealized,
             "position": ("LONG" if position["side"] == "BUY" else "SHORT") if position else "FLAT",
-            "pending_signal_id": pending["signal_id"] if pending else "",
+            "pending_signal_id": ",".join(sorted(p["signal_id"] for p in pending_candidates.values())),
         })
 
     if position is not None:
@@ -348,6 +411,9 @@ def run_williams_paper_replay(
         "net_return_pct": (ending / cfg.starting_equity_usdt - 1) * 100,
         "max_drawdown_pct": float(drawdown.min() * 100) if len(drawdown) else 0.0,
         "trades": len(trades), "ambiguous_opposition_bars": ambiguous_opposition_bars,
+        "ambiguous_entry_bars": ambiguous_entry_bars,
+        "recorded_entry_triggers": recorded_entry_triggers,
+        "entry_arbitration_complete": ambiguous_entry_bars == 0,
         "opposite_exits_blocked_by_profit_reserve": opposite_exits_blocked_by_profit_reserve,
         "expired_pending_entries": expired_pending_entries, "wins": wins, "losses": losses,
         "win_rate_pct": wins / len(trades) * 100 if len(trades) else 0.0,

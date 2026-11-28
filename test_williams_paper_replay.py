@@ -220,3 +220,80 @@ def test_future_dated_wise_man_cannot_trade_on_past_closed_h1(short):
     _,actual,_=run_williams_paper_replay(frame,{0:[genuine]})
     assert len(actual)==1
     assert actual.iloc[0].entry_time>=frame.index[1]
+
+
+def test_integrated_recorded_first_trigger_36(tmp_path):
+    import csv
+    import sqlite3
+    from pathlib import Path
+    from williams_replay_events import ReplayEvent, ReplayEventJournal
+    with Path(__file__).with_name("first-trigger-36-synthetic-cases.csv").open() as f:
+        cases = list(csv.DictReader(f))
+    assert len(cases) == 36
+    families = {"WM1": SignalType.REVERSAL, "WM2": SignalType.SUPER_AO, "WM3": SignalType.FRACTAL}
+    frame = candles([(100,100.5,99.5,100), (100,100.5,99.5,100), (100,102,98,100)])
+    conn = sqlite3.connect(tmp_path/"events.sqlite")
+    journal = ReplayEventJournal(conn)
+    try:
+        for index, case in enumerate(cases):
+            signals = {}
+            events = []
+            def emit(side, kind, family=""):
+                n = len(events)+1
+                events.append(ReplayEvent(str(n), n, signals[side].signal_id, kind,
+                                          side if kind=="FORMED" else "", family))
+            formation = case["formation_first"]
+            order = (formation, "SHORT" if formation=="LONG" else "LONG")
+            for bar, side in enumerate(order):
+                wm = case["long_wm"] if side=="LONG" else case["short_wm"]
+                signals[side] = SignalSpec.new(symbol="BTCUSDT", side="BUY" if side=="LONG" else "SELL",
+                    signal_type=families[wm], role=SignalRole.ENTRY, timeframe="1h",
+                    signal_bar_time_ms=int(frame.index[bar].timestamp()*1000),
+                    trigger_price=101 if side=="LONG" else 99,
+                    protective_reference=95 if side=="LONG" else 105)
+                emit(side,"FORMED",wm)
+                for kind in ("CONFIRMED","ADMITTED","ARMED"): emit(side,kind)
+            first = case["trigger_first"]
+            emit(first,"TRIGGER_CONFIRMED")
+            emit("SHORT" if first=="LONG" else "LONG","TRIGGER_CONFIRMED")
+            stream = str(index)
+            journal.append(stream, reversed(events))
+            _, trades, metrics = run_williams_paper_replay(frame, {0:[signals[order[0]]],1:[signals[order[1]]]},
+                recorded_entry_prefixes={2:(journal,stream,10)})
+            assert len(trades)==1
+            assert trades.iloc[0].direction==case["reference"]
+            assert metrics["recorded_entry_triggers"]==1
+            assert metrics["entry_arbitration_complete"]
+    finally:
+        conn.close()
+
+
+def test_ohlc_opposite_order_is_ambiguous_without_recorded_prefix():
+    frame = candles([(100,100.5,99.5,100),(100,102,98,100)])
+    _, trades, metrics = run_williams_paper_replay(frame,{0:[
+        signal("BUY",trigger=101,stop=95), signal("SELL",trigger=99,stop=105)]})
+    assert trades.empty
+    assert metrics["ambiguous_entry_bars"]==1
+    assert not metrics["entry_arbitration_complete"]
+
+
+@pytest.mark.parametrize("side",["BUY","SELL"])
+def test_same_side_first_passage_is_nearest_not_extractor_order(side):
+    from dataclasses import replace
+    frame = candles([(100,100.5,99.5,100),(100,104,96,100)])
+    buy=side=="BUY"
+    near=signal(side,trigger=101 if buy else 99,stop=95 if buy else 105)
+    far=replace(signal(side,trigger=103 if buy else 97,stop=95 if buy else 105),
+                signal_id="far",signal_type=SignalType.REVERSAL)
+    _, trades, metrics = run_williams_paper_replay(frame,{0:[far,near]})
+    assert len(trades)==1 and trades.iloc[0].signal_id==near.signal_id
+    assert metrics["entry_arbitration_complete"]
+
+
+def test_gap_across_two_levels_does_not_invent_first_passage():
+    from dataclasses import replace
+    frame = candles([(100,100.5,99.5,100),(104,105,103,104)])
+    near=signal("BUY",trigger=101,stop=95)
+    far=replace(signal("BUY",trigger=103,stop=95),signal_id="far",signal_type=SignalType.REVERSAL)
+    _, trades, metrics = run_williams_paper_replay(frame,{0:[far,near]})
+    assert trades.empty and metrics["ambiguous_entry_bars"]==1
