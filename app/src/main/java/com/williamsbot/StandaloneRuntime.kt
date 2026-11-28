@@ -13335,7 +13335,22 @@ private class NativeEngine(
         // Capture the seed and the points under one monitor; concurrent chart
         // requests must not label a result with another request's seed.
         val (mathPoints, chartSeedOpenMs)=if(chartContinuous) synchronized(math) {
+            // Only the live chart's own recursive state is restored; neither
+            // historical replay nor TC2 admission consumes this display checkpoint.
+            val durableView=!historical && sourceCandles.size==chartInput.candles.size &&
+                sourceCandles.isNotEmpty()
+            if(durableView && !math.isForKey(mathKey)) {
+                runCatching {
+                    historyStore.loadRecursiveChartCheckpoint(symbol,selectedInterval,
+                        chartInput.seedRevision,chartInput.revision,sourceCandles.last().t)
+                        ?.let { math.restore(mathKey,it) }
+                }
+            }
+            val before=math.appendedPoints
             val points=math.update(mathKey,medianBars)
+            if(durableView && math.appendedPoints!=before) runCatching {
+                math.checkpoint()?.let { historyStore.saveRecursiveChartCheckpoint(chartInput,it) }
+            }
             points to (math.seedOpenMs ?: medianBars.firstOrNull()?.openMs ?: 0L)
         } else List(sourceCandles.size) {
             WilliamsMathPoint(Double.NaN,Double.NaN,null,null,null)

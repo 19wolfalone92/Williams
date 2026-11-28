@@ -2,6 +2,11 @@ package com.williamsbot
 
 import java.util.ArrayDeque
 import java.util.Collections
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.security.MessageDigest
 
 internal const val WILLIAMS_ALLIGATOR_WARMUP_BARS = 500
 internal fun canonicalAlligatorWarmupReady(closedBars: Int): Boolean =
@@ -20,6 +25,20 @@ private class ExactRollingWindow(private val length:Int) {
         if(values.size==length) values.removeFirst()
         values.addLast(value)
     }
+    fun writeTo(out:DataOutputStream) {
+        out.writeInt(values.size)
+        values.forEach { out.writeDouble(it) }
+    }
+    fun readFrom(input:DataInputStream) {
+        val n=input.readInt()
+        require(n in 0..length)
+        values.clear()
+        repeat(n) {
+            val value=input.readDouble()
+            require(!value.isInfinite())
+            values.addLast(value)
+        }
+    }
     fun mean():Double {
         if(values.size!=length) return Double.NaN
         var sum=0.0
@@ -36,6 +55,28 @@ private class ShiftedSmma(private val period:Int,private val displacement:Int) {
     private var seed=0.0
     private var raw=Double.NaN
     private val tail=ArrayDeque<Double>(displacement+1)
+    fun writeTo(out:DataOutputStream) {
+        out.writeInt(count)
+        out.writeDouble(seed)
+        out.writeDouble(raw)
+        out.writeInt(tail.size)
+        tail.forEach { out.writeDouble(it) }
+    }
+    fun readFrom(input:DataInputStream) {
+        count=input.readInt()
+        seed=input.readDouble()
+        raw=input.readDouble()
+        val n=input.readInt()
+        require(count>=0 && seed.isFinite() && seed>=0.0 && !raw.isInfinite())
+        require(n==minOf(count,displacement))
+        require(if(count<period) raw.isNaN() else raw.isFinite() && raw>0.0)
+        tail.clear()
+        repeat(n) {
+            val value=input.readDouble()
+            require(!value.isInfinite() && (value.isNaN() || value>0.0))
+            tail.addLast(value)
+        }
+    }
     fun push(median:Double):Double? {
         count++
         if(count<=period) {
@@ -58,6 +99,17 @@ internal class WilliamsMathAccumulator {
     private val teeth=ShiftedSmma(8,5)
     private val lips=ShiftedSmma(5,3)
     private var lastOpen=Long.MIN_VALUE
+    internal fun writeTo(out:DataOutputStream) {
+        out.writeLong(lastOpen)
+        fast.writeTo(out);slow.writeTo(out);acceleration.writeTo(out)
+        jaw.writeTo(out);teeth.writeTo(out);lips.writeTo(out)
+    }
+    internal fun readFrom(input:DataInputStream,expectedLast:Long) {
+        lastOpen=input.readLong()
+        require(lastOpen==expectedLast)
+        fast.readFrom(input);slow.readFrom(input);acceleration.readFrom(input)
+        jaw.readFrom(input);teeth.readFrom(input);lips.readFrom(input)
+    }
     fun append(bar:ClosedMedianBar):WilliamsMathPoint {
         require(bar.openMs>lastOpen && bar.median.isFinite() && bar.median>0.0)
         lastOpen=bar.openMs
@@ -84,6 +136,72 @@ internal class IncrementalWilliamsMath {
         private set
     var rebuilds:Long=0L
         private set
+    @Synchronized fun isForKey(expectedKey:String):Boolean = key==expectedKey && input.isNotEmpty()
+
+    /**
+     * Versioned, checksummed checkpoint of the actual recursive accumulator
+     * and its bounded output window. Binary doubles retain the exact bits;
+     * JSON rounding or reseeding at a shifted viewport would change math.
+     * The caller must fence storage by the authoritative OHLCV revision.
+     */
+    @Synchronized fun checkpoint():ByteArray? {
+        if(input.size !in 1..6000 || output.size!=input.size || key.length>512) return null
+        val body=ByteArrayOutputStream()
+        DataOutputStream(body).use { out ->
+            out.writeInt(1)
+            out.writeUTF(key)
+            out.writeLong(requireNotNull(seedOpenMs))
+            out.writeInt(input.size)
+            input.forEachIndexed { i,bar ->
+                out.writeLong(bar.openMs);out.writeDouble(bar.median)
+                val p=output[i]
+                out.writeDouble(p.ao);out.writeDouble(p.ac)
+                out.writeDouble(p.jaw ?: Double.NaN)
+                out.writeDouble(p.teeth ?: Double.NaN)
+                out.writeDouble(p.lips ?: Double.NaN)
+            }
+            accumulator.writeTo(out)
+        }
+        val payload=body.toByteArray()
+        return MessageDigest.getInstance("SHA-256").digest(payload)+payload
+    }
+
+    /** Parse into temporary objects; failure leaves the existing state intact. */
+    @Synchronized fun restore(expectedKey:String,checkpoint:ByteArray):Boolean {
+        if(checkpoint.size !in 33..400_000 || expectedKey.length>512) return false
+        return try {
+            val body=checkpoint.copyOfRange(32,checkpoint.size)
+            require(MessageDigest.isEqual(checkpoint.copyOfRange(0,32),
+                MessageDigest.getInstance("SHA-256").digest(body)))
+            DataInputStream(ByteArrayInputStream(body)).use { data ->
+                require(data.readInt()==1 && data.readUTF()==expectedKey)
+                val seed=data.readLong()
+                val n=data.readInt()
+                require(n in 1..6000 && seed>0)
+                val bars=ArrayList<ClosedMedianBar>(n)
+                val points=ArrayList<WilliamsMathPoint>(n)
+                fun readValue():Double = data.readDouble().also { require(!it.isInfinite()) }
+                fun readLine():Double? = readValue().let { if(it.isNaN()) null else it.also { v -> require(v>0.0) } }
+                repeat(n) {
+                    val open=data.readLong()
+                    val median=readValue()
+                    require(open>=seed && open>(bars.lastOrNull()?.openMs ?: 0L) && median.isFinite() && median>0.0)
+                    bars.add(ClosedMedianBar(open,median))
+                    points.add(WilliamsMathPoint(readValue(),readValue(),readLine(),readLine(),readLine()))
+                }
+                val state=WilliamsMathAccumulator()
+                state.readFrom(data,bars.last().openMs)
+                require(data.read()==-1)
+                key=expectedKey
+                input=bars
+                output=Collections.unmodifiableList(points)
+                accumulator=state
+                seedOpenMs=seed
+                true
+            }
+        } catch (_:Exception) { false }
+    }
+
     @Synchronized fun update(nextKey:String,bars:List<ClosedMedianBar>):List<WilliamsMathPoint> {
         val next=bars.toList()
         require(next.all { it.openMs>0L && it.median.isFinite() && it.median>0.0 })

@@ -97,6 +97,40 @@ class IncrementalWilliamsMathTest {
         assertTrue(kotlin.math.abs(reference.jaw!! - warm220.jaw!!) > 1e-8)
     }
 
+    @Test fun durableCheckpointPreservesAlligatorAndAoAcAcrossRestartAndSlidingWindow() {
+        val state=IncrementalWilliamsMath()
+        val key="BTC:1h:seed=0"
+        state.update(key,bars.take(400))
+        val expected=full(bars)
+        val restored=IncrementalWilliamsMath()
+        assertTrue(restored.restore(key,requireNotNull(state.checkpoint())))
+        assertEquals(0L,restored.appendedPoints)
+        assertEquals(expected.take(401).takeLast(400),
+            restored.update(key,bars.take(401).takeLast(400)))
+        assertEquals(1L,restored.appendedPoints)
+        assertEquals(bars.first().openMs,restored.seedOpenMs)
+        val another=IncrementalWilliamsMath()
+        assertTrue(another.restore(key,requireNotNull(restored.checkpoint())))
+        assertEquals(expected.take(402).takeLast(400),
+            another.update(key,bars.take(402).takeLast(400)))
+        assertEquals(1L,another.appendedPoints)
+    }
+
+    @Test fun damagedOrDifferentSeedCheckpointCannotReplaceLiveMath() {
+        val state=IncrementalWilliamsMath()
+        val key="BTC:1h:seed=0"
+        val initial=state.update(key,bars.take(400))
+        val bytes=requireNotNull(state.checkpoint())
+        val damaged=bytes.clone().apply { this[lastIndex]=(this[lastIndex].toInt() xor 1).toByte() }
+        assertFalse(state.restore(key,damaged))
+        assertFalse(state.restore("BTC:1h:seed=1",bytes))
+        assertFalse(state.restore(key,bytes.copyOf(30)))
+        assertEquals(initial,state.update(key,bars.take(400)))
+        assertEquals(400L,state.appendedPoints)
+        val corrected=bars.take(400).mapIndexed { i,b -> if(i==100) b.copy(median=b.median+2.0) else b }
+        assertEquals(full(corrected),state.update("BTC:1h:seed=1",corrected))
+    }
+
     @Test fun flatPricesDoNotInventAoColourOrCrossing() {
         val flat=(1..100).map { ClosedMedianBar(it*3600000L,0.1) }
         assertEquals(full(flat),IncrementalWilliamsMath().update("FLAT:1h",flat))

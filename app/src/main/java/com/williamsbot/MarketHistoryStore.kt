@@ -63,6 +63,12 @@ internal val durableHistoryGapSchema = listOf(
     END"""
 )
 
+internal val recursiveChartCheckpointSchema = """CREATE TABLE IF NOT EXISTS recursive_chart_checkpoint(
+    symbol TEXT NOT NULL, interval TEXT NOT NULL,
+    seed_revision INTEGER NOT NULL, source_revision INTEGER NOT NULL,
+    last_open_ms INTEGER NOT NULL, payload BLOB NOT NULL,
+    PRIMARY KEY(symbol,interval))"""
+
 internal const val closedIndicatorModelVersion = "WILLIAMS_CLOSED_INDICATORS_V2"
 
 internal data class HistoryReadinessStatus(
@@ -134,7 +140,7 @@ internal fun historicBackfillComplete(prior: Boolean, update: Boolean?): Boolean
  * working set for calculations, so the complete history is never retained in RAM.
  */
 class MarketHistoryStore(context: Context, databaseName: String = "williams_market_history.db") :
-    SQLiteOpenHelper(context, databaseName, null, 6) {
+    SQLiteOpenHelper(context, databaseName, null, 7) {
 
     data class Candle(
         val openTime: Long,
@@ -188,6 +194,7 @@ class MarketHistoryStore(context: Context, databaseName: String = "williams_mark
         deviceWaveReplaySchema.forEach(db::execSQL)
         closedIndicatorCacheSchema.forEach(db::execSQL)
         durableHistoryGapSchema.forEach(db::execSQL)
+        db.execSQL(recursiveChartCheckpointSchema)
     }
 
     override fun onUpgrade(
@@ -243,6 +250,7 @@ class MarketHistoryStore(context: Context, databaseName: String = "williams_mark
         if(oldVersion<6) db.execSQL(
             "ALTER TABLE sync_state ADD COLUMN historical_revision INTEGER NOT NULL DEFAULT 0"
         )
+        if(oldVersion<7) db.execSQL(recursiveChartCheckpointSchema)
     }
 
     @Synchronized
@@ -461,6 +469,37 @@ class MarketHistoryStore(context: Context, databaseName: String = "williams_mark
             "SELECT revision FROM closed_indicator_cache_revision WHERE symbol=? AND interval=?",
             arrayOf(symbol,interval)
         ).use { if(it.moveToFirst()) it.getLong(0) else 0L }
+
+    // A pure append advances source_revision but does not invalidate the seed.
+    // A correction or late insertion changes seed_revision transactionally.
+    @Synchronized
+    internal fun loadRecursiveChartCheckpoint(symbol:String,interval:String,
+        seedRevision:Long,sourceRevision:Long,lastOpenMs:Long):ByteArray? {
+        val db=readableDatabase
+        return db.query("recursive_chart_checkpoint",arrayOf("payload"),
+            "symbol=? AND interval=? AND seed_revision=? AND source_revision<=? AND last_open_ms<=?",
+            arrayOf(symbol,interval,seedRevision.toString(),sourceRevision.toString(),lastOpenMs.toString()),
+            null,null,null).use { if(it.moveToFirst()) it.getBlob(0) else null }
+    }
+
+    @Synchronized
+    internal fun saveRecursiveChartCheckpoint(snapshot:CandleSnapshot,payload:ByteArray):Boolean {
+        if(!snapshot.continuous || snapshot.candles.isEmpty() || payload.size !in 33..400_000) return false
+        val db=writableDatabase
+        return db.transaction {
+            if(indicatorCacheRevision(snapshot.symbol,snapshot.interval)!=snapshot.revision ||
+                historySeedRevision(db,snapshot.symbol,snapshot.interval)!=snapshot.seedRevision ||
+                newest(snapshot.symbol,snapshot.interval)!=snapshot.candles.last().openTime)
+                return@transaction false
+            val row=ContentValues().apply {
+                put("symbol",snapshot.symbol);put("interval",snapshot.interval)
+                put("seed_revision",snapshot.seedRevision);put("source_revision",snapshot.revision)
+                put("last_open_ms",snapshot.candles.last().openTime);put("payload",payload)
+            }
+            db.insertWithOnConflict("recursive_chart_checkpoint",null,row,
+                SQLiteDatabase.CONFLICT_REPLACE)!=-1L
+        }
+    }
 
     /** Read a result only for an identical CLOSED working set and candle revision. */
     @Synchronized
