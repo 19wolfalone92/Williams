@@ -5826,6 +5826,7 @@ private class NativeEngine(
                     listOfNotNull(choice.first)
                 }
                 for (symbol in selected) {
+                    if(!currentGeneration()) return result
                     val observation = runCatching {
                         withCampaignMutation(symbol = symbol,
                             purpose = "SIGNED_MANUAL_PRICE_PROTECTED_STOP_HANDOFF",
@@ -5833,7 +5834,8 @@ private class NativeEngine(
                             allowKillLatched = true, allowReconcileRequired = true,
                             waitForDoorMs = waitForDoorMs
                         ) {
-                            futuresCampaignCoordinator.handoffManualPriceProtectedStop(
+                            if(!currentGeneration()) obsolete()
+                            else futuresCampaignCoordinator.handoffManualPriceProtectedStop(
                                 symbol,futuresApiKeyFingerprint(key()))
                         }
                     }.getOrElse { failure ->
@@ -5857,7 +5859,8 @@ private class NativeEngine(
             // private-stream reconciliation and never reach its failure branch.
             // Neither the reconciliation result nor entry authority is relaxed.
             if(!currentGeneration()) return result
-            runOperatorStopSupervisionIfDue()
+            runOperatorStopSupervisionIfDue(expectedRuntimeGeneration)
+            if(!currentGeneration()) return result
             // Diagnostics 24: maintenance reconciliation repeats every ~6-7s.
             // Clearing the read-only signed position cache on EVERY result
             // (including blocked/unowned-stop results) made the Active screen
@@ -7669,7 +7672,8 @@ private class NativeEngine(
         },"williams-recovery-book-analysis").apply { isDaemon=true; start() }
     }
 
-    private fun runOperatorStopSupervisionIfDue() {
+    private fun runOperatorStopSupervisionIfDue(expectedGeneration:Long?=null) {
+        if(expectedGeneration!=null && (!running || expectedGeneration!=runtimeGeneration)) return
         val now=System.currentTimeMillis()
         if(lastOperatorSupervisionAttemptMs>0L &&
             now>=lastOperatorSupervisionAttemptMs && now-lastOperatorSupervisionAttemptMs<10_000L) return
@@ -7682,8 +7686,8 @@ private class NativeEngine(
         // reconciliation result. Every mutation still acquires its own Door.
         // Resolve uncertain replacements in the safety lane before optional
         // review. Fetching H1/H4 must not hold the reconciliation lock.
-        manageOperatorSupervisedPositions(recoveryOnly=true)
-        val generation=runtimeGeneration
+        manageOperatorSupervisedPositions(recoveryOnly=true,expectedGeneration=expectedGeneration)
+        val generation=expectedGeneration ?: runtimeGeneration
         if(!running || !operatorSupervisionReviewInFlight.compareAndSet(false,true)) return
         try {
             Thread {
@@ -7718,7 +7722,12 @@ private class NativeEngine(
                         symbol,"OPERATOR_STOP_ACK_RECOVERY",
                         allowPaused=true,allowStopped=true,allowKillLatched=true,
                         allowReconcileRequired=true,waitForDoorMs=15_000L
-                    ) { futuresCampaignCoordinator.recoverOperatorSupervisedStop(symbol) }
+                    ) {
+                        if(!currentGeneration()) JSONObject().put("ok",false)
+                            .put("safe_rejection",true).put("mutation_attempted",false)
+                            .put("blocker","PROTECTION_RECOVERY_GENERATION_CHANGED")
+                        else futuresCampaignCoordinator.recoverOperatorSupervisedStop(symbol)
+                    }
                     if(!result.optBoolean("ok")) {
                         lastError="STOP_REPLACEMENT_UNRESOLVED "+symbol+": "+
                             result.optString("blocker","Binance proof incomplete")

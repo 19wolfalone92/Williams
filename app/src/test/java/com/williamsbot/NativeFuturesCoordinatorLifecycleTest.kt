@@ -590,6 +590,87 @@ class NativeFuturesCoordinatorLifecycleTest {
         }
     }
 
+    /** Error injection deliberately bypasses Exception handlers: it models
+     * an abrupt coordinator interruption, not Android process death. */
+    @Test fun durableEntryDispatchFenceSeparatesPreparedAndUncertainAcrossCoordinatorRestart() {
+        for (direction in NativeFuturesCampaignCoordinator.Direction.entries)
+        for (phase in listOf("PREPARED_NO_DISPATCH_V1","DISPATCH_ARMED_V1","ACKNOWLEDGED_V1")) {
+            val journal=Journal()
+            val exchange=Exchange(direction)
+            val signal="R57-${direction.name}-${phase}"
+            val planned=plan(direction).copy(signalId=signal)
+            val initial=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            assertTrue(initial.reconcile().getBoolean("ok"))
+            journal.afterWrite={ key, raw ->
+                if (key=="futures_campaign_intents_v2" && JSONArray(raw).length()>0 &&
+                    JSONArray(raw).getJSONObject(0).optString("entry_dispatch_phase")==phase)
+                    throw AssertionError("R57_INJECTED_CRASH")
+            }
+            try {
+                initial.submitPendingEntry(planned)
+                fail("fault was not reached: $phase")
+            } catch (crash: AssertionError) {
+                assertEquals("R57_INJECTED_CRASH",crash.message)
+            } finally { journal.afterWrite=null }
+            val posts=exchange.posts("/fapi/v1/algoOrder")
+            assertEquals(if(phase=="ACKNOWLEDGED_V1") 1 else 0,posts)
+            val before=JSONArray(journal.readState("futures_campaign_intents_v2")).getJSONObject(0)
+            assertTrue(isEntryCampaignReserved(before))
+            assertEquals(0, futuresQuoteRiskDecimal(before)!!.compareTo(java.math.BigDecimal("20")))
+            val restarted=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            val checked=restarted.reconcile()
+            val after=restarted.intentsSnapshot().getJSONObject(0)
+            assertEquals(posts,exchange.posts("/fapi/v1/algoOrder"))
+            when(phase) {
+                "PREPARED_NO_DISPATCH_V1" -> {
+                    assertTrue(checked.toString(),checked.getBoolean("ok"))
+                    assertTrue(futuresEntryNeverDispatched(after,recovered=true))
+                    assertFalse(isEntryCampaignReserved(after))
+                    assertEquals(1,williamsBookH1RetryGeneration(restarted.intentsSnapshot(),signal))
+                }
+                "DISPATCH_ARMED_V1" -> {
+                    assertFalse(checked.toString(),checked.getBoolean("ok"))
+                    assertTrue(isEntryCampaignReserved(after))
+                    assertEquals("SUBMISSION_UNKNOWN",after.getString("order_status"))
+                    assertNull(williamsBookH1RetryGeneration(restarted.intentsSnapshot(),signal))
+                    assertFalse(restarted.status().getBoolean("ready_for_new_entry"))
+                    assertFalse(restarted.reconcile().getBoolean("ok"))
+                }
+                else -> {
+                    assertTrue(checked.toString(),checked.getBoolean("ok"))
+                    assertTrue(isEntryCampaignReserved(after))
+                    assertEquals("NEW",after.getString("order_status"))
+                    assertNull(williamsBookH1RetryGeneration(restarted.intentsSnapshot(),signal))
+                }
+            }
+            assertEquals(posts,exchange.posts("/fapi/v1/algoOrder"))
+        }
+    }
+
+    @Test fun legacyUnknownEntryCannotLoseReservationOnNegativeLookup() {
+        for(direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val journal=Journal()
+            val exchange=Exchange(direction)
+            val initial=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            assertTrue(initial.reconcile().getBoolean("ok"))
+            exchange.beforeRequest={ request,_ ->
+                if(request.method=="POST" && request.url.encodedPath=="/fapi/v1/algoOrder")
+                    throw java.io.IOException("simulated lost entry outcome")
+            }
+            assertFalse(initial.submitPendingEntry(plan(direction)).getBoolean("accepted"))
+            exchange.beforeRequest=null
+            val rows=initial.intentsSnapshot()
+            rows.getJSONObject(0).remove("entry_dispatch_phase")
+            rows.getJSONObject(0).remove("entry_dispatch_prepared_at_ms")
+            rows.getJSONObject(0).remove("entry_dispatch_armed_at_ms")
+            journal.writeState("futures_campaign_intents_v2",rows.toString())
+            val restarted=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            assertFalse(restarted.reconcile().getBoolean("ok"))
+            assertTrue(isEntryCampaignReserved(restarted.intentsSnapshot().getJSONObject(0)))
+            assertEquals(1,exchange.posts("/fapi/v1/algoOrder"))
+        }
+    }
+
     @Test fun acceptedEntryPersistsAccountWideProofBeforeTransport() {
         val journal = Journal()
         val exchange = Exchange(NativeFuturesCampaignCoordinator.Direction.LONG)

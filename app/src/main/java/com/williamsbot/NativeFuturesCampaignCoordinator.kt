@@ -574,15 +574,58 @@ internal fun exchangeOrderStatus(intent: JSONObject): String {
  * into a flat/terminal campaign.
  */
 internal fun isDefinitiveBinanceOrderNotFound(failure: Throwable): Boolean {
-    val text = generateSequence(failure) { it.cause }
-        .mapNotNull { it.message }
-        .joinToString(" ")
-    val notFound2013 = Regex("""\"code\"\s*:\s*-2013""").containsMatchIn(text)
-    val unknown2011 = Regex("""\"code\"\s*:\s*-2011""").containsMatchIn(text) &&
-        listOf("unknown order", "order does not exist", "order not found")
-            .any { text.contains(it, ignoreCase = true) }
-    return notFound2013 || unknown2011
+    // A message containing an exchange code is not an authenticated order
+    // response. In particular 429/503 and generic transport errors can never
+    // establish absence, even when their body contains a stale -2013.
+    val response = failure as? FuturesHttpException ?: return false
+    if (response.statusCode !in setOf(400, 404) ||
+        response.requestPath !in setOf("/fapi/v1/order", "/fapi/v1/algoOrder")) return false
+    return response.exchangeCode == -2013 ||
+        (response.exchangeCode == -2011 && listOf("unknown order", "order does not exist", "order not found")
+            .any { response.message.orEmpty().contains(it, ignoreCase = true) })
 }
+
+private const val ENTRY_PREPARED = "PREPARED_NO_DISPATCH_V1"
+private const val ENTRY_ARMED = "DISPATCH_ARMED_V1"
+private const val ENTRY_RECOVERED = "NEVER_DISPATCHED_RECOVERED_V1"
+private const val ENTRY_RECOVERY_PROOF = "DURABLE_PREPARE_AND_SIGNED_FLAT_ABSENCE_V1"
+
+/** Only new ordinary initial TC2 intents have this proof. Legacy rows,
+ * additions, reversals, armed requests, malformed/contradictory evidence
+ * cannot be released by a negative query or a flat snapshot. */
+internal fun futuresEntryNeverDispatched(intent: JSONObject, recovered: Boolean = false): Boolean {
+    if (intent.optString("entry_dispatch_phase") != (if (recovered) ENTRY_RECOVERED else ENTRY_PREPARED) ||
+        intent.optLong("entry_dispatch_prepared_at_ms") <= 0L ||
+        intent.has("entry_dispatch_armed_at_ms") ||
+        intent.optString("intent_role") != "ENTRY" ||
+        intent.optString("strategy_profile") != williamsTc2Profile ||
+        !intent.optBoolean("strategy_ownership_verified", false) ||
+        intent.optString("client_id").isBlank() ||
+        intent.optString("protection_status") != "NOT_SUBMITTED" ||
+        (intent.has("entry_submission_attempted") && intent.opt("entry_submission_attempted") != false) ||
+        listOf("entry_client_id", "reentry_owner_id", "reversal_owner_id", "exchange_order_id",
+            "actual_entry_order_id", "conditional_parent_status", "conditional_actual_order_id",
+            "protection_client_id", "previous_protection_client_id").any { intent.optString(it).isNotBlank() } ||
+        listOf("submitted_at_ms", "fill_observed_at_ms", "position_open_observed_at_ms",
+            "cancel_attempt_at_ms", "cancel_reconciled_at_ms", "entry_order_observed_at_ms",
+            "actual_entry_observed_at_ms").any { intent.has(it) } ||
+        listOf("executed_qty", "actual_entry_executed_qty", "confirmed_position_qty").any {
+            intent.has(it) && intent.optString(it).toBigDecimalOrNull()?.signum() != 0
+        }) return false
+    return if (recovered) campaignLifecycleStatus(intent) == "CLOSED_OR_STOPPED" &&
+        exchangeOrderStatus(intent) == "NOT_FOUND" &&
+        intent.optString("entry_dispatch_recovery_proof") == ENTRY_RECOVERY_PROOF &&
+        intent.optLong("entry_dispatch_recovered_at_ms") >= intent.optLong("entry_dispatch_prepared_at_ms")
+    else campaignLifecycleStatus(intent) == "ENTRY_PENDING" &&
+        exchangeOrderStatus(intent) == "SUBMISSION_UNKNOWN"
+}
+
+private fun signedOrderBookHasNoSymbol(rows: JSONArray, symbol: String, idKey: String): Boolean =
+    (0 until rows.length()).all { index ->
+        val row = rows.optJSONObject(index) ?: return@all false
+        row.optString("symbol").isNotBlank() && row.optString(idKey).isNotBlank() &&
+            !row.optString("symbol").equals(symbol, true)
+    }
 
 internal fun latestEntryIntentIndex(intents: JSONArray, symbol: String): Int? {
     var latest: Int? = null
@@ -1702,6 +1745,7 @@ internal class NativeFuturesCampaignCoordinator(
             if (actualRiskAuditBlocker != null) lastBlocker = actualRiskAuditBlocker
             // Resolve persisted entry and exit intents against Binance. Older completed
             // campaigns on a symbol must not be mistaken for the campaign now in market.
+            val preparedRecoveryCandidates = mutableListOf<JSONObject>()
             val resolutionOrder=(0 until persisted.length()).sortedBy {
                 when(persisted.optJSONObject(it)?.optString("intent_role")) { "ADD_ON" -> 0; "EXIT" -> 1; else -> 2 }
             }
@@ -2089,15 +2133,18 @@ internal class NativeFuturesCampaignCoordinator(
                             row.optString("clientAlgoId") == clientId
                     }
                     if (position == null && !stillOpenStandard && !stillOpenConditional) {
-                        // Binance definitively reports no historical order and its fresh
-                        // position/open-order snapshots show no remaining exposure. Do not
-                        // resend the client id; retire the stale local intent durably.
-                        intent.put("exchange_status", "NOT_FOUND_FLAT_CONFIRMED")
-                            .put("order_status", "NOT_FOUND")
-                            .put("campaign_status", "CLOSED_OR_STOPPED")
-                            .put("closed_observed_at_ms", clock())
-                            .put("last_reconciled_ms", clock())
-                        continue
+                        // A negative lookup is NOT proof that an armed POST
+                        // never executed (or that a fill did not already close).
+                        // Keep its original reservation and ownership. Only a
+                        // durable PREPARE before the dispatch fence may recover.
+                        if (futuresEntryNeverDispatched(intent) &&
+                            symbol !in symbolResolutionFailures &&
+                            signedOrderBookHasNoSymbol(allOpenOrders, symbol, "clientOrderId") &&
+                            signedOrderBookHasNoSymbol(allOpenAlgoOrders, symbol, "clientAlgoId")) {
+                            preparedRecoveryCandidates += intent
+                            continue
+                        }
+                        error("ENTRY_DISPATCH_UNRESOLVED: $symbol/$clientId; negative lookup and flat snapshot do not prove non-submission")
                     }
                     throw IllegalStateException(
                         "Cannot reconcile persisted entry $clientId: order is not queryable while " +
@@ -4017,6 +4064,42 @@ internal class NativeFuturesCampaignCoordinator(
             check(futuresSignedExposureStable(exchangePositions,finalPositions)) {
                 "FUTURES_POSITION_CHANGED_DURING_SIGNED_RECONCILIATION; new entries blocked; repeat full account/STOP proof"
             }
+            // Finish rare pre-dispatch recovery only AFTER the protection
+            // sweep and final signed exposure-stability proof. Recheck both
+            // books; a conflict leaves the entire original reserve in place.
+            if (preparedRecoveryCandidates.isNotEmpty()) {
+                val recoveryStandard = adapter.allOpenOrders()
+                val recoveryAlgos = adapter.allOpenAlgoOrders()
+                val recoveryPositions = validateFuturesPositionSnapshot(adapter.positions())
+                check(futuresSignedExposureStable(finalPositions, recoveryPositions)) {
+                    "FUTURES_PREPARED_RECOVERY_EXPOSURE_CHANGED"
+                }
+                for (intent in preparedRecoveryCandidates) {
+                    val symbol = intent.optString("symbol")
+                    if (symbol in symbolResolutionFailures ||
+                        !futuresEntryNeverDispatched(intent) ||
+                        !signedOrderBookHasNoSymbol(recoveryStandard, symbol, "clientOrderId") ||
+                        !signedOrderBookHasNoSymbol(recoveryAlgos, symbol, "clientAlgoId")) {
+                        actualRiskAuditBlocked = true
+                        actualRiskAuditBlocker = "ENTRY_PREPARED_RECOVERY_CONFLICT: $symbol"
+                        continue
+                    }
+                    val recoveredAt = clock()
+                    check(recoveredAt >= intent.optLong("entry_dispatch_prepared_at_ms")) {
+                        "ENTRY_PREPARED_RECOVERY_CLOCK_INVALID"
+                    }
+                    intent.put("entry_dispatch_phase", ENTRY_RECOVERED)
+                        .put("entry_dispatch_recovery_proof", ENTRY_RECOVERY_PROOF)
+                        .put("entry_dispatch_recovered_at_ms", recoveredAt)
+                        .put("entry_submission_attempted", false)
+                        .put("executed_qty", "0")
+                        .put("exchange_status", "NOT_FOUND_FLAT_CONFIRMED")
+                        .put("order_status", "NOT_FOUND")
+                        .put("campaign_status", "CLOSED_OR_STOPPED")
+                        .put("closed_observed_at_ms", recoveredAt)
+                        .put("last_reconciled_ms", recoveredAt)
+                }
+            }
             // Account-wide signed snapshots are already in this reconciliation.
             // Identify ALL live manual priceProtected STOPs, not only those
             // associated with opposite historic Williams campaigns. Hints are
@@ -4869,6 +4952,12 @@ internal class NativeFuturesCampaignCoordinator(
                 primary.put("edition_management",management)
             }
         }
+        // The same versioned SQLite journal commits intent, owner, client
+        // identity and quote-risk reserve. No second database or lease.
+        val durablePrepare = !isAddition && !isReversal && !reentry &&
+            plan.strategyProfile == williamsTc2Profile && journalSnapshot.revision != null
+        if (durablePrepare) intent.put("entry_dispatch_phase", ENTRY_PREPARED)
+            .put("entry_dispatch_prepared_at_ms", clock())
         currentIntents.put(intent)
         persistEntry()
         state = State.ENTRY_PENDING
@@ -5012,6 +5101,14 @@ internal class NativeFuturesCampaignCoordinator(
                         "H1_BOOK_PROOF_EXPIRED_BEFORE_TRANSPORT"
                     }
             }
+            // Commit the conservative dispatch fence BEFORE entering the
+            // adapter. A crash from this point onward is UNKNOWN even when
+            // no socket was opened. Never infer absence from process memory.
+            if (durablePrepare) {
+                intent.put("entry_dispatch_phase", ENTRY_ARMED)
+                    .put("entry_dispatch_armed_at_ms", clock())
+                persistEntry()
+            }
             orderSubmissionAttempted = true
             val result = when (plan.kind) {
                 EntryKind.MARKET -> {
@@ -5051,6 +5148,7 @@ internal class NativeFuturesCampaignCoordinator(
             val orderStatus = result.optString("status").ifBlank {
                 result.optString("algoStatus")
             }.uppercase(Locale.US)
+            if (durablePrepare) intent.put("entry_dispatch_phase", "ACKNOWLEDGED_V1")
             intent.put("exchange_status", orderStatus)
                 .put("order_status", orderStatus)
                 .put("campaign_status", "ENTRY_PENDING")
@@ -5090,6 +5188,7 @@ internal class NativeFuturesCampaignCoordinator(
             if (!orderSubmissionAttempted || failure is FuturesExposureNotSubmittedException) {
                 // Account configuration can fail or time out, but no entry was
                 // sent. Do not reserve a phantom SUBMISSION_UNKNOWN order.
+                if (durablePrepare) intent.put("entry_dispatch_phase", "NOT_SENT_V1")
                 intent.put("exchange_status", "REJECTED")
                     .put("order_status", "REJECTED")
                     .put("entry_submission_attempted",false).put("executed_qty","0")

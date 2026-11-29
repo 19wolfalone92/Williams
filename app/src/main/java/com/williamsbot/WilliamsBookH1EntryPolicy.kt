@@ -55,6 +55,10 @@ internal fun williamsBookH1RetryGeneration(intents:JSONArray,parentId:String):In
     if(williamsH1ParentAlreadyFilled(intents,parentId)) return null
     val terminal=setOf("CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH","REJECTED")
     if(previous.any { row ->
+        // Not a fabricated exchange cancellation: a new client generation
+        // may be considered only after the durable no-dispatch recovery.
+        // All ordinary scanner/receipt/risk/transport gates still apply.
+        if (futuresEntryNeverDispatched(row, recovered=true)) return@any false
         val child=row.optString("conditional_actual_order_id")
         campaignLifecycleStatus(row)!="CLOSED_OR_STOPPED" ||
             row.optString("cancel_reconciled_status") !in terminal || row.optLong("cancel_reconciled_at_ms")<=0L ||
