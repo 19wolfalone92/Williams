@@ -634,7 +634,11 @@ def test_android_entry_cancellation_rechecks_order_and_partial_fill_before_retir
     assert "position_observed_after_cancel" in cancel
     assert "cancel_prior_order_status" in cancel
     assert 'campaignStatus = "FILL_CONFIRMATION_PENDING"' not in cancel
-    assert 'exchangeStatus == "FINISHED" || reportedExecuted' in cancel
+    assert 'exchangeStatus in setOf("FILLED", "FINISHED") || reportedExecuted' in cancel
+    assert 'futuresTerminalEntryProvenUnfilled(intent, confirmedOrder)' in cancel
+    assert 'ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN' in cancel
+    assert 'pendingFillReconciliation' in cancel
+    assert 'futuresTerminalEntryProvenUnfilled(intent, order, child)' in coordinator
     assert 'prior == "FILL_CONFIRMATION_PENDING"' in coordinator
     assert "possiblePartialFill" in coordinator
 
