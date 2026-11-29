@@ -10906,7 +10906,8 @@ private class NativeEngine(
                 if (sourceLevel!=null) {
                     val trigger=sourceLevel.trigger
                     val structuralStop = williamsTc2SuperAoInitialStop(
-                        "LONG",waveBars,signalIndex,tick
+                        "LONG",waveBars,signalIndex,tick,
+                        sourceExchangePrices=sourceExchangePrices
                     )
                     if (structuralStop != null &&
                         abs(structuralStop-sourceLevel.protective)<=tick*.001 &&

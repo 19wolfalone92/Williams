@@ -153,6 +153,30 @@ class WilliamsSetupRulesTest {
         assertTrue(proposed>bars[1].l-.1)
     }
 
+    @Test fun superAoOriginalHistoricalStopRetainsExactExchangeTick() {
+        // Actual R60 scanner output, original R54 H1 bars and fixture ticks.
+        // No tolerance: downstream ExecutionMath.isMultiple uses BigDecimal.
+        val cases=listOf(
+            Triple(WilliamsWaveBar(1732168800000L,86.64,92.10,86.16,90.20),0.01,86.15),
+            Triple(WilliamsWaveBar(1732305600000L,90.92,91.07,90.35,90.73),0.01,90.34),
+            Triple(WilliamsWaveBar(1732179600000L,3.5517,3.5709,3.4802,3.4868),0.0001,3.4801),
+            Triple(WilliamsWaveBar(1732518000000L,3.414,3.4569,3.4078,3.4266),0.0001,3.4077),
+            Triple(WilliamsWaveBar(1732413600000L,6.529,6.536,6.387,6.390),0.001,6.386)
+        )
+        for((bar,tick,expected) in cases) {
+            val stop=williamsTc2SuperAoInitialStop("LONG",listOf(bar),0,tick)!!
+            assertEquals(ExecutionMath.decimal(expected),ExecutionMath.decimal(stop))
+            assertTrue(ExecutionMath.isMultiple(stop,tick))
+            assertEquals(expected,ExecutionMath.floorToStep(stop,tick),0.0)
+            val short=williamsTc2SuperAoInitialStop("SHORT",listOf(bar),0,tick)!!
+            assertEquals(exactTc2WiseManPriceBarLevels("SHORT",bar,tick)!!.protective,short,0.0)
+            assertTrue(ExecutionMath.isMultiple(short,tick))
+            // Geometry-only reflected prices retain their previous semantics.
+            assertEquals(bar.l-tick,williamsTc2SuperAoInitialStop(
+                "LONG",listOf(bar),0,tick,sourceExchangePrices=false)!!,0.0)
+        }
+    }
+
     @Test fun bearishSuperAoInitialStopIsTheMirroredSignalBarHigh() {
         val highs=listOf(105.0,114.0,107.0,109.0,108.0,106.0,104.0)
         val bars=highs.mapIndexed { i,high ->

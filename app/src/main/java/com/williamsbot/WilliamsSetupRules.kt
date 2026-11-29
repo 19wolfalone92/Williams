@@ -103,7 +103,8 @@ internal fun selectWilliamsPendingFractal(
  * bar as the original risk anchor even after later bars become available.
  */
 internal fun williamsTc2SuperAoInitialStop(
-    direction:String,bars:List<WilliamsWaveBar>,thirdAoBarIndex:Int,tick:Double
+    direction:String,bars:List<WilliamsWaveBar>,thirdAoBarIndex:Int,tick:Double,
+    sourceExchangePrices:Boolean=true
 ):Double? {
     if(direction !in setOf("LONG","SHORT") ||
         thirdAoBarIndex !in bars.indices || !tick.isFinite() || tick<=0)
@@ -113,6 +114,13 @@ internal fun williamsTc2SuperAoInitialStop(
             minOf(b.o,b.l,b.c)<=0 ||
                 b.h<b.l || b.h<maxOf(b.o,b.c) || b.l>minOf(b.o,b.c)
         ) return null
+    // Original exchange bars own monetary tick arithmetic. A raw Double
+    // subtraction can turn 86.15 into 86.14999999999999, failing the exact
+    // tick-grid predicate or losing a tick during downward rounding.
+    // Mirrored bars are geometry only; shortCampaignSignals rederives their
+    // executable price from the original exchange candle.
+    if(sourceExchangePrices)
+        return exactTc2WiseManPriceBarLevels(direction,b,tick)?.protective
     val price=if(direction=="LONG") b.l-tick else b.h+tick
     if(!price.isFinite() || price<=0) return null
     return price
