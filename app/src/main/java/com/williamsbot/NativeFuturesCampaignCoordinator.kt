@@ -5306,6 +5306,15 @@ internal class NativeFuturesCampaignCoordinator(
                 val status = exchangeOrderStatus(intent)
                 if (status !in activeStatuses) continue
                 val clientId = intent.optString("client_id")
+                // A cancel request must not destroy the durable PREPARED proof or
+                // convert an unresolved entry submission into a cancellation attempt.
+                // Reconciliation owns the exact signed lookup, position/STOP proof,
+                // and (only for never-dispatched entries) safe reserve release.
+                // Until then keep the original intent bytes and prohibit DELETE.
+                if (status == "SUBMISSION_UNKNOWN") {
+                    failures += "$symbol/$clientId: ENTRY_SUBMISSION_RECONCILE_BEFORE_CANCEL"
+                    continue
+                }
                 var confirmedLiveOrderStatusForCancel: String? = null
                 try {
                 if (status == "CANCEL_SUBMISSION_UNKNOWN") {

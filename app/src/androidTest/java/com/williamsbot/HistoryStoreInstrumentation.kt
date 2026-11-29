@@ -10,7 +10,9 @@ import android.os.Bundle
  * never the operator's application database, credentials or exchange.
  */
 class HistoryStoreInstrumentation : Instrumentation() {
+    private var testArguments = Bundle()
     override fun onCreate(arguments: Bundle?) {
+        testArguments = arguments ?: Bundle()
         super.onCreate(arguments)
         start()
     }
@@ -18,6 +20,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if (testArguments.containsKey("r58_mode")) {
+                val report = OutboxCrashQualification(targetContext, testArguments).run()
+                result.putString("stream", "\nR58_CRASH_RECOVERY_PASS\n" + report.toString() + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             exerciseHistory()
             exerciseExecutionRevision()
             exerciseRecursiveChartCheckpoint()

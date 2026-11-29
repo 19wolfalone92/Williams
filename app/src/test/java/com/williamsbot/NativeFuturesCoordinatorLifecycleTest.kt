@@ -16,6 +16,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+private typealias Exchange = CoordinatorTestExchange
+
 /** Real coordinator + real signed transport; only persistence/network peers are modeled. */
 class NativeFuturesCoordinatorLifecycleTest {
     /**
@@ -618,6 +620,14 @@ class NativeFuturesCoordinatorLifecycleTest {
             assertTrue(isEntryCampaignReserved(before))
             assertEquals(0, futuresQuoteRiskDecimal(before)!!.compareTo(java.math.BigDecimal("20")))
             val restarted=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            if (phase != "ACKNOWLEDGED_V1") {
+                val original = journal.readVersionedState("futures_campaign_intents_v2")
+                val deletes = exchange.requests.count { it.method == "DELETE" }
+                val cancellation = restarted.cancelPendingEntries("R58_CRASH_CANCEL_BEFORE_RECONCILE")
+                assertFalse(cancellation.toString(), cancellation.getBoolean("ok"))
+                assertEquals(original, journal.readVersionedState("futures_campaign_intents_v2"))
+                assertEquals(deletes, exchange.requests.count { it.method == "DELETE" })
+            }
             val checked=restarted.reconcile()
             val after=restarted.intentsSnapshot().getJSONObject(0)
             assertEquals(posts,exchange.posts("/fapi/v1/algoOrder"))
@@ -951,233 +961,6 @@ class NativeFuturesCoordinatorLifecycleTest {
             if (key == "futures_campaign_intents_v2") intentsWriteCount++
             afterWrite?.invoke(key, value)
             return true
-        }
-    }
-
-    private class Exchange(val direction: NativeFuturesCampaignCoordinator.Direction, val symbol:String="BTCUSDT") {
-        val requests = mutableListOf<Request>()
-        val algos = linkedMapOf<String, JSONObject>()
-        val orders = linkedMapOf<String, JSONObject>()
-        val tradeFills = JSONArray()
-        var quantity = 0.0
-        var entry = if (direction == NativeFuturesCampaignCoordinator.Direction.LONG) 101.0 else 99.0
-        var mark = 100.0
-        var contract: Double? = null
-        var liquidation = if (direction == NativeFuturesCampaignCoordinator.Direction.LONG) "50" else "200"
-        var leverage = 2
-        var badConfirmation = false
-        var loseCloseReply = false
-        var loseAdditionReply = false
-        var loseCancelReply = false
-        var afterLeverage:(()->Unit)?=null
-        var afterSymbolConfig:(()->Unit)?=null
-        var queriedStopTransform:((JSONObject)->JSONObject)?=null
-        var beforeMarkRead:(()->Unit)?=null
-        var loseProtectionReply=false
-        var rejectProtectionCode:Int?=null
-        var tickOverride: String? = null
-        var rejectSecondCloseAll=false
-        var failPendingQueries=false
-        var beforeRequest: ((Request, Map<String, String>) -> Unit)? = null
-        var afterAlgoMutation: ((Request, JSONObject) -> Unit)? = null
-        var algoAcknowledgementTransform: ((JSONObject) -> JSONObject)? = null
-        var additionFraction = 1.0
-        var closeFraction = 1.0
-        var closeStatus = "FILLED"
-        var positionSide = "BOTH"
-        var positionSnapshotTransform: ((JSONArray) -> JSONArray)? = null
-        var accountTransform: ((JSONObject) -> JSONObject)? = null
-        val client = OkHttpClient.Builder().addInterceptor { chain ->
-            val request = chain.request()
-            requests += request
-            val p = params(request)
-            beforeRequest?.invoke(request, p)
-            var code = 200
-            val response: Any = when (request.url.encodedPath) {
-                "/fapi/v1/time" -> JSONObject().put("serverTime", System.currentTimeMillis())
-                "/fapi/v1/positionSide/dual" -> JSONObject().put("dualSidePosition", false)
-                "/fapi/v3/account" -> JSONObject().put("canTrade", true).put("totalWalletBalance", "10000")
-                    .put("totalMarginBalance", "10000").put("totalUnrealizedProfit", "0")
-                    .put("availableBalance", "10000").apply {
-                        val margin = kotlin.math.abs(quantity) * mark / leverage
-                        put("totalInitialMargin", margin.toString()).put("totalPositionInitialMargin", margin.toString())
-                            .put("totalOpenOrderInitialMargin", "0")
-                            .put("assets", JSONArray().put(JSONObject().put("asset", "USDT").put("walletBalance", "10000")
-                                .put("initialMargin", margin.toString()).put("positionInitialMargin", margin.toString())
-                                .put("openOrderInitialMargin", "0")))
-                            .put("positions", JSONArray().apply {
-                                if (quantity != 0.0) put(JSONObject().put("symbol", symbol).put("positionSide", "BOTH")
-                                    .put("positionAmt", quantity.toString()).put("initialMargin", margin.toString())
-                                    .put("isolatedWallet", margin.toString()).put("isolatedMargin", margin.toString()).put("updateTime", 100))
-                            })
-                    }.let { accountTransform?.invoke(it) ?: it }
-                "/fapi/v1/accountConfig" -> JSONObject().put("canTrade", true)
-                    .put("dualSidePosition", false).put("multiAssetsMargin", false)
-                "/fapi/v3/positionRisk" -> positions()
-                "/fapi/v1/premiumIndex" -> { beforeMarkRead?.invoke()
-                    JSONObject().put("symbol", symbol).put("markPrice", mark.toString()) }
-                "/fapi/v2/ticker/price" -> JSONObject().put("symbol",symbol).put("price",(contract ?: mark).toString())
-                "/fapi/v1/ticker/bookTicker" -> JSONObject().put("symbol",symbol)
-                    .put("bidPrice",(contract ?: mark).toString()).put("askPrice",(contract ?: mark).toString())
-                "/fapi/v1/exchangeInfo" -> JSONObject("""{"symbols":[{"symbol":"$symbol","status":"TRADING","filters":[
-                    {"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},
-                    {"filterType":"MARKET_LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},
-                    {"filterType":"PRICE_FILTER","minPrice":"0.1","maxPrice":"1000000","tickSize":"${tickOverride ?: if(symbol=="ETHUSDT") "0.01" else "0.1"}"},
-                    {"filterType":"MIN_NOTIONAL","notional":"5"}]}]}""")
-                "/fapi/v1/leverageBracket" -> JSONObject("""{"symbol":"$symbol","brackets":[
-                    {"notionalFloor":0,"notionalCap":1000000,"initialLeverage":125,"maintMarginRatio":0.005}]}""")
-                "/fapi/v1/marginType" -> JSONObject().put("code", 200)
-                "/fapi/v1/leverage" -> {
-                    leverage = p.getValue("leverage").toInt()
-                    afterLeverage?.invoke()
-                    JSONObject().put("symbol", symbol).put("leverage", if (badConfirmation) 1 else leverage)
-                        .put("maxNotionalValue", "1000000")
-                }
-                "/fapi/v1/symbolConfig" -> { afterSymbolConfig?.invoke(); JSONArray().put(JSONObject().put("symbol", symbol)
-                    .put("marginType", "ISOLATED").put("leverage", leverage).put("maxNotionalValue", "1000000"))
-                }
-                "/fapi/v1/openOrders" -> JSONArray(orders.values.filter {
-                    it.optString("status") in setOf("NEW", "PARTIALLY_FILLED") &&
-                        (p["symbol"] == null || it.optString("symbol") == p["symbol"])
-                }.map { JSONObject(it.toString()).apply { if (!has("price")) put("price", "0") } })
-                "/fapi/v1/userTrades" -> JSONArray((0 until tradeFills.length()).map { tradeFills.getJSONObject(it) }
-                    .filter { p["orderId"]==null || it.optString("orderId")==p["orderId"] })
-                "/fapi/v1/openAlgoOrders" -> JSONArray(algos.values.filter {
-                    it.optString("algoStatus") == "NEW" && (p["symbol"] == null || it.optString("symbol") == p["symbol"])
-                }.map { JSONObject(it.toString()).apply {
-                    if (!has("positionSide")) put("positionSide", "BOTH")
-                    if (!has("reduceOnly")) put("reduceOnly", false)
-                    if (!has("closePosition")) put("closePosition", false)
-                } })
-                "/fapi/v1/algoOrder" -> when (request.method) {
-                    "POST" -> {
-                        val protective=p["closePosition"]=="true" || p["reduceOnly"]=="true"
-                        val rejected=rejectProtectionCode?.takeIf { protective } ?: (-4130).takeIf {
-                            rejectSecondCloseAll && p["closePosition"]=="true" && algos.values.any {
-                                it.optString("closePosition")=="true" && it.optString("algoStatus")=="NEW"
-                            }
-                        }
-                        if(rejected!=null) {
-                            code=400;JSONObject().put("code",rejected).put("msg","simulated protective order rejection")
-                        } else {
-                            val id = (algos.size + 1).toString()
-                            // Binance signed POST /algoOrder includes explicit
-                            // one-way positionSide even when the POST omitted
-                            // the default BOTH parameter. Never feed an
-                            // incomplete synthetic stop to full-coverage checks.
-                            val row = JSONObject(p).put("algoId", id).put("algoStatus", "NEW")
-                                .put("orderType", p.getValue("type")).put("actualOrderId", "")
-                                .put("positionSide", p["positionSide"] ?: "BOTH")
-                                // Signed Binance POST includes these booleans.
-                                // Missing flags are UNKNOWN to the safety door.
-                                .put("closePosition", p["closePosition"] == "true")
-                                .put("reduceOnly", p["reduceOnly"] == "true")
-                                .put("priceProtect", p["priceProtect"] == "true")
-                            algos[id] = row
-                            afterAlgoMutation?.invoke(request, row)
-                            if(loseProtectionReply && protective) {
-                                code=503;JSONObject().put("code",-1000).put("msg","lost protection reply")
-                            } else algoAcknowledgementTransform?.invoke(JSONObject(row.toString())) ?: row
-                        }
-                    }
-                    else -> {
-                        val row = algos.values.singleOrNull { it.optString("algoId") == p["algoId"] ||
-                            it.optString("clientAlgoId") == p["clientAlgoId"] }
-                        if(request.method=="GET" && failPendingQueries && p["clientAlgoId"]?.startsWith("W2T_")==true) {
-                            code=400;JSONObject().put("code",-1007).put("msg","query execution status unknown")
-                        }
-                        else if (row == null) { code = 400; JSONObject().put("code", -2013).put("msg", "Order does not exist.") }
-                        else { if (request.method == "DELETE") {
-                                row.put("algoStatus", "CANCELED")
-                                afterAlgoMutation?.invoke(request, row)
-                            }
-                            if(request.method=="DELETE" && loseCancelReply) { code=503;JSONObject().put("code",-1000).put("msg","lost cancellation reply") }
-                            else if(request.method=="GET" && row.optString("closePosition")=="true")
-                                queriedStopTransform?.invoke(JSONObject(row.toString())) ?: row
-                            else row }
-                    }
-                }
-                "/fapi/v1/order" -> if (request.method == "POST" && p["reduceOnly"]!="true") {
-                    check(quantity==0.0 || p["side"]==if(quantity>0) "BUY" else "SELL")
-                    val added=p.getValue("quantity").toDouble()*additionFraction
-                    val id=(100+orders.size).toString()
-                    val old=kotlin.math.abs(quantity)
-                    entry=(entry*old+mark*added)/(old+added)
-                    quantity=(quantity.toString().toBigDecimal()+(if(p["side"]=="BUY") added else -added).toString().toBigDecimal()).toDouble()
-                    // Signed Binance GET /fapi/v1/order provides the actual
-                    // one-way positionSide. Our mock must not omit this field,
-                    // or a legitimate signed entry fill will fail the new P0
-                    // identity check because the fixture is incomplete.
-                    val row=JSONObject(p).put("orderId",id).put("status",if(additionFraction==1.0) "FILLED" else "PARTIALLY_FILLED")
-                        .put("clientOrderId",p.getValue("newClientOrderId")).put("origQty",p.getValue("quantity"))
-                        .put("executedQty",added.toString()).put("avgPrice",mark.toString())
-                        .put("positionSide","BOTH")
-                    orders[id]=row
-                    if(loseAdditionReply) { code=503;JSONObject().put("code",-1000).put("msg","lost addition reply") } else row
-                } else if (request.method == "POST") {
-                    check(p["reduceOnly"] == "true")
-                    check(p["side"] == if (quantity > 0) "SELL" else "BUY")
-                    val requested=p.getValue("quantity").toDouble()
-                    check(requested<=kotlin.math.abs(quantity))
-                    val exitId=(90+orders.size).toString()
-                    val row = JSONObject(p).put("orderId", exitId).put("status", closeStatus)
-                        .put("clientOrderId", p.getValue("newClientOrderId"))
-                        .put("origQty", requested.toString())
-                        .put("executedQty", (requested * closeFraction).toString()).put("avgPrice", mark.toString())
-                    orders[exitId] = row
-                    quantity=(quantity.toString().toBigDecimal()-(if(quantity>0) 1 else -1).toBigDecimal()*requested.toString().toBigDecimal()*closeFraction.toString().toBigDecimal()).toDouble()
-                    if (loseCloseReply) { code = 503; JSONObject().put("code", -1000).put("msg", "lost close reply") } else row
-                } else {
-                    orders.values.singleOrNull { it.optString("orderId") == p["orderId"] ||
-                        it.optString("clientOrderId") == p["origClientOrderId"] }
-                        ?.also { if (request.method == "DELETE") it.put("status", "CANCELED") }
-                        ?: run { code = 400; JSONObject().put("code", -2013).put("msg", "Order does not exist.") }
-                }
-                else -> throw AssertionError("Unexpected exchange route ${request.method} ${request.url.encodedPath}")
-            }
-            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("model")
-                .body(response.toString().toResponseBody("application/json".toMediaType())).build()
-        }.build()
-
-        fun positions(): JSONArray = JSONArray().apply {
-            if (quantity != 0.0) put(JSONObject().put("symbol", symbol).put("positionSide", positionSide)
-                .put("positionAmt", quantity.toString()).put("entryPrice", entry.toString())
-                .put("markPrice", mark.toString()).put("liquidationPrice", liquidation))
-        }.let { positionSnapshotTransform?.invoke(it) ?: it }
-        fun fill(fraction: Double = 1.0, childClientId: String? = null,
-            pendingClientId: String? = null, childOrderId: String = "42") {
-            val pending = algos.values.single { it.optString("closePosition") != "true" &&
-                (pendingClientId == null || it.optString("clientAlgoId") == pendingClientId) }
-            entry = pending.getString("triggerPrice").toDouble()
-            quantity = pending.getString("quantity").toBigDecimal().multiply(fraction.toBigDecimal()).toDouble() *
-                if (pending.getString("side") == "BUY") 1.0 else -1.0
-            mark = if (quantity > 0) 102.0 else 98.0
-            pending.put("algoStatus", "FINISHED").put("actualOrderId", childOrderId)
-            orders[childOrderId] = JSONObject().put("symbol", symbol).put("orderId", childOrderId)
-                .put("clientOrderId", childClientId ?: pending.getString("clientAlgoId"))
-                .put("status", if (fraction == 1.0) "FILLED" else "PARTIALLY_FILLED")
-                .put("origQty", pending.getString("quantity")).put("executedQty", kotlin.math.abs(quantity).toString())
-                .put("side", pending.getString("side")).put("avgPrice", entry.toString()).put("reduceOnly",false).put("positionSide","BOTH")
-        }
-        fun fillAddition(clientId:String) {
-            val parent=algos.values.single { it.optString("clientAlgoId")==clientId }
-            val qty=parent.getString("quantity").toDouble();val price=parent.getString("triggerPrice").toDouble()
-            val old=kotlin.math.abs(quantity);entry=(entry*old+price*qty)/(old+qty)
-            quantity=(quantity.toString().toBigDecimal()+(if(quantity>0) qty else -qty).toString().toBigDecimal()).toDouble();mark=price+(if(quantity>0) 1 else -1)
-            val id=(200+orders.size).toString()
-            parent.put("algoStatus","FINISHED").put("actualOrderId",id)
-            orders[id]=JSONObject().put("symbol",symbol).put("orderId",id).put("clientOrderId",clientId)
-                .put("status","FILLED").put("origQty",qty.toString()).put("executedQty",qty.toString())
-                .put("side",parent.getString("side")).put("avgPrice",price.toString()).put("reduceOnly",false).put("positionSide","BOTH")
-        }
-        fun posts(path: String) = requests.count { it.method == "POST" && it.url.encodedPath == path }
-        fun adapter(admission: () -> Unit = {}) = BinanceUsdMFuturesTestnetAdapter("key", "secret", client,
-            beforeExposureMutation = admission)
-        companion object {
-            fun params(r: Request): Map<String, String> = if (r.body is FormBody) {
-                val body = r.body as FormBody
-                (0 until body.size).associate { body.name(it) to body.value(it) }
-            } else r.url.queryParameterNames.associateWith { r.url.queryParameter(it).orEmpty() }
         }
     }
 

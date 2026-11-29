@@ -326,6 +326,10 @@ jobs:
           adb install -r -t smoke-test-apk/app-debug-androidTest.apk
           adb shell am instrument -w com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/history-sqlite.txt
           grep -qx HISTORY_SQLITE_PASS <(tr -d '\r' < build/emulator-smoke/history-sqlite.txt)
+      - name: Actual Android process termination and SQLite outbox recovery
+        if: matrix.api == 35
+        timeout-minutes: 8
+        run: python3 tools/android_outbox_crash_qualification.py --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r58-outbox
       - name: Upload UI assertions, screenshots and crash evidence
         if: always()
         uses: actions/upload-artifact@v7
