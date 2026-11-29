@@ -67,9 +67,17 @@ def run(output, apk):
                                for row in before.splitlines() if row.split()):
                         raise RuntimeError(f"{tag}: marker process not present")
                     adb("shell", "am", "force-stop", PACKAGE)
-                    after = adb("shell", "ps", "-A", "-o", "PID,NAME").stdout
-                    if any(row.split()[0] == str(pid) for row in after.splitlines() if row.split()):
-                        raise RuntimeError(f"{tag}: old PID survived force-stop")
+                    # ActivityManager returns before Linux has necessarily reaped
+                    # the killed process. Observe actual disappearance, never
+                    # treat command success alone as proof of termination.
+                    death_deadline = time.monotonic() + 15
+                    while True:
+                        after = adb("shell", "ps", "-A", "-o", "PID,NAME").stdout
+                        if not any(row.split()[0] == str(pid) for row in after.splitlines() if row.split()):
+                            break
+                        if time.monotonic() >= death_deadline:
+                            raise RuntimeError(f"{tag}: old PID survived force-stop for 15 seconds")
+                        time.sleep(0.1)
                     process.wait(timeout=20)
                     (output / (tag + "-pids.json")).write_text(json.dumps({
                         "old_pid": pid, "before_ps": before, "after_ps": after,
