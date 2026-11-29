@@ -267,7 +267,7 @@ jobs:
     name: APK UI and lifecycle (API ${{ matrix.api }})
     needs: build-apk
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -330,6 +330,9 @@ jobs:
         if: matrix.api == 35
         timeout-minutes: 8
         run: python3 tools/android_outbox_crash_qualification.py --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r58-outbox
+      - name: Original historical NativeEngine scanner integration (sharded)
+        timeout-minutes: 30
+        run: python3 tools/android_native_integration.py --api ${{ matrix.api }} --head "$GITHUB_SHA" --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r60-native
       - name: Upload UI assertions, screenshots and crash evidence
         if: always()
         uses: actions/upload-artifact@v7

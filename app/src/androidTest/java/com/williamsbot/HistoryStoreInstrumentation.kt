@@ -20,6 +20,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if (testArguments.getString("r60_mode") == "historical_scanner") {
+                val report=NativeScannerQualification(targetContext).run()
+                result.putString("stream","\nR60_NATIVE_SCANNER_OBSERVED "+report.getString("case_id")+"\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
             if (testArguments.containsKey("r58_mode")) {
                 val report = OutboxCrashQualification(targetContext, testArguments).run()
                 result.putString("stream", "\nR58_CRASH_RECOVERY_PASS\n" + report.toString() + "\n")
