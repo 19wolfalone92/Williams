@@ -41,7 +41,7 @@ jobs:
 
   android:
     name: Android build and static checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -57,8 +57,22 @@ jobs:
           validate-wrappers: false
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
-      - name: Build debug APK and run unit tests
-        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --stacktrace
+      # Match the successful APK workflow: each task gets a fresh single-use
+      # Gradle daemon. Avoid retaining lint/compiler state in the packaging heap.
+      - name: Record runner memory budget
+        run: |
+          free -h
+          nproc
+          cat /proc/meminfo | grep -E '^Mem(Total|Available):'
+          if [ -r /sys/fs/cgroup/memory.max ]; then cat /sys/fs/cgroup/memory.max; fi
+          grep '^org.gradle.jvmargs=' gradle.properties
+          gradle --version
+      - name: Run Android lint
+        run: /usr/bin/time -v gradle --no-daemon --max-workers=2 :app:lintDebug --stacktrace
+      - name: Run Android unit tests
+        run: /usr/bin/time -v gradle --no-daemon --max-workers=2 :app:testDebugUnitTest --stacktrace
+      - name: Build debug APK
+        run: /usr/bin/time -v gradle --no-daemon --max-workers=2 :app:assembleDebug --stacktrace
       - name: Print lint errors
         if: always()
         run: |
