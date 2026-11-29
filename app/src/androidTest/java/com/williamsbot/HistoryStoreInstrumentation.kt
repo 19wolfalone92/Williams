@@ -20,6 +20,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if (testArguments.getString("r61_mode") == "native_reconciliation") {
+                val report = NativeReconciliationQualification(targetContext).run()
+                result.putString("stream", "\nR61_NATIVE_RECONCILIATION_PASS " + report.getJSONArray("cases").length() + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (testArguments.getString("r60_mode") == "historical_scanner") {
                 val report=NativeScannerQualification(targetContext).run()
                 result.putString("stream","\nR60_NATIVE_SCANNER_OBSERVED "+report.getString("case_id")+"\n")
