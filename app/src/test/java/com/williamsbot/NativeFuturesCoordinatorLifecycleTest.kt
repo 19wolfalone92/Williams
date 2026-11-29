@@ -1533,6 +1533,49 @@ class NativeFuturesCoordinatorLifecycleTest {
         assertTrue(journal.writeState("futures_campaign_intents_v2",rows.toString()))
     }
 
+    @Test fun cancellationMustNotDeleteAlreadyTerminalParentOrReleaseUnprovenChildRisk() {
+        for(direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            for(scenario in listOf("FILLED", "FINISHED", "CANCELED_WITH_CHILD", "CANCELED_MISSING_CHILD_FIELD", "CANCELED_ZERO_PROVEN")) {
+                val exchange=Exchange(direction)
+                val journal=Journal()
+                val coordinator=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+                assertTrue(coordinator.reconcile().getBoolean("ok"))
+                assertTrue(coordinator.submitPendingEntry(plan(direction)).getBoolean("accepted"))
+                val parent=exchange.algos.values.single()
+                when(scenario) {
+                    "FILLED", "FINISHED" -> parent.put("algoStatus",scenario)
+                    "CANCELED_WITH_CHILD" -> parent.put("algoStatus","CANCELED").put("actualOrderId","42")
+                    "CANCELED_MISSING_CHILD_FIELD" -> { parent.put("algoStatus","CANCELED"); parent.remove("actualOrderId") }
+                    else -> parent.put("algoStatus","CANCELED")
+                }
+                val deletes=exchange.requests.count { it.method=="DELETE" }
+                val outcome=coordinator.cancelPendingEntries("R59_STALE_PENDING_STATE")
+                val intent=coordinator.intentsSnapshot().getJSONObject(0)
+                assertEquals(scenario,deletes,exchange.requests.count { it.method=="DELETE" })
+                assertEquals(scenario,scenario=="CANCELED_ZERO_PROVEN",outcome.getBoolean("ok"))
+                assertEquals(scenario,scenario!="CANCELED_ZERO_PROVEN",isEntryCampaignReserved(intent))
+                if(scenario!="CANCELED_ZERO_PROVEN") assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
+                if(scenario=="CANCELED_WITH_CHILD" || scenario=="CANCELED_MISSING_CHILD_FIELD") {
+                    val restart=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+                    restart.reconcile()
+                    assertTrue(scenario,isEntryCampaignReserved(restart.intentsSnapshot().getJSONObject(0)))
+                    assertEquals(1,exchange.posts("/fapi/v1/algoOrder"))
+                }
+            }
+        }
+    }
+
+    @Test fun terminalNoFillProofRejectsMissingMalformedAndNonzeroStandardQuantity() {
+        val intent=JSONObject().put("kind","LIMIT").put("campaign_status","ENTRY_PENDING")
+        for(value in listOf(null,"bad","-1","0.1","0")) {
+            val receipt=JSONObject().put("status","CANCELED")
+            if(value!=null) receipt.put("executedQty",value)
+            assertEquals(value,value=="0",futuresTerminalEntryProvenUnfilled(intent,receipt))
+        }
+        val receipt=JSONObject().put("status","CANCELED").put("executedQty","0").put("cumQty","0.1")
+        assertFalse(futuresTerminalEntryProvenUnfilled(intent,receipt))
+    }
+
     @Test fun confirmedUnfilledH1CancellationAllowsOneNewAttemptWithANewId() {
         for(direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             val exchange=Exchange(direction)

@@ -26,6 +26,47 @@ internal fun hasUnresolvedTriggeringEntry(rows:JSONArray):Boolean =
             exchangeOrderStatus(it) in setOf("TRIGGERING","TRIGGERED") &&
             campaignLifecycleStatus(it)!="OPEN_PROTECTED"
     }
+/**
+ * A terminal cancellation is not a proof of zero executions. Conditional
+ * parents may already have spawned a matching-engine child; standard orders
+ * must report an explicit zero cumulative execution. Missing/malformed
+ * evidence remains unresolved and is never converted to an empty campaign.
+ * The caller obtains the parent from an exact signed GET; an optional child
+ * comes only from the existing signed order-id attribution in reconcile().
+ */
+internal fun futuresTerminalEntryProvenUnfilled(
+    intent: JSONObject, order: JSONObject, child: JSONObject? = null
+): Boolean {
+    val terminalNoFill = ENTRY_ORDER_TERMINAL_STATUSES - setOf("FILLED", "FINISHED")
+    val status = order.optString("status").ifBlank { order.optString("algoStatus") }.uppercase(Locale.US)
+    if (status !in terminalNoFill) return false
+    if (campaignLifecycleStatus(intent) == "FILL_CONFIRMATION_PENDING" ||
+        intent.optString("cancel_prior_order_status").uppercase(Locale.US) == "PARTIALLY_FILLED" ||
+        listOf("executed_qty", "actual_entry_executed_qty", "confirmed_position_qty").any {
+            intent.has(it) && intent.optString(it).toBigDecimalOrNull()?.signum() != 0
+        }) return false
+    fun zeroExecuted(row: JSONObject, required: Boolean): Boolean {
+        val fields = listOf("executedQty", "cumQty", "cumBase", "filledQty").filter { row.has(it) }
+        return (!required || fields.isNotEmpty()) &&
+            fields.all { row.optString(it).toBigDecimalOrNull()?.signum() == 0 }
+    }
+    return when (intent.optString("kind")) {
+        "LIMIT", "MARKET" -> zeroExecuted(order, true)
+        "STOP", "TAKE_PROFIT" -> {
+            if (!order.has("actualOrderId") || order.isNull("actualOrderId") ||
+                !zeroExecuted(order, false)) return false
+            val actualId = order.optString("actualOrderId")
+            if (actualId in setOf("", "0")) {
+                intent.optString("actual_entry_order_id") in setOf("", "0") &&
+                    intent.optString("conditional_actual_order_id") in setOf("", "0")
+            } else child != null && actualId.toLongOrNull()?.let { it > 0L } == true &&
+                child.optString("orderId") == actualId &&
+                child.optString("status").uppercase(Locale.US) in terminalNoFill &&
+                zeroExecuted(child, true)
+        }
+        else -> false
+    }
+}
 private val ACTIVE_CAMPAIGN_STATUSES = setOf(
     "ENTRY_PENDING", "FILL_CONFIRMATION_PENDING", "POSITION_OPEN", "OPEN_PROTECTED", "EXIT_PENDING"
 )
@@ -2176,17 +2217,24 @@ internal class NativeFuturesCampaignCoordinator(
                     exchangeStatus in setOf("CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED") -> {
                         val executedQty = order.optString("executedQty").toBigDecimalOrNull()
                             ?: order.optString("cumQty").toBigDecimalOrNull()
+                        val child = entryExecutions[clientId]
                         val possiblePartialFill = prior == "FILL_CONFIRMATION_PENDING" ||
                             (executedQty?.signum() ?: 0) > 0 ||
+                            (child?.optString("executedQty")?.toBigDecimalOrNull()?.signum() ?: 0) > 0 ||
                             intent.optString("cancel_prior_order_status").uppercase(Locale.US) == "PARTIALLY_FILLED"
                         if (possiblePartialFill) {
                             intent.put("campaign_status", "FILL_CONFIRMATION_PENDING")
                             if (intent.optLong("fill_observed_at_ms", 0L) <= 0L) {
                                 intent.put("fill_observed_at_ms", clock())
                             }
-                        } else {
+                        } else if (futuresTerminalEntryProvenUnfilled(intent, order, child)) {
                             intent.put("campaign_status", "CLOSED_OR_STOPPED")
                                 .put("closed_observed_at_ms", clock())
+                        } else {
+                            intent.put("order_status", "CANCEL_SUBMISSION_UNKNOWN")
+                                .put("campaign_status", "ENTRY_PENDING")
+                                .put("cancel_observed_terminal_status", exchangeStatus)
+                            error("ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN: $symbol/$clientId")
                         }
                     }
                     exchangeStatus in activeStatuses -> intent.put("campaign_status", "ENTRY_PENDING")
@@ -5236,6 +5284,7 @@ internal class NativeFuturesCampaignCoordinator(
         }
         try {
             val failures = mutableListOf<String>()
+            var pendingFillReconciliation = false
             fun persistConfirmedCancellation(
                 intent: JSONObject,
                 symbol: String,
@@ -5276,14 +5325,19 @@ internal class NativeFuturesCampaignCoordinator(
                     .mapNotNull { key -> confirmedOrder?.optString(key)?.toBigDecimalOrNull() }
                     .any { it.signum() > 0 }
                 val priorCancelStatus = intent.optString("cancel_prior_order_status").uppercase(Locale.US)
-                val possiblePartialFill = exchangeStatus == "FINISHED" || reportedExecuted ||
+                val possiblePartialFill = exchangeStatus in setOf("FILLED", "FINISHED") || reportedExecuted ||
                     priorCancelStatus == "PARTIALLY_FILLED" ||
                     campaignLifecycleStatus(intent) == "FILL_CONFIRMATION_PENDING"
                 val campaignStatus = when {
                     liveAmount.signum() != 0 -> "POSITION_OPEN"
                     possiblePartialFill -> "FILL_CONFIRMATION_PENDING"
-                    else -> "CLOSED_OR_STOPPED"
+                    confirmedOrder != null && futuresTerminalEntryProvenUnfilled(intent, confirmedOrder) -> "CLOSED_OR_STOPPED"
+                    else -> {
+                        intent.put("cancel_observed_terminal_status", exchangeStatus)
+                        throw IOException("ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN: $symbol/$clientId")
+                    }
                 }
+                if (campaignStatus == "FILL_CONFIRMATION_PENDING") pendingFillReconciliation = true
                 val nowMs = clock()
                 intent.put("exchange_status", exchangeStatus)
                     .put("order_status", exchangeStatus)
@@ -5317,9 +5371,10 @@ internal class NativeFuturesCampaignCoordinator(
                 }
                 var confirmedLiveOrderStatusForCancel: String? = null
                 try {
-                if (status == "CANCEL_SUBMISSION_UNKNOWN") {
-                    // A previous cancellation may have reached Binance before process death.
-                    // Query the exchange; never issue the same cancel again blindly.
+                if (status in activeStatuses) {
+                    // The local NEW status can be stale too. Always obtain a fresh
+                    // exact signed observation before DELETE; an already terminal
+                    // parent must not be overwritten by a speculative cancel.
                     val observed = when (intent.optString("kind")) {
                         EntryKind.LIMIT.name, EntryKind.MARKET.name -> runCatching { adapter.order(symbol, clientId) }.getOrNull()
                         EntryKind.STOP.name, EntryKind.TAKE_PROFIT.name ->
@@ -5336,7 +5391,7 @@ internal class NativeFuturesCampaignCoordinator(
                         continue
                     }
                     if (observedStatus !in setOf(
-                            "NEW", "PENDING", "WORKING", "PARTIALLY_FILLED", "ACCEPTED", "TRIGGERED"
+                            "NEW", "PENDING", "WORKING", "PARTIALLY_FILLED", "ACCEPTED"
                         )
                     ) {
                         throw IOException("Cancellation outcome for $clientId remains ambiguous (observed status=$observedStatus); no cancel retry sent")
@@ -5388,11 +5443,12 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("reason", reason).put("blocker", lastBlocker)
                     .put("errors", JSONArray().apply { failures.forEach { put(it) } })
             }
-            state = if (openSymbols.isEmpty()) State.READY else State.RECONCILE_REQUIRED
-            lastBlocker = if (openSymbols.isEmpty()) null
-                else "open_positions_require_protection_reconciliation_after_pending_entry_cancellation"
-            JSONObject().put("ok", true).put("state", state.name).put("reason", reason)
-                .put("positions_require_reconciliation", openSymbols.isNotEmpty())
+            val needsReconcile = openSymbols.isNotEmpty() || pendingFillReconciliation
+            state = if (needsReconcile) State.RECONCILE_REQUIRED else State.READY
+            lastBlocker = if (needsReconcile)
+                "open_or_unresolved_fills_require_reconciliation_after_pending_entry_cancellation" else null
+            JSONObject().put("ok", !pendingFillReconciliation).put("state", state.name).put("reason", reason)
+                .put("positions_require_reconciliation", needsReconcile)
                 .put("blocker", lastBlocker ?: JSONObject.NULL)
         } catch (failure: Exception) {
             state = State.RECONCILE_REQUIRED

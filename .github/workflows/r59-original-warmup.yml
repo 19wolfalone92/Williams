@@ -1,0 +1,32 @@
+name: R59 original SMMA preperiod provenance
+on:
+  push:
+    branches:
+      - architecture/reconstruction-safety-performance-20261124
+    paths:
+      - tools/r59_recover_original_warmup.py
+      - .github/workflows/r59-original-warmup.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-original:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Recover immutable original manifest from both historical runs
+        run: |
+          gh run download 45906029967 --repo "$GITHUB_REPOSITORY" --name williams-bot-portfolio-backtest-2y --dir build/r37
+          gh run download 46050086327 --repo "$GITHUB_REPOSITORY" --name williams-bot-diagnostic-dual-U-T --dir build/r47
+      - name: Retrieve and authenticate all 120 original pre-period archives
+        run: python3 tools/r59_recover_original_warmup.py --r37 build/r37/warmup_manifest.json --r47 build/r47/warmup_manifest.json --output build/r59-warmup
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r59-exact-original-warmup
+          path: build/r59-warmup
+          if-no-files-found: error
+          retention-days: 30
