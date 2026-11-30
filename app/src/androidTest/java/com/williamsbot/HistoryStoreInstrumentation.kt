@@ -20,6 +20,14 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if (testArguments.getString("r62_mode") == "writer_recovery") {
+                val direction = NativeFuturesCampaignCoordinator.Direction.valueOf(
+                    requireNotNull(testArguments.getString("direction")))
+                val report = NativeReconciliationQualification(targetContext,direction).runWriter()
+                result.putString("stream", "\nR62_NATIVE_WRITER_PASS " + report.getString("direction") + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (testArguments.getString("r61_mode") == "native_reconciliation") {
                 val report = NativeReconciliationQualification(targetContext).run()
                 result.putString("stream", "\nR61_NATIVE_RECONCILIATION_PASS " + report.getJSONArray("cases").length() + "\n")

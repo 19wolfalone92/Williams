@@ -343,6 +343,21 @@ jobs:
           adb shell am instrument -w -e r61_mode native_reconciliation com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r61-reconciliation.log
           adb shell run-as com.williamsbot.debug cat files/r61-reconciliation.json > build/emulator-smoke/r61-reconciliation.json
           grep -qx 'R61_NATIVE_RECONCILIATION_PASS 15' <(tr -d '\r' < build/emulator-smoke/r61-reconciliation.log)
+      - name: NativeEngine signed writer recovery and manual exit (bounded)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          for direction in LONG SHORT; do
+            adb shell am force-stop com.williamsbot.debug
+            adb shell pm clear com.williamsbot.debug
+            adb shell am instrument -w -e r62_mode writer_recovery -e direction "$direction" com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee "build/emulator-smoke/r62-writer-$direction.log"
+            adb shell run-as com.williamsbot.debug cat files/r62-writer.json > "build/emulator-smoke/r62-writer-$direction.json"
+            grep -qx "R62_NATIVE_WRITER_PASS $direction" <(tr -d '\r' < "build/emulator-smoke/r62-writer-$direction.log")
+          done
       - name: Original historical NativeEngine scanner integration (sharded)
         timeout-minutes: 30
         run: python3 tools/android_native_integration.py --api ${{ matrix.api }} --head "$GITHUB_SHA" --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r60-native
