@@ -251,7 +251,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         fun health()=JSONObject(StandaloneRuntime.request(app,"GET","/api/v1/health"))
         fun observe(stage:String):JSONObject {
             val h=health()
-            val status=StandaloneRuntime.status(app,fast=true)
+            val status=StandaloneRuntime.cockpitSnapshot(app,false,null,false)
             val bg=StandaloneRuntime.backgroundSnapshot()
             val row=JSONObject().put("stage",stage).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
                 .put("health",h).put("daily_risk_baseline_source",status.optString("daily_risk_baseline_source"))
@@ -286,13 +286,29 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(transport.get(server)===client)
             val configured=StandaloneRuntime.configureCredentials(app,fakeKey,fakeSecret)
             check(configured.optString("validation")=="FUTURES_CREDENTIALS_AND_ONE_WAY_MODE_PASS"){configured.toString()}
-            // Real activity launches the real service by the normal app mechanism.
-            val activity=instrumentation.startActivitySync(Intent(app,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            val serviceDeadline=SystemClock.elapsedRealtime()+20_000
-            while(!RuntimeServiceState.active && SystemClock.elapsedRealtime()<serviceDeadline) Thread.sleep(200)
-            check(RuntimeServiceState.active){"Foreground service not observed"}
+            // Same real Android ACTION_START service path used by MainActivity.
+            // Instrumentation first pauses entries with the normal operator API.
+            // Do not wait on Compose first-draw/permission UI inside instrumentation.
             check(command("/api/v1/control/pause").optBoolean("paused"))
-            check(command("/api/v1/control/start").optBoolean("started"))
+            val activity=instrumentation.startActivitySync(Intent(app,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            instrumentation.runOnMainSync {
+                activity.startForegroundService(Intent(activity,TradingForegroundService::class.java)
+                    .setAction(TradingForegroundService.ACTION_START))
+            }
+            val serviceDeadline=SystemClock.elapsedRealtime()+30_000
+            while(!RuntimeServiceState.active && SystemClock.elapsedRealtime()<serviceDeadline) Thread.sleep(200)
+            val systemServices=android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("dumpsys activity services "+app.packageName)
+            ).bufferedReader().use { it.readText() }
+            File(app.filesDir,"r63-services-active.txt").writeText(systemServices)
+            check(RuntimeServiceState.active && systemServices.contains("TradingForegroundService") &&
+                systemServices.contains("isForeground=true")){"Foreground service not observed by Android: "+RuntimeServiceState.lastError}
+            snapshots.put(JSONObject().put("stage","android_service_started").put("active",true).put("system_services",systemServices))
+            report("IN_PROGRESS")
+            val start=command("/api/v1/control/start")
+            snapshots.put(JSONObject().put("stage","operator_start").put("result",start))
+            report("IN_PROGRESS")
+            check(start.optBoolean("started")){start.toString()}
             instrumentation.runOnMainSync { activity.finish() }
             val first=await("paused_runtime_sync",90_000) {
                 val x=it.getJSONObject("health")
@@ -301,9 +317,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     x.optBoolean("history_ready") && it.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M"
             }
             val hh=first.getJSONObject("health")
-            check(first.optBoolean("worker_alive") && first.optBoolean("running"))
+            check(first.optBoolean("worker_alive") && first.optBoolean("running")){first.toString()}
             check(hh.getJSONObject("android_runtime").optBoolean("foreground_service_active"))
-            check(hh.optBoolean("websocket") && hh.optBoolean("public_websocket") && hh.optBoolean("user_stream_connected"))
+            check(hh.optBoolean("websocket") && hh.optBoolean("public_websocket") && hh.optBoolean("user_stream_connected")){hh.toString()}
             check(!hh.optBoolean("execution_ready")) // explicit operator pause remains authoritative
             // Close a real private socket; require a new generation and signed resync.
             val generation=hh.optLong("user_stream_connection_generation")

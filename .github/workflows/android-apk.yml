@@ -382,6 +382,7 @@ jobs:
           python3 tools/r63_runtime_history.py build/emulator-smoke/r63-input
           adb shell am force-stop com.williamsbot.debug
           adb shell pm clear com.williamsbot.debug
+          adb shell pm grant com.williamsbot.debug android.permission.POST_NOTIFICATIONS
           adb shell svc wifi disable
           adb shell svc data disable
           trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
@@ -392,10 +393,13 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           adb shell run-as com.williamsbot.debug cat files/r63-runtime.json > build/emulator-smoke/r63-runtime.json
+          adb shell run-as com.williamsbot.debug cat files/r63-services-active.txt > build/emulator-smoke/r63-services-active.txt || true
           adb shell dumpsys activity services com.williamsbot.debug > build/emulator-smoke/r63-services-after.txt
+          adb logcat -d -t 2000 > build/emulator-smoke/r63-logcat.txt || true
           test "$rc" = 0
           grep -qx R63_RUNTIME_NETWORK_OBSERVED <(tr -d '\r' < build/emulator-smoke/r63-runtime.log)
       - name: Original historical NativeEngine scanner integration (sharded)
+        if: always() && !cancelled()
         timeout-minutes: 30
         run: python3 tools/android_native_integration.py --api ${{ matrix.api }} --head "$GITHUB_SHA" --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r60-native
       - name: Upload UI assertions, screenshots and crash evidence
