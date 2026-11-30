@@ -1,0 +1,109 @@
+name: R62 original APK upgrade qualification
+on:
+  push:
+    branches: [qualification/r62-apk-upgrade-20261130]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch original debug APK 5474
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5474
+          run-id: 46204083697
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5474
+      - name: Fetch original debug APK 5475
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5475
+          run-id: 46235633163
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5475
+      - name: Fetch original debug APK 5477
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5477
+          run-id: 46242747733
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5477
+      - name: Fetch original debug APK 5479
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5479
+          run-id: 46246974808
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5479
+      - name: Fetch original debug APK 5481
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5481
+          run-id: 46261533788
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5481
+      - name: Fetch original debug APK 5483
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5483
+          run-id: 46271973448
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5483
+      - name: Fetch original debug APK 5485
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5485
+          run-id: 46358012910
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5485
+      - name: Fetch original test APK 5477
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-history-instrumentation-5477
+          run-id: 46242747733
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5477
+      - name: Fetch original test APK 5485
+        uses: actions/download-artifact@v8
+        with:
+          name: williams-history-instrumentation-5485
+          run-id: 46358012910
+          github-token: ${{ github.token }}
+          path: upgrade-apks/5485
+      - uses: android-actions/setup-android@v4
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Start disposable API35 emulator
+        run: |
+          set -euo pipefail
+          sdkmanager "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force --name r62-upgrade --package "system-images;android-35;google_apis;x86_64" --device pixel
+          mkdir -p upgrade-evidence
+          "$ANDROID_HOME/emulator/emulator" -avd r62-upgrade -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > upgrade-evidence/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          for i in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
+          adb shell wm dismiss-keyguard
+      - name: Original signed APK upgrade and old process recovery
+        run: python3 tools/r62_original_apk_upgrade.py --root upgrade-apks --output upgrade-evidence
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: r62-original-apk-upgrade-evidence
+          path: upgrade-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Stop emulator
+        if: always()
+        run: adb emu kill || true
