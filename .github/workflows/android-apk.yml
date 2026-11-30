@@ -51,6 +51,21 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
+      - name: Archive exact source tree and R62 patch
+        run: |
+          set -euo pipefail
+          mkdir -p r62-source-evidence
+          git archive --format=zip --prefix=Williams-R62/ HEAD > r62-source-evidence/Williams-R62-source.zip
+          git rev-parse HEAD HEAD^{tree} > r62-source-evidence/source-identities.txt
+          git fetch --no-tags --depth=1 origin 0531832eafd5c8ba17c32eb2ef72ffc77c9c9a66
+          git diff --binary 0531832eafd5c8ba17c32eb2ef72ffc77c9c9a66 HEAD > r62-source-evidence/R62.patch
+      - name: Upload source evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: williams-r62-source-${{ github.run_number }}
+          path: r62-source-evidence/
+          retention-days: 7
+          if-no-files-found: error
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
