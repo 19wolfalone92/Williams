@@ -1,0 +1,68 @@
+name: R62 exact APK scanner API35 retry
+on:
+  push:
+    branches: [qualification/r62-api35-retry-20261130]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  scanner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 2aafe5298a1be28f5e54cc595ea1dd64e2148661
+          fetch-depth: 1
+      - name: Verify original source identity
+        run: |
+          test "$(git rev-parse HEAD)" = 2aafe5298a1be28f5e54cc595ea1dd64e2148661
+          test "$(git rev-parse HEAD^{tree})" = bc0bfc4925fb92877be19d77d477c69f58c6b623
+      - uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5485
+          run-id: 46358012910
+          github-token: ${{ github.token }}
+          path: smoke-apk
+      - uses: actions/download-artifact@v8
+        with:
+          name: williams-history-instrumentation-5485
+          run-id: 46358012910
+          github-token: ${{ github.token }}
+          path: smoke-test
+      - uses: android-actions/setup-android@v4
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Start clean API35 emulator
+        run: |
+          set -euo pipefail
+          sdkmanager "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force --name r62-retry --package "system-images;android-35;google_apis;x86_64" --device pixel
+          mkdir -p scanner-evidence
+          "$ANDROID_HOME/emulator/emulator" -avd r62-retry -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > scanner-evidence/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          for i in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
+          adb shell wm dismiss-keyguard
+          echo "35a4f4ea4456807c5e7a41e2c1c5f48e6392f533f2a098490e322bd21dc1bf11  smoke-apk/app-debug.apk" | sha256sum -c
+          adb install -g smoke-apk/app-debug.apk
+          adb install -t smoke-test/app-debug-androidTest.apk
+      - name: Rerun complete original scanner shard with exact APK
+        run: python3 tools/android_native_integration.py --api 35 --head 2aafe5298a1be28f5e54cc595ea1dd64e2148661 --apk smoke-apk/app-debug.apk --output scanner-evidence/r60-native
+      - name: Save independent rerun evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: r62-exact-apk-api35-retry-evidence
+          path: scanner-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Stop emulator
+        if: always()
+        run: adb emu kill || true
