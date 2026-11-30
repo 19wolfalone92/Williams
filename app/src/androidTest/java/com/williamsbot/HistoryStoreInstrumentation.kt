@@ -20,6 +20,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if (testArguments.getString("r63_mode") == "runtime") {
+                RuntimeNetworkQualification(this).run()
+                result.putString("stream", "\nR63_RUNTIME_NETWORK_OBSERVED\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
             if (testArguments.getString("r62_mode") == "writer_recovery") {
                 val direction = NativeFuturesCampaignCoordinator.Direction.valueOf(
                     requireNotNull(testArguments.getString("direction")))

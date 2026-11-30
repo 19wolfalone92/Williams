@@ -373,6 +373,28 @@ jobs:
             adb shell run-as com.williamsbot.debug cat files/r62-writer.json > "build/emulator-smoke/r62-writer-$direction.json"
             grep -qx "R62_NATIVE_WRITER_PASS $direction" <(tr -d '\r' < "build/emulator-smoke/r62-writer-$direction.log")
           done
+      - name: Actual foreground runtime and isolated TLS WebSocket qualification
+        if: matrix.api == 35
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          python3 tools/r63_runtime_history.py build/emulator-smoke/r63-input
+          adb shell am force-stop com.williamsbot.debug
+          adb shell pm clear com.williamsbot.debug
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          adb shell run-as com.williamsbot.debug mkdir -p files
+          adb shell run-as com.williamsbot.debug sh -c "'cat > files/r63-original-history.json'" < build/emulator-smoke/r63-input/r63-original-history.json
+          set +e
+          timeout 300 adb shell am instrument -w -e r63_mode runtime com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r63-runtime.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          adb shell run-as com.williamsbot.debug cat files/r63-runtime.json > build/emulator-smoke/r63-runtime.json
+          adb shell dumpsys activity services com.williamsbot.debug > build/emulator-smoke/r63-services-after.txt
+          test "$rc" = 0
+          grep -qx R63_RUNTIME_NETWORK_OBSERVED <(tr -d '\r' < build/emulator-smoke/r63-runtime.log)
       - name: Original historical NativeEngine scanner integration (sharded)
         timeout-minutes: 30
         run: python3 tools/android_native_integration.py --api ${{ matrix.api }} --head "$GITHUB_SHA" --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r60-native

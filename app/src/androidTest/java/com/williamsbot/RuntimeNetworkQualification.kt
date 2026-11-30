@@ -1,0 +1,346 @@
+package com.williamsbot
+
+import android.app.Instrumentation
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Process
+import android.os.SystemClock
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * R63 runtime boundary qualification. Real production FGS, NativeEngine,
+ * OkHttp WebSocket TLS handshakes and handlers. Only the transport dependency
+ * is replaced BEFORE the singleton creates its engine. No readiness, worker,
+ * risk, history or stream flags are assigned. Trading mutations fail closed.
+ * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
+ * The only exchange time source is an advancing original-history cutoff.
+ */
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation) {
+    private val app = instrumentation.targetContext
+    private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
+    private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
+    private val listen = "R63_LOCAL_LISTEN"
+    private val epoch = 1732726830000L
+    private val elapsedStart = SystemClock.elapsedRealtime()
+    private fun now() = epoch + SystemClock.elapsedRealtime() - elapsedStart
+    private val symbols = BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.toList()
+    private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG)
+    private val lock = Any()
+    private val journal = CopyOnWriteArrayList<JSONObject>()
+    private val snapshots = JSONArray()
+    private val forbidden = AtomicInteger()
+    private val deniedMutations = AtomicInteger()
+    private val unsupported = AtomicInteger()
+    private val connected = ConcurrentHashMap<String,WebSocket>()
+    private val connects = ConcurrentHashMap<String,AtomicInteger>()
+    private val frames = JSONObject(File(app.filesDir,"r63-original-history.json").readText())
+    private val reportFile = File(app.filesDir,"r63-runtime.json")
+    private val prices = symbols.associateWith { s ->
+        val a = frames.getJSONArray("$s:1h")
+        a.getJSONArray(a.length()-1).getString(4)
+    }
+    private fun reply(r:Request, value:Any, code:Int=200):Response =
+        Response.Builder().request(r).protocol(Protocol.HTTP_1_1).code(code).message("isolated R63")
+            .body(value.toString().toResponseBody("application/json".toMediaType())).build()
+
+    private fun signed(r:Request,p:Map<String,String>):Boolean {
+        val t = p["timestamp"]?.toLongOrNull() ?: return false
+        val w = p["recvWindow"]?.toLongOrNull() ?: return false
+        if(w !in 1L..10000L || kotlin.math.abs(now()-t)>w) return false
+        val data = p.filterKeys { it!="signature" }.entries.joinToString("&") {
+            "${it.key}=${URLEncoder.encode(it.value,"UTF-8")}"
+        }
+        val mac=Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(fakeSecret.toByteArray(),"HmacSHA256"))
+        val sig=mac.doFinal(data.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }
+        return r.header("X-MBX-APIKEY")==fakeKey &&
+            MessageDigest.isEqual(sig.toByteArray(),p["signature"].orEmpty().toByteArray())
+    }
+    private fun rows(p:Map<String,String>): JSONArray {
+        val a=frames.optJSONArray("${p["symbol"]}:${p["interval"]}") ?: return JSONArray()
+        val start=p["startTime"]?.toLongOrNull() ?: Long.MIN_VALUE
+        val end=p["endTime"]?.toLongOrNull() ?: Long.MAX_VALUE
+        val limit=(p["limit"]?.toIntOrNull() ?: 500).coerceIn(1,1500)
+        val valid=(0 until a.length()).map { a.getJSONArray(it) }
+            .filter { it.getLong(0) in start..end && it.getLong(6)<now() }
+        return JSONArray(if(p.containsKey("startTime")) valid.take(limit) else valid.takeLast(limit))
+    }
+    private fun book(s:String) = JSONObject().put("symbol",s).put("bidPrice",prices.getValue(s))
+        .put("askPrice",prices.getValue(s)).put("bidQty","1").put("askQty","1")
+    private fun ticker(s:String) = JSONObject().put("symbol",s).put("price",prices.getValue(s))
+        .put("lastPrice",prices.getValue(s)).put("quoteVolume","10000000").put("priceChangePercent","0")
+    private fun snapshotBook(s:String)=JSONObject().put("lastUpdateId",1)
+        .put("bids",JSONArray().put(JSONArray().put(prices.getValue(s)).put("1")))
+        .put("asks",JSONArray().put(JSONArray().put(prices.getValue(s)).put("1")))
+    private fun streamListener(kind:String)=object:WebSocketListener() {
+        override fun onOpen(webSocket:WebSocket,response:Response) {
+            connected[kind]=webSocket
+            connects.computeIfAbsent(kind){AtomicInteger()}.incrementAndGet()
+        }
+        override fun onClosed(webSocket:WebSocket,code:Int,reason:String) { connected.remove(kind,webSocket) }
+        override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?) { connected.remove(kind,webSocket) }
+    }
+    private fun envelope(data:JSONObject)=JSONObject().put("data",data).toString()
+    private fun pulse() {
+        for(s in symbols) {
+            connected["market"]?.send(envelope(JSONObject().put("e","aggTrade").put("s",s)
+                .put("p",prices.getValue(s)).put("q","0.001").put("m",false).put("T",now())))
+            connected["public"]?.send(envelope(JSONObject().put("e","bookTicker").put("s",s)
+                .put("b",prices.getValue(s)).put("a",prices.getValue(s)).put("B","1").put("A","1").put("E",now())))
+        }
+    }
+
+    private fun report(status:String) {
+        reportFile.writeText(JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
+            .put("pid",Process.myPid()).put("version",BuildConfig.VERSION_NAME)
+            .put("scope","Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification")
+            .put("historical_clock_start_ms",epoch).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
+            .put("snapshots",snapshots).put("requests",JSONArray(journal.toList()))
+            .put("connections",JSONObject(connects.mapValues { it.value.get() }))
+            .put("forbidden",forbidden.get()).put("denied_mutations",deniedMutations.get())
+            .put("unsupported_public_reads",unsupported.get()).toString())
+    }
+
+    fun run() {
+        check(Build.HARDWARE in setOf("ranchu","goldfish"))
+        check(symbols.size==15 && symbols.all { frames.getJSONArray("$it:1h").length()>=500 })
+        val cert=HeldCertificate.Builder().commonName("R63 loopback").addSubjectAlternativeName("localhost").build()
+        val serverTls=HandshakeCertificates.Builder().heldCertificate(cert).build()
+        val clientTls=HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
+        val ws=MockWebServer()
+        ws.useHttps(serverTls.sslSocketFactory(),false)
+        ws.dispatcher=object:Dispatcher() {
+            override fun dispatch(request:RecordedRequest):MockResponse {
+                val url=request.requestUrl ?: return MockResponse().setResponseCode(400)
+                val path=url.encodedPath
+                val stream=when(path) {
+                    "/market/stream" -> "market"
+                    "/public/stream" -> "public"
+                    "/private/ws" -> "private"
+                    else -> ""
+                }
+                val valid=when(stream) {
+                    "market" -> symbols.all { url.queryParameter("streams").orEmpty().contains(it.lowercase()+"@aggTrade") }
+                    "public" -> symbols.all { url.queryParameter("streams").orEmpty().contains(it.lowercase()+"@bookTicker") &&
+                        url.queryParameter("streams").orEmpty().contains(it.lowercase()+"@depth@100ms") }
+                    "private" -> url.queryParameter("listenKey")==listen && url.queryParameter("events")==FUTURES_USER_STREAM_EVENT_FILTER
+                    else -> false
+                }
+                if(!valid || request.getHeader("Upgrade")?.lowercase()!="websocket") {
+                    forbidden.incrementAndGet()
+                    return MockResponse().setResponseCode(403)
+                }
+                journal.add(JSONObject().put("method","WS_UPGRADE").put("path",path).put("at",now()))
+                return MockResponse().withWebSocketUpgrade(streamListener(stream))
+            }
+        }
+        ws.start(InetAddress.getByName("127.0.0.1"),0)
+        val client=OkHttpClient.Builder().proxy(Proxy.NO_PROXY).dns(object:Dns {
+            override fun lookup(hostname:String):List<InetAddress> {
+                if(hostname!="localhost") { forbidden.incrementAndGet();throw UnknownHostException("R63 egress denied") }
+                return listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        }).sslSocketFactory(clientTls.sslSocketFactory(),clientTls.trustManager)
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .connectTimeout(3,TimeUnit.SECONDS).readTimeout(10,TimeUnit.SECONDS).pingInterval(5,TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val r=chain.request()
+                val path=r.url.encodedPath
+                val p=CoordinatorTestExchange.params(r)
+                if(r.url.host=="demo-fstream.binance.com" && r.url.scheme=="https" &&
+                    r.method=="GET" && path in setOf("/market/stream","/public/stream","/private/ws")) {
+                    // Rewrite only the transport address. The production URL path and
+                    // subscription are independently checked in the TLS server dispatcher.
+                    return@addInterceptor chain.proceed(r.newBuilder().url(r.url.newBuilder()
+                        .host("localhost").port(ws.port).build()).build())
+                }
+                synchronized(lock) {
+                    val row=JSONObject().put("method",r.method).put("path",path).put("at",now())
+                        .put("symbol",p["symbol"] ?: JSONObject.NULL)
+                        .put("interval",p["interval"] ?: JSONObject.NULL)
+                    journal.add(row)
+                    if(r.url.host!="demo-fapi.binance.com" || r.url.scheme!="https") {
+                        forbidden.incrementAndGet()
+                        return@synchronized reply(r,JSONObject().put("msg","host denied"),403)
+                    }
+                    val signedRoutes=setOf("/fapi/v1/positionSide/dual","/fapi/v3/account","/fapi/v1/accountConfig",
+                        "/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders",
+                        "/fapi/v1/income","/fapi/v1/userTrades","/fapi/v1/symbolConfig","/fapi/v1/leverageBracket")
+                    if(path=="/fapi/v1/listenKey" && r.method in setOf("POST","PUT") &&
+                        r.header("X-MBX-APIKEY")==fakeKey) {
+                        row.put("listen_key_control_only",true)
+                        return@synchronized reply(r,JSONObject().put("listenKey",listen))
+                    }
+                    if(r.method!="GET") {
+                        deniedMutations.incrementAndGet()
+                        row.put("rejected",true)
+                        return@synchronized reply(r,JSONObject().put("code",-1).put("msg","R63 trading mutation denied"),403)
+                    }
+                    if(path in signedRoutes) {
+                        val ok=signed(r,p)
+                        row.put("signature_verified",ok)
+                        if(!ok){forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403)}
+                        if(path in setOf("/fapi/v1/income","/fapi/v1/userTrades"))
+                            return@synchronized reply(r,JSONArray())
+                        if(path=="/fapi/v1/symbolConfig")
+                            return@synchronized reply(r,JSONArray(symbols.filter{p["symbol"]==null||it==p["symbol"]}.map {
+                                JSONObject().put("symbol",it).put("marginType","ISOLATED").put("leverage",2).put("maxNotionalValue","1000000")
+                            }))
+                        if(path=="/fapi/v1/leverageBracket")
+                            return@synchronized reply(r,JSONObject().put("symbol",p["symbol"]).put("brackets",
+                                JSONArray().put(JSONObject().put("notionalFloor",0).put("notionalCap",1000000).put("initialLeverage",125).put("maintMarginRatio",0.005))))
+                        return@synchronized peer.client.newCall(r).execute()
+                    }
+                    if(r.header("X-MBX-APIKEY")!=null || p.containsKey("signature")) {
+                        forbidden.incrementAndGet()
+                        return@synchronized reply(r,JSONObject().put("msg","unapproved signed route"),403)
+                    }
+                    val s=p["symbol"]
+                    when(path) {
+                        "/fapi/v1/time" -> reply(r,JSONObject().put("serverTime",now()))
+                        "/fapi/v1/klines" -> {
+                            val a=rows(p);row.put("rows",a.length())
+                            if(a.length()>0) row.put("last_close_ms",a.getJSONArray(a.length()-1).getLong(6))
+                            reply(r,a)
+                        }
+                        "/fapi/v1/ticker/price","/fapi/v2/ticker/price","/fapi/v1/ticker/24hr" ->
+                            reply(r,if(s in symbols) ticker(s!!) else JSONArray(symbols.map(::ticker)))
+                        "/fapi/v1/ticker/bookTicker" -> reply(r,if(s in symbols) book(s!!) else JSONArray(symbols.map(::book)))
+                        "/fapi/v1/depth" -> if(s in symbols) reply(r,snapshotBook(s!!)) else reply(r,JSONObject(),400)
+                        "/fapi/v1/premiumIndex" -> if(s in symbols) reply(r,JSONObject().put("symbol",s).put("markPrice",prices.getValue(s!!))) else reply(r,JSONArray())
+                        "/fapi/v1/exchangeInfo" -> {
+                            // Existing modeled metadata is not evidence of live Binance filters.
+                            val all=JSONArray()
+                            for(sym in symbols) {
+                                val model=CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG,sym)
+                                model.client.newCall(r).execute().use { x ->
+                                    all.put(JSONObject(x.body!!.string()).getJSONArray("symbols").getJSONObject(0))
+                                }
+                            }
+                            reply(r,JSONObject().put("symbols",all))
+                        }
+                        else -> { unsupported.incrementAndGet();row.put("unsupported",true);reply(r,JSONObject().put("msg","no original fixture for route"),400) }
+                    }
+                }
+            }.build()
+
+        fun command(path:String)=JSONObject(StandaloneRuntime.request(app,"POST",path,"{}"))
+        fun health()=JSONObject(StandaloneRuntime.request(app,"GET","/api/v1/health"))
+        fun observe(stage:String):JSONObject {
+            val h=health()
+            val status=StandaloneRuntime.status(app,fast=true)
+            val bg=StandaloneRuntime.backgroundSnapshot()
+            val row=JSONObject().put("stage",stage).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
+                .put("health",h).put("daily_risk_baseline_source",status.optString("daily_risk_baseline_source"))
+                .put("paused",status.optBoolean("paused")).put("history_state",status.optString("history_state"))
+                .put("running",bg.running).put("worker_alive",bg.workerAlive).put("generation",bg.generation)
+                .put("worker_heartbeat",bg.lastWorkerLoopElapsedMs)
+            snapshots.put(row)
+            report("IN_PROGRESS")
+            return row
+        }
+        fun await(stage:String,timeout:Long,checkState:(JSONObject)->Boolean):JSONObject {
+            val deadline=SystemClock.elapsedRealtime()+timeout
+            var latest:JSONObject
+            do {
+                pulse()
+                latest=observe(stage)
+                if(checkState(latest)) return latest
+                Thread.sleep(2000)
+            } while(SystemClock.elapsedRealtime()<deadline)
+            return latest
+        }
+        try {
+            // Do not touch any readiness or runtime field. Only install the isolated
+            // transport before configure() creates the production engine singleton.
+            StandaloneRuntime.start(app)
+            val f=StandaloneRuntime::class.java.getDeclaredField("server").apply{isAccessible=true}
+            val server=checkNotNull(f.get(StandaloneRuntime))
+            val engine=server.javaClass.getDeclaredField("engine").apply{isAccessible=true}
+            check(engine.get(server)==null)
+            val transport=server.javaClass.getDeclaredField("client").apply{isAccessible=true}
+            transport.set(server,client)
+            check(transport.get(server)===client)
+            val configured=StandaloneRuntime.configureCredentials(app,fakeKey,fakeSecret)
+            check(configured.optString("validation")=="FUTURES_CREDENTIALS_AND_ONE_WAY_MODE_PASS"){configured.toString()}
+            // Real activity launches the real service by the normal app mechanism.
+            val activity=instrumentation.startActivitySync(Intent(app,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val serviceDeadline=SystemClock.elapsedRealtime()+20_000
+            while(!RuntimeServiceState.active && SystemClock.elapsedRealtime()<serviceDeadline) Thread.sleep(200)
+            check(RuntimeServiceState.active){"Foreground service not observed"}
+            check(command("/api/v1/control/pause").optBoolean("paused"))
+            check(command("/api/v1/control/start").optBoolean("started"))
+            instrumentation.runOnMainSync { activity.finish() }
+            val first=await("paused_runtime_sync",90_000) {
+                val x=it.getJSONObject("health")
+                it.optBoolean("worker_alive") && x.optBoolean("websocket") && x.optBoolean("public_websocket") &&
+                    x.optBoolean("user_stream_connected") && !x.optBoolean("user_stream_sync_required") &&
+                    x.optBoolean("history_ready") && it.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M"
+            }
+            val hh=first.getJSONObject("health")
+            check(first.optBoolean("worker_alive") && first.optBoolean("running"))
+            check(hh.getJSONObject("android_runtime").optBoolean("foreground_service_active"))
+            check(hh.optBoolean("websocket") && hh.optBoolean("public_websocket") && hh.optBoolean("user_stream_connected"))
+            check(!hh.optBoolean("execution_ready")) // explicit operator pause remains authoritative
+            // Close a real private socket; require a new generation and signed resync.
+            val generation=hh.optLong("user_stream_connection_generation")
+            connected["private"]?.send(JSONObject().put("e","listenKeyExpired").put("E",now()).toString())
+            val second=await("private_stream_reconnect",30_000) {
+                val x=it.getJSONObject("health")
+                x.optLong("user_stream_connection_generation")>generation && x.optBoolean("user_stream_connected") &&
+                    !x.optBoolean("user_stream_sync_required")
+            }
+            val ss=second.getJSONObject("health")
+            check(ss.optLong("user_stream_connection_generation")>generation && ss.optBoolean("user_stream_connected") &&
+                !ss.optBoolean("user_stream_sync_required"))
+            // Resume using normal operator API, only after the actual runtime has
+            // proven full history and baseline readiness. No mutation is accepted.
+            if(ss.optBoolean("history_ready") && second.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M") {
+                check(command("/api/v1/control/resume").optBoolean("resumed"))
+                await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
+                command("/api/v1/control/pause")
+            }
+            check(forbidden.get()==0){"Unexpected route or signature"}
+            val final=observe("before_shutdown")
+            check(final.optBoolean("worker_alive"))
+            val stop=command("/api/v1/control/shutdown")
+            snapshots.put(JSONObject().put("stage","shutdown").put("result",stop))
+            check(stop.optBoolean("stopped")){stop.toString()}
+            app.stopService(Intent(app,TradingForegroundService::class.java))
+            report("OBSERVED")
+        } catch(t:Throwable) {
+            snapshots.put(JSONObject().put("stage","failure").put("type",t.javaClass.simpleName).put("detail",t.message))
+            report("FAIL")
+            throw t
+        } finally {
+            runCatching { command("/api/v1/control/pause") }
+            runCatching { app.stopService(Intent(app,TradingForegroundService::class.java)) }
+            connected.values.forEach{it.cancel()}
+            ws.shutdown()
+            client.dispatcher.cancelAll()
+        }
+    }
+}
