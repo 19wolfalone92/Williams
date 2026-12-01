@@ -38,12 +38,13 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null) {
     private val app = instrumentation.targetContext
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
     private val listen = "R63_LOCAL_LISTEN"
-    private val epoch = 1732726830000L
+    private val tape = replayCase?.let { id -> R65CausalMarketTape(JSONObject(File(app.filesDir,"r65-replay-observations.json").readText()).getJSONObject("cases").getJSONObject(id)) }
+    private val epoch = tape?.epoch ?: 1732726830000L
     private val elapsedStart = SystemClock.elapsedRealtime()
     private fun now() = epoch + SystemClock.elapsedRealtime() - elapsedStart
     private val symbols = BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.toList()
@@ -51,6 +52,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     // The production daily-risk adapter must obtain the mode from signed V1.
     private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG)
     private val lock = Any()
+    private val modeledLeverage = mutableMapOf<String,Int>()
     private val journal = CopyOnWriteArrayList<JSONObject>()
     private val snapshots = JSONArray()
     private val forbidden = AtomicInteger()
@@ -61,11 +63,13 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private var socketShutdown = false
     private val connects = ConcurrentHashMap<String,AtomicInteger>()
     private val frames = JSONObject(File(app.filesDir,"r63-original-history.json").readText())
-    private val reportFile = File(app.filesDir,"r63-runtime.json")
+    private val reportFile = File(app.filesDir,if(replayCase==null) "r63-runtime.json" else "r65-$replayCase.json")
     private val prices = symbols.associateWith { s ->
         val a = frames.getJSONArray("$s:1h")
         a.getJSONArray(a.length()-1).getString(4)
     }
+    private fun price(s:String)=tape?.price(s,now()) ?: prices.getValue(s)
+    private fun mark(s:String)=tape?.price(s,now(),true) ?: prices.getValue(s)
     private fun reply(r:Request, value:Any, code:Int=200):Response =
         Response.Builder().request(r).protocol(Protocol.HTTP_1_1).code(code).message("isolated R63")
             .body(value.toString().toResponseBody("application/json".toMediaType())).build()
@@ -89,16 +93,18 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         val end=p["endTime"]?.toLongOrNull() ?: Long.MAX_VALUE
         val limit=(p["limit"]?.toIntOrNull() ?: 500).coerceIn(1,1500)
         val valid=(0 until a.length()).map { a.getJSONArray(it) }
-            .filter { it.getLong(0) in start..end && it.getLong(6)<now() }
+            .filter { it.getLong(0) in start..end && it.getLong(6)<now() }.toMutableList()
+        if(p["interval"]=="1h") tape?.partialHour(p.getValue("symbol"),now())
+            ?.takeIf { it.getLong(0) in start..end }?.let { valid.add(it) }
         return JSONArray(if(p.containsKey("startTime")) valid.take(limit) else valid.takeLast(limit))
     }
-    private fun book(s:String) = JSONObject().put("symbol",s).put("bidPrice",prices.getValue(s))
-        .put("askPrice",prices.getValue(s)).put("bidQty","1").put("askQty","1")
-    private fun ticker(s:String) = JSONObject().put("symbol",s).put("price",prices.getValue(s))
-        .put("lastPrice",prices.getValue(s)).put("quoteVolume","10000000").put("priceChangePercent","0")
+    private fun book(s:String) = JSONObject().put("symbol",s).put("bidPrice",price(s))
+        .put("askPrice",price(s)).put("bidQty","1").put("askQty","1")
+    private fun ticker(s:String) = JSONObject().put("symbol",s).put("price",price(s))
+        .put("lastPrice",price(s)).put("quoteVolume","10000000").put("priceChangePercent","0")
     private fun snapshotBook(s:String)=JSONObject().put("lastUpdateId",1)
-        .put("bids",JSONArray().put(JSONArray().put(prices.getValue(s)).put("1")))
-        .put("asks",JSONArray().put(JSONArray().put(prices.getValue(s)).put("1")))
+        .put("bids",JSONArray().put(JSONArray().put(price(s)).put("1")))
+        .put("asks",JSONArray().put(JSONArray().put(price(s)).put("1")))
     private fun streamListener(kind:String)=object:WebSocketListener() {
         override fun onOpen(webSocket:WebSocket,response:Response) {
             synchronized(socketLifecycle) {
@@ -119,16 +125,17 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private fun pulse() {
         for(s in symbols) {
             connected["market"]?.send(envelope(JSONObject().put("e","aggTrade").put("s",s)
-                .put("p",prices.getValue(s)).put("q","0.001").put("m",false).put("T",now())))
+                .put("p",price(s)).put("q","0.001").put("m",false).put("T",now())))
             connected["public"]?.send(envelope(JSONObject().put("e","bookTicker").put("s",s)
-                .put("b",prices.getValue(s)).put("a",prices.getValue(s)).put("B","1").put("A","1").put("E",now())))
+                .put("b",price(s)).put("a",price(s)).put("B","1").put("A","1").put("E",now())))
         }
     }
 
     private fun report(status:String) {
         reportFile.writeText(JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
             .put("pid",Process.myPid()).put("version",BuildConfig.VERSION_NAME)
-            .put("scope","Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification")
+            .put("scope",if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual automatic scanner/admission observation with causal closed-M5 tape; all trade mutations denied; no fills or full campaign proof")
+            .put("case_id",replayCase ?: JSONObject.NULL)
             .put("historical_clock_start_ms",epoch).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
             .put("snapshots",snapshots).put("requests",JSONArray(journal.toList()))
             .put("connections",JSONObject(connects.mapValues { it.value.get() }))
@@ -206,20 +213,44 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         row.put("listen_key_control_only",true)
                         return@synchronized reply(r,JSONObject().put("listenKey",listen))
                     }
+                    if(tape!=null && r.method=="POST" && path in setOf("/fapi/v1/marginType","/fapi/v1/leverage")) {
+                        val authenticated=signed(r,p)
+                        row.put("signature_verified",authenticated).put("isolated_configuration_only",true)
+                        if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
+                        val symbol=p["symbol"]
+                        if(symbol !in symbols) return@synchronized reply(r,JSONObject().put("code",-1121),400)
+                        if(path=="/fapi/v1/marginType") {
+                            if(p["marginType"]!="ISOLATED") return@synchronized reply(r,JSONObject().put("code",-4046),400)
+                            return@synchronized reply(r,JSONObject().put("code",200))
+                        }
+                        val leverage=p["leverage"]?.toIntOrNull()
+                        if(leverage==null || leverage !in 1..125) return@synchronized reply(r,JSONObject().put("code",-4028),400)
+                        modeledLeverage[symbol!!]=leverage
+                        return@synchronized reply(r,JSONObject().put("symbol",symbol).put("leverage",leverage).put("maxNotionalValue","1000000"))
+                    }
                     if(r.method!="GET") {
                         deniedMutations.incrementAndGet()
                         row.put("rejected",true)
+                        if(tape!=null) {
+                            val authenticated=signed(r,p)
+                            row.put("signature_verified",authenticated)
+                            if(!authenticated) forbidden.incrementAndGet()
+                            // Sanitize the observation. Never record a signature, credential, or listen key.
+                            row.put("order_parameters",JSONObject(p.filterKeys { it in setOf("symbol","side","type","algoType","quantity","triggerPrice","workingType","clientAlgoId","newClientOrderId","reduceOnly","closePosition","leverage","marginType") }))
+                        }
                         return@synchronized reply(r,JSONObject().put("code",-1).put("msg","R63 trading mutation denied"),403)
                     }
-                    if(path in signedRoutes) {
+                    if(path in signedRoutes || (tape!=null && path in setOf("/fapi/v1/order","/fapi/v1/algoOrder"))) {
                         val ok=signed(r,p)
                         row.put("signature_verified",ok)
                         if(!ok){forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403)}
+                        if(tape!=null && path in setOf("/fapi/v1/order","/fapi/v1/algoOrder"))
+                            return@synchronized reply(r,JSONObject().put("code",-2013).put("msg","Order does not exist."),400)
                         if(path in setOf("/fapi/v1/income","/fapi/v1/userTrades"))
                             return@synchronized reply(r,JSONArray())
                         if(path=="/fapi/v1/symbolConfig")
                             return@synchronized reply(r,JSONArray(symbols.filter{p["symbol"]==null||it==p["symbol"]}.map {
-                                JSONObject().put("symbol",it).put("marginType","ISOLATED").put("leverage",2).put("maxNotionalValue","1000000")
+                                JSONObject().put("symbol",it).put("marginType","ISOLATED").put("leverage",modeledLeverage[it] ?: 2).put("maxNotionalValue","1000000")
                             }))
                         if(path=="/fapi/v1/leverageBracket")
                             return@synchronized reply(r,JSONObject().put("symbol",p["symbol"]).put("brackets",
@@ -235,21 +266,37 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         "/fapi/v1/time" -> reply(r,JSONObject().put("serverTime",now()))
                         "/fapi/v1/klines" -> {
                             val a=rows(p);row.put("rows",a.length())
-                            if(a.length()>0) row.put("last_close_ms",a.getJSONArray(a.length()-1).getLong(6))
+                            if(a.length()>0) {
+                                row.put("last_close_ms",a.getJSONArray(a.length()-1).getLong(6))
+                                if(tape!=null && p["interval"]=="1h" && a.getJSONArray(a.length()-1).getLong(6)>=now()) {
+                                    row.put("forming_h1",a.getJSONArray(a.length()-1)).put("observation_source","CLOSED_M5_ONLY")
+                                }
+                            }
                             reply(r,a)
                         }
                         "/fapi/v1/ticker/price","/fapi/v2/ticker/price","/fapi/v1/ticker/24hr" ->
                             reply(r,if(s in symbols) ticker(s!!) else JSONArray(symbols.map(::ticker)))
                         "/fapi/v1/ticker/bookTicker" -> reply(r,if(s in symbols) book(s!!) else JSONArray(symbols.map(::book)))
                         "/fapi/v1/depth" -> if(s in symbols) reply(r,snapshotBook(s!!)) else reply(r,JSONObject(),400)
-                        "/fapi/v1/premiumIndex" -> if(s in symbols) reply(r,JSONObject().put("symbol",s).put("markPrice",prices.getValue(s!!))) else reply(r,JSONArray())
+                        "/fapi/v1/premiumIndex" -> if(s in symbols) reply(r,JSONObject().put("symbol",s).put("markPrice",mark(s!!))) else reply(r,JSONArray())
                         "/fapi/v1/exchangeInfo" -> {
                             // Existing modeled metadata is not evidence of live Binance filters.
                             val all=JSONArray()
                             for(sym in symbols) {
                                 val model=CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG,sym)
+                                if(tape!=null) model.tickOverride=tape.modeledTick(sym,now(),frames.getJSONArray("$sym:1h"))
                                 model.client.newCall(r).execute().use { x ->
-                                    all.put(JSONObject(x.body!!.string()).getJSONArray("symbols").getJSONObject(0))
+                                    val info=JSONObject(x.body!!.string()).getJSONArray("symbols").getJSONObject(0)
+                                    if(tape!=null) {
+                                        // A modeled filter set, explicitly not a historic Binance exchangeInfo snapshot.
+                                        val filters=info.getJSONArray("filters")
+                                        for(i in 0 until filters.length()) {
+                                            val f=filters.getJSONObject(i)
+                                            if(f.optString("filterType")=="PRICE_FILTER") f.put("minPrice",model.tickOverride)
+                                            if(f.optString("filterType") in setOf("LOT_SIZE","MARKET_LOT_SIZE")) f.put("maxQty","1000000000")
+                                        }
+                                    }
+                                    all.put(info)
                                 }
                             }
                             reply(r,JSONObject().put("symbols",all))
@@ -362,6 +409,26 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(command("/api/v1/control/resume").optBoolean("resumed"))
             val resumed=await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
             check(resumed.getJSONObject("health").optBoolean("execution_ready")){resumed.toString()}
+            if(tape!=null) {
+                // No scanner refresh command, no direct writer call, no readiness override.
+                // Wait for the autonomous worker to finish a NEW scan after normal resume.
+                val before=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner").optLong("last_scan_at")
+                val deadline=SystemClock.elapsedRealtime()+95_000L
+                var complete=false
+                do {
+                    pulse()
+                    val scan=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner")
+                    if(!scan.optBoolean("scanning") && scan.optLong("last_scan_at")>before) { complete=true;break }
+                    Thread.sleep(1000L)
+                } while(SystemClock.elapsedRealtime()<deadline)
+                val observed=StandaloneRuntime.cockpitSnapshot(app,true,tape.symbol,false)
+                snapshots.put(JSONObject().put("stage","r65_autonomous_scan_observed")
+                    .put("new_scan_completed",complete).put("symbol",tape.symbol)
+                    .put("scanner",observed.getJSONObject("scanner"))
+                    .put("decision_traces",observed.getJSONObject("status").optJSONObject("decision_traces")))
+                report("IN_PROGRESS")
+                check(complete){"Autonomous post-resume scan was not observed"}
+            }
             check(command("/api/v1/control/pause").optBoolean("paused"))
             check(forbidden.get()==0){"Unexpected route or signature"}
             val final=observe("before_shutdown")

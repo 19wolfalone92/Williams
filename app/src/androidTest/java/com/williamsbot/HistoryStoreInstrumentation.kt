@@ -20,6 +20,14 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if(testArguments.getString("r65_mode")=="admission_observation") {
+                val caseId=requireNotNull(testArguments.getString("case_id"))
+                check(caseId in setOf("R44-079","R44-119"))
+                RuntimeNetworkQualification(this,caseId).run()
+                result.putString("stream","\nR65_ADMISSION_OBSERVED $caseId\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
             if (testArguments.getString("r63_mode") == "runtime") {
                 RuntimeNetworkQualification(this).run()
                 result.putString("stream", "\nR63_RUNTIME_NETWORK_OBSERVED\n")

@@ -386,6 +386,33 @@ jobs:
           adb logcat -d -t 2000 > build/emulator-smoke/r63-logcat.txt || true
           test "$rc" = 0
           grep -qx R63_RUNTIME_NETWORK_OBSERVED <(tr -d '\r' < build/emulator-smoke/r63-runtime.log)
+      - name: R65 causal admission observations through actual autonomous runtime (no trade mutations)
+        if: matrix.api == 35 && !cancelled()
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          python3 tools/r65_causal_replay.py research/r65/replay-observations.json | tee build/emulator-smoke/r65-fixture-verification.txt
+          python3 tools/r63_runtime_history.py build/emulator-smoke/r65-input --h6-extension research/r64/h6-extension
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          failures=0
+          for case in R44-079 R44-119; do
+            adb shell am force-stop com.williamsbot.debug
+            adb shell pm clear com.williamsbot.debug
+            adb shell pm grant com.williamsbot.debug android.permission.POST_NOTIFICATIONS
+            adb shell run-as com.williamsbot.debug mkdir -p files
+            adb shell run-as com.williamsbot.debug sh -c "'cat > files/r63-original-history.json'" < build/emulator-smoke/r65-input/r63-original-history.json
+            adb shell run-as com.williamsbot.debug sh -c "'cat > files/r65-replay-observations.json'" < research/r65/replay-observations.json
+            set +e
+            timeout 240 adb shell am instrument -w -e r65_mode admission_observation -e case_id "$case" com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee "build/emulator-smoke/r65-$case.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            adb shell run-as com.williamsbot.debug cat "files/r65-$case.json" > "build/emulator-smoke/r65-$case.json" || failures=1
+            test "$rc" = 0 && grep -qx "R65_ADMISSION_OBSERVED $case" <(tr -d '\r' < "build/emulator-smoke/r65-$case.log") || failures=1
+          done
+          test "$failures" = 0
       - name: Original historical NativeEngine scanner integration (sharded)
         if: always() && !cancelled()
         timeout-minutes: 30
