@@ -24,7 +24,7 @@ class HistoryStoreInstrumentation : Instrumentation() {
                 val caseId=requireNotNull(testArguments.getString("case_id"))
                 check(caseId in setOf("R44-079","R44-119"))
                 RuntimeNetworkQualification(this,caseId).run()
-                result.putString("stream","\nR65_ADMISSION_OBSERVED $caseId\n")
+                result.putString("stream","\nR65_PENDING_ACK_CANCEL_OBSERVED $caseId\n")
                 finish(Activity.RESULT_OK,result)
                 return
             }

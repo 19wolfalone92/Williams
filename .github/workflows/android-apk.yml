@@ -386,7 +386,7 @@ jobs:
           adb logcat -d -t 2000 > build/emulator-smoke/r63-logcat.txt || true
           test "$rc" = 0
           grep -qx R63_RUNTIME_NETWORK_OBSERVED <(tr -d '\r' < build/emulator-smoke/r63-runtime.log)
-      - name: R65 causal admission observations through actual autonomous runtime (no trade mutations)
+      - name: R65 autonomous pending-order ACK and terminal cancellation (isolated; no fills)
         if: matrix.api == 35 && !cancelled()
         timeout-minutes: 10
         run: |
@@ -410,7 +410,7 @@ jobs:
             rc=${PIPESTATUS[0]}
             set -e
             adb shell run-as com.williamsbot.debug cat "files/r65-$case.json" > "build/emulator-smoke/r65-$case.json" || failures=1
-            test "$rc" = 0 && grep -qx "R65_ADMISSION_OBSERVED $case" <(tr -d '\r' < "build/emulator-smoke/r65-$case.log") || failures=1
+            test "$rc" = 0 && grep -qx "R65_PENDING_ACK_CANCEL_OBSERVED $case" <(tr -d '\r' < "build/emulator-smoke/r65-$case.log") || failures=1
           done
           test "$failures" = 0
       - name: Original historical NativeEngine scanner integration (sharded)

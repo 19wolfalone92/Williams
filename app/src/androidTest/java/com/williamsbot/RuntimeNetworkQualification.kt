@@ -18,6 +18,7 @@ import okhttp3.tls.HeldCertificate
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.math.BigDecimal
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.URLEncoder
@@ -34,7 +35,8 @@ import javax.crypto.spec.SecretKeySpec
  * R63 runtime boundary qualification. Real production FGS, NativeEngine,
  * OkHttp WebSocket TLS handshakes and handlers. Only the transport dependency
  * is replaced BEFORE the singleton creates its engine. No readiness, worker,
- * risk, history or stream flags are assigned. Trading mutations fail closed.
+ * risk, history or stream flags are assigned. R63 denies all trading mutations;
+ * R65 accepts only causal pending orders during a bounded observation interval.
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
@@ -67,6 +69,18 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val prices = symbols.associateWith { s ->
         val a = frames.getJSONArray("$s:1h")
         a.getJSONArray(a.length()-1).getString(4)
+    }
+    private val pendingPeer:R65PendingExchange? by lazy {
+        tape?.let { source ->
+            val rules=symbols.associateWith { s ->
+                R65CausalExchangeLedger.Rules(source.modeledTick(s,epoch,frames.getJSONArray("$s:1h")).toBigDecimal(),
+                    BigDecimal("0.001"),BigDecimal("0.001"),BigDecimal("1000000000"),BigDecimal("5"))
+            }
+            val ledger=R65CausalExchangeLedger(BigDecimal("10000"),BigDecimal("0.0004"),rules)
+            for(s in symbols) ledger.seedQuote(s,R65CausalExchangeLedger.Quote(
+                source.price(s,epoch).toBigDecimal(),source.price(s,epoch,true).toBigDecimal(),epoch))
+            R65PendingExchange(ledger,symbols.toSet(),epoch,(epoch/300000L+1)*300000L)
+        }
     }
     private fun price(s:String)=tape?.price(s,now()) ?: prices.getValue(s)
     private fun mark(s:String)=tape?.price(s,now(),true) ?: prices.getValue(s)
@@ -123,6 +137,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     }
     private fun envelope(data:JSONObject)=JSONObject().put("data",data).toString()
     private fun pulse() {
+        pendingPeer?.checkTime(now())
         for(s in symbols) {
             connected["market"]?.send(envelope(JSONObject().put("e","aggTrade").put("s",s)
                 .put("p",price(s)).put("q","0.001").put("m",false).put("T",now())))
@@ -132,15 +147,21 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     }
 
     private fun report(status:String) {
+        val requestSnapshot=synchronized(lock) { JSONArray(journal.map { JSONObject(it.toString()) }) }
         reportFile.writeText(JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
             .put("pid",Process.myPid()).put("version",BuildConfig.VERSION_NAME)
-            .put("scope",if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual automatic scanner/admission observation with causal closed-M5 tape; all trade mutations denied; no fills or full campaign proof")
+            .put("scope",if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual autonomous conditional entry, signed ACK/query/cancel in one observed M5 interval; no fills or full campaign proof")
             .put("case_id",replayCase ?: JSONObject.NULL)
             .put("historical_clock_start_ms",epoch).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
-            .put("snapshots",snapshots).put("requests",JSONArray(journal.toList()))
+            .put("snapshots",snapshots).put("requests",requestSnapshot)
             .put("connections",JSONObject(connects.mapValues { it.value.get() }))
             .put("forbidden",forbidden.get()).put("denied_mutations",deniedMutations.get())
-            .put("unsupported_public_reads",unsupported.get()).toString())
+            .put("unsupported_public_reads",unsupported.get())
+            .put("modeled_pending_orders",pendingPeer?.let { JSONArray(it.all().map { row -> JSONObject(row) }) } ?: JSONArray())
+            .put("modeled_exchange_events",pendingPeer?.let { model -> JSONArray(model.events().map { e ->
+                JSONObject().put("seq",e.seq).put("type",e.type).put("symbol",e.symbol).put("client_id",e.clientId)
+                    .put("at",e.timeMs).put("order_id",e.orderId)
+            }) } ?: JSONArray()).toString())
     }
 
     fun run() {
@@ -225,8 +246,20 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         }
                         val leverage=p["leverage"]?.toIntOrNull()
                         if(leverage==null || leverage !in 1..125) return@synchronized reply(r,JSONObject().put("code",-4028),400)
-                        modeledLeverage[symbol!!]=leverage
+                        val configuredSymbol=checkNotNull(symbol)
+                        pendingPeer!!.leverage(configuredSymbol,leverage,now())
+                        modeledLeverage[configuredSymbol]=leverage
                         return@synchronized reply(r,JSONObject().put("symbol",symbol).put("leverage",leverage).put("maxNotionalValue","1000000"))
+                    }
+                    if(tape!=null && path=="/fapi/v1/algoOrder" && r.method in setOf("POST","GET","DELETE")) {
+                        val authenticated=signed(r,p)
+                        row.put("signature_verified",authenticated)
+                            .put("order_parameters",JSONObject(p.filterKeys { it in setOf("symbol","side","type","algoType","quantity","triggerPrice","workingType","clientAlgoId","algoId","positionSide","reduceOnly","closePosition","priceProtect","timeInForce") }))
+                        if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
+                        val result=pendingPeer!!.order(r.method,p,now())
+                        if(result.code!=200 && r.method!="GET") deniedMutations.incrementAndGet()
+                        row.put("http_status",result.code).put("order_response",JSONObject(result.body))
+                        return@synchronized reply(r,JSONObject(result.body),result.code)
                     }
                     if(r.method!="GET") {
                         deniedMutations.incrementAndGet()
@@ -244,8 +277,12 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         val ok=signed(r,p)
                         row.put("signature_verified",ok)
                         if(!ok){forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403)}
-                        if(tape!=null && path in setOf("/fapi/v1/order","/fapi/v1/algoOrder"))
+                        if(tape!=null && path=="/fapi/v1/order")
                             return@synchronized reply(r,JSONObject().put("code",-2013).put("msg","Order does not exist."),400)
+                        if(tape!=null && path=="/fapi/v1/openAlgoOrders")
+                            return@synchronized reply(r,JSONArray(pendingPeer!!.open(p["symbol"],now()).map { JSONObject(it) }))
+                        if(tape!=null && path=="/fapi/v3/account")
+                            return@synchronized reply(r,JSONObject(pendingPeer!!.account(now())))
                         if(path in setOf("/fapi/v1/income","/fapi/v1/userTrades"))
                             return@synchronized reply(r,JSONArray())
                         if(path=="/fapi/v1/symbolConfig")
@@ -404,21 +441,23 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(ss.optLong("user_stream_connection_generation")>generation && ss.optBoolean("user_stream_connected") &&
                 !ss.optBoolean("user_stream_sync_required"))
             // Resume using normal operator API, only after the actual runtime has
-            // proven full history and baseline readiness. No mutation is accepted.
+            // proven full history and baseline readiness. Only the isolated R65
+            // pending-order model may accept a trading mutation.
             check(ss.optBoolean("history_ready") && second.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M") { second.toString() }
+            val scanBeforeResume=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner").optLong("last_scan_at")
             check(command("/api/v1/control/resume").optBoolean("resumed"))
             val resumed=await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
             check(resumed.getJSONObject("health").optBoolean("execution_ready")){resumed.toString()}
             if(tape!=null) {
                 // No scanner refresh command, no direct writer call, no readiness override.
                 // Wait for the autonomous worker to finish a NEW scan after normal resume.
-                val before=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner").optLong("last_scan_at")
+                val before=scanBeforeResume
                 val deadline=SystemClock.elapsedRealtime()+95_000L
                 var complete=false
                 do {
                     pulse()
                     val scan=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner")
-                    if(!scan.optBoolean("scanning") && scan.optLong("last_scan_at")>before) { complete=true;break }
+                    if(!scan.optBoolean("scanning") && scan.optLong("last_scan_at")>before && pendingPeer!!.all().isNotEmpty()) { complete=true;break }
                     Thread.sleep(1000L)
                 } while(SystemClock.elapsedRealtime()<deadline)
                 val observed=StandaloneRuntime.cockpitSnapshot(app,true,tape.symbol,false)
@@ -427,9 +466,49 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     .put("scanner",observed.getJSONObject("scanner"))
                     .put("decision_traces",observed.getJSONObject("status").optJSONObject("decision_traces")))
                 report("IN_PROGRESS")
-                check(complete){"Autonomous post-resume scan was not observed"}
+                check(complete){"Autonomous post-resume scan and accepted pending entry were not observed"}
             }
             check(command("/api/v1/control/pause").optBoolean("paused"))
+            fun durableIntents():JSONArray {
+                // The qualification must not create, migrate or update this database.
+                val dbFile=app.getDatabasePath("williams_futures_execution.sqlite")
+                check(dbFile.isFile)
+                return android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath,null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { db ->
+                    db.rawQuery("PRAGMA quick_check(1)",null).use { check(it.moveToFirst() && it.getString(0)=="ok") }
+                    db.rawQuery("SELECT state_value FROM runtime_state WHERE state_key=?",arrayOf("futures_campaign_intents_v2")).use {
+                        if(it.moveToFirst()) JSONArray(it.getString(0)) else JSONArray()
+                    }
+                }
+            }
+            if(tape!=null) {
+                val model=checkNotNull(pendingPeer)
+                // Wait for durable ACK, never write SQLite or invoke a writer from the test.
+                val deadline=SystemClock.elapsedRealtime()+10_000L
+                var durable:JSONArray
+                do {
+                    durable=durableIntents()
+                    val accepted=model.all()
+                    if(accepted.isNotEmpty() && accepted.all { a -> (0 until durable.length()).any { i ->
+                        val d=durable.getJSONObject(i)
+                        d.optString("client_id")==a["clientAlgoId"] && d.optString("symbol")==a["symbol"] &&
+                            d.optString("entry_dispatch_phase")=="ACKNOWLEDGED_V1" && d.optString("exchange_order_id")==a["algoId"].toString()
+                    } }) break
+                    Thread.sleep(100)
+                } while(SystemClock.elapsedRealtime()<deadline)
+                val accepted=model.all()
+                check(accepted.isNotEmpty()) { "No autonomous order accepted" }
+                for(a in accepted) {
+                    val d=(0 until durable.length()).map { durable.getJSONObject(it) }.single { it.optString("client_id")==a["clientAlgoId"] }
+                    check(d.optString("entry_dispatch_phase")=="ACKNOWLEDGED_V1" && d.optString("symbol")==a["symbol"] &&
+                        d.optString("exchange_order_id")==a["algoId"].toString() && d.optString("signal_id").isNotBlank() &&
+                        d.optString("signal_type")!="OPERATOR_FORCED_DIRECTION" &&
+                        d.optString("quantity").toBigDecimal().compareTo(a["quantity"].toString().toBigDecimal())==0)
+                }
+                snapshots.put(JSONObject().put("stage","r65_durable_acknowledgement").put("intents",durable)
+                    .put("exchange_orders",JSONArray(accepted.map { JSONObject(it) })))
+                report("IN_PROGRESS")
+            }
             check(forbidden.get()==0){"Unexpected route or signature"}
             val final=observe("before_shutdown")
             check(final.optBoolean("worker_alive"))
@@ -437,6 +516,26 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             snapshots.put(JSONObject().put("stage","shutdown").put("result",stop))
             check(stop.optBoolean("stopped")){stop.toString()}
             runtimeStopped = true
+            if(tape!=null) {
+                val model=checkNotNull(pendingPeer)
+                check(model.isFlatAndNoOrders()) { "Pending-only exchange is not proven flat/canceled" }
+                check(deniedMutations.get()==0) { "Unexpected mutation in pending-only probe" }
+                val closed=durableIntents()
+                for(a in model.all()) {
+                    val id=a["clientAlgoId"]
+                    val d=(0 until closed.length()).map { closed.getJSONObject(it) }.single { it.optString("client_id")==id }
+                    check(d.optString("campaign_status")=="CLOSED_OR_STOPPED" && d.optString("order_status") in setOf("CANCELED","CANCELLED"))
+                    val exact=journal.filter { it.optBoolean("signature_verified") &&
+                        it.optJSONObject("order_response")?.optString("clientAlgoId")==id &&
+                        it.optJSONObject("order_response")?.optString("algoId")==a["algoId"].toString() }
+                    check(exact.count { it.optString("method")=="POST" }==1)
+                    val canceled=exact.indexOfFirst { it.optString("method")=="DELETE" && it.optJSONObject("order_response")?.optString("algoStatus")=="CANCELED" }
+                    check(canceled>0 && exact.take(canceled).any { it.optString("method")=="GET" && it.optJSONObject("order_response")?.optString("algoStatus")=="NEW" })
+                    check(exact.drop(canceled+1).any { it.optString("method")=="GET" && it.optJSONObject("order_response")?.optString("algoStatus")=="CANCELED" })
+                }
+                snapshots.put(JSONObject().put("stage","r65_terminal_cancel_verified").put("intents",closed)
+                    .put("exchange_orders",JSONArray(model.all().map { JSONObject(it) })).put("fills",0))
+            }
             app.stopService(Intent(app,TradingForegroundService::class.java))
         } catch(t:Throwable) {
             primaryFailure = t
