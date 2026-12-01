@@ -62,58 +62,127 @@ def adb(*args, check=True, timeout=30, input_bytes=None):
     return subprocess.run(["adb",*args],input=input_bytes,capture_output=True,timeout=timeout,check=check)
 
 
+def bounded_diagnostics(output, cid):
+    """Best effort only: preserve the first failure even if ADB itself is gone."""
+    commands = {"adb-devices": ["adb", "devices", "-l"],
+                "adb-state": ["adb", "get-state"],
+                "logcat": ["adb", "logcat", "-d", "-t", "200"],
+                "guest-memory": ["adb", "shell", "cat", "/proc/meminfo"],
+                "host-memory": ["free", "-m"], "host-disk": ["df", "-h"]}
+    for name, command in commands.items():
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=8)
+            data = (f"exit={result.returncode}\n".encode() + result.stdout + result.stderr)[-100000:]
+        except Exception as exc:
+            data = str(exc).encode()
+        (output / (cid + "-" + name + ".txt")).write_bytes(data)
+
+
+def emulator_available(api):
+    try:
+        return (adb("get-state", timeout=8).stdout.strip() == b"device" and
+                adb("shell", "getprop", "ro.kernel.qemu", timeout=8).stdout.strip() == b"1" and
+                adb("shell", "getprop", "ro.build.version.sdk", timeout=8).stdout.strip() == str(api).encode())
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def recover_adb(api):
+    """One bounded transport repair, never converts missing evidence into PASS."""
+    try:
+        adb("start-server", timeout=10)
+        adb("reconnect", "offline", check=False, timeout=10)
+        adb("wait-for-device", timeout=25)
+        return emulator_available(api)
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def run(args, cases):
-    assert adb("shell","getprop","ro.kernel.qemu").stdout.strip()==b"1", "Disposable emulator required"
-    assert adb("shell","getprop","ro.build.version.sdk").stdout.strip()==str(args.api).encode()
+    assert emulator_available(args.api), "Disposable emulator required"
     apk_sha=digest(args.apk.read_bytes())
     assert apk_sha==args.apk.with_name(args.apk.name+".sha256").read_text().split()[0]
     results=[]
-    # Interceptor is fail closed even without this second isolation boundary.
+    def save():
+        tmp=args.output/"summary.tmp"
+        tmp.write_text(json.dumps({"head":args.head,"api":args.api,"apk_sha256":apk_sha,
+            "expected":len(cases),"results":results,
+            "scope":"read-only NativeEngine actual scanner, not full execution admission"},indent=2))
+        tmp.replace(args.output/"summary.json")
+    def attempt(case, record, suffix):
+        cid=case["case_id"]
+        label=cid+suffix
+        start=time.monotonic()
+        proof={"status":"FAIL"}
+        try:
+            adb("shell","am","force-stop",PACKAGE)
+            cleared=adb("shell","pm","clear",PACKAGE)
+            assert b"Success" in cleared.stdout,cleared.stdout
+            adb("shell","run-as",PACKAGE,"mkdir","-p","files")
+            adb("shell","run-as",PACKAGE,"sh","-c","'cat > files/r60-case.json'",input_bytes=compact(case))
+            call=adb("shell","am","instrument","-w","-e","r60_mode","historical_scanner",RUNNER,
+                     check=False,timeout=100)
+            (args.output/(label+".log")).write_bytes(call.stdout+call.stderr)
+            remote=adb("shell","run-as",PACKAGE,"cat","files/r60-result.json",check=False)
+            if remote.returncode != 0:
+                (args.output/(label+"-retrieve-error.log")).write_bytes(remote.stdout+remote.stderr)
+                raise RuntimeError("Instrumentation did not produce evidence")
+            report=json.loads(remote.stdout)
+            assert report["case_id"]==cid and report["input_sha256"]==case["input_sha256"]
+            (args.output/(label+".json")).write_bytes(compact(report))
+            assert call.returncode==0 and b"R60_NATIVE_SCANNER_OBSERVED" in call.stdout
+            assert report["status"]=="SCANNER_PATH_OBSERVED"
+            proof.update({k:report[k] for k in ("status","history_rows","elapsed_ms","forbidden_requests")})
+        except Exception as exc:
+            proof["error"]=str(exc)
+            if isinstance(exc,subprocess.CalledProcessError):
+                (args.output/(label+"-command-error.log")).write_bytes((exc.stdout or b"")+(exc.stderr or b""))
+            proof["device_available_after_failure"]=emulator_available(args.api)
+        proof["host_elapsed_ms"]=round((time.monotonic()-start)*1000)
+        record["attempts"].append(proof)
+        record.update(proof)
+        save()
+        if proof["status"]!="SCANNER_PATH_OBSERVED": bounded_diagnostics(args.output,label)
+        try:
+            cleanup=adb("shell","am","force-stop",PACKAGE,check=False)
+            if cleanup.returncode!=0:
+                proof["cleanup_error"]=cleanup.stderr.decode(errors="replace")[:2000]
+        except Exception as exc:
+            proof["cleanup_error"]=str(exc)
+        save()
+        return proof
     adb("shell","svc","wifi","disable")
     adb("shell","svc","data","disable")
     try:
+        transport_lost=False
         for i,case in enumerate(cases):
             cid=case["case_id"]
             case=dict(case,recover_short=(i==0))
             record={"case_id":cid,"symbol":case["symbol"],"input_sha256":case["input_sha256"],
-                    "apk_sha256":apk_sha,"api":args.api,"head":args.head}
-            start=time.monotonic()
-            try:
-                adb("shell","am","force-stop",PACKAGE)
-                cleared=adb("shell","pm","clear",PACKAGE)
-                assert b"Success" in cleared.stdout,cleared.stdout
-                adb("shell","run-as",PACKAGE,"mkdir","-p","files")
-                adb("shell","run-as",PACKAGE,"sh","-c","'cat > files/r60-case.json'",input_bytes=compact(case))
-                call=adb("shell","am","instrument","-w","-e","r60_mode","historical_scanner",RUNNER,
-                         check=False,timeout=100)
-                (args.output/(cid+".log")).write_bytes(call.stdout+call.stderr)
-                remote=adb("shell","run-as",PACKAGE,"cat","files/r60-result.json",check=False)
-                if remote.returncode==0:
-                    report=json.loads(remote.stdout)
-                    assert report["case_id"]==cid and report["input_sha256"]==case["input_sha256"]
-                    (args.output/(cid+".json")).write_bytes(compact(report))
-                    record["status"]=report["status"]
-                    record["history_rows"]=report["history_rows"]
-                    record["elapsed_ms"]=report["elapsed_ms"]
-                    record["forbidden_requests"]=report["forbidden_requests"]
-                    assert call.returncode==0 and b"R60_NATIVE_SCANNER_OBSERVED" in call.stdout
-                    assert report["status"]=="SCANNER_PATH_OBSERVED"
-                else:
-                    raise RuntimeError("Instrumentation did not produce evidence")
-            except Exception as exc:
-                record["status"]="FAIL"
-                record["error"]=str(exc)
-            finally:
-                adb("shell","am","force-stop",PACKAGE,check=False)
-            record["host_elapsed_ms"]=round((time.monotonic()-start)*1000)
+                    "apk_sha256":apk_sha,"api":args.api,"head":args.head,"attempts":[]}
             results.append(record)
-            (args.output/"summary.json").write_text(json.dumps({"head":args.head,"api":args.api,
-                "apk_sha256":apk_sha,"expected":len(cases),"results":results,
-                "scope":"read-only NativeEngine actual scanner, not full execution admission"},indent=2))
+            if transport_lost:
+                record.update(status="NOT_VERIFIED",error="ADB unavailable after bounded repair; scenario never executed")
+                save();print(cid,record["status"],flush=True);continue
+            proof=attempt(case,record,"")
+            if proof["status"]!="SCANNER_PATH_OBSERVED" and not proof.get("device_available_after_failure",True):
+                if recover_adb(args.api):
+                    adb("shell","svc","wifi","disable")
+                    adb("shell","svc","data","disable")
+                    retry=attempt(case,record,"-retry1")
+                    if retry["status"]=="SCANNER_PATH_OBSERVED":
+                        canonical=args.output/(cid+".json")
+                        if canonical.exists(): canonical.rename(args.output/(cid+"-first.json"))
+                        canonical.write_bytes((args.output/(cid+"-retry1.json")).read_bytes())
+                        record.pop("error",None)
+                    elif not retry.get("device_available_after_failure",True): transport_lost=True
+                else: transport_lost=True
+            save()
             print(cid,record["status"],flush=True)
     finally:
-        adb("shell","svc","wifi","enable",check=False)
-        adb("shell","svc","data","enable",check=False)
+        for radio in ("wifi","data"):
+            try: adb("shell","svc",radio,"enable",check=False,timeout=8)
+            except Exception: pass
     assert len(results)==len(cases) and all(r["status"]=="SCANNER_PATH_OBSERVED" for r in results)
 
 

@@ -47,7 +47,11 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val elapsedStart = SystemClock.elapsedRealtime()
     private fun now() = epoch + SystemClock.elapsedRealtime() - elapsedStart
     private val symbols = BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.toList()
-    private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG)
+    private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG).apply {
+        // Existing isolated flat-account fixture; declare the mode consistently with accountConfig.
+        // Do not change any balance or the production Model B validation.
+        accountTransform = { it.put("multiAssetsMargin", false) }
+    }
     private val lock = Any()
     private val journal = CopyOnWriteArrayList<JSONObject>()
     private val snapshots = JSONArray()
@@ -55,6 +59,8 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val deniedMutations = AtomicInteger()
     private val unsupported = AtomicInteger()
     private val connected = ConcurrentHashMap<String,WebSocket>()
+    private val socketLifecycle = Any()
+    private var socketShutdown = false
     private val connects = ConcurrentHashMap<String,AtomicInteger>()
     private val frames = JSONObject(File(app.filesDir,"r63-original-history.json").readText())
     private val reportFile = File(app.filesDir,"r63-runtime.json")
@@ -97,8 +103,16 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         .put("asks",JSONArray().put(JSONArray().put(prices.getValue(s)).put("1")))
     private fun streamListener(kind:String)=object:WebSocketListener() {
         override fun onOpen(webSocket:WebSocket,response:Response) {
-            connected[kind]=webSocket
-            connects.computeIfAbsent(kind){AtomicInteger()}.incrementAndGet()
+            synchronized(socketLifecycle) {
+                if (!socketShutdown) {
+                    connected[kind]=webSocket
+                    connects.computeIfAbsent(kind){AtomicInteger()}.incrementAndGet()
+                }
+            }
+        }
+        override fun onClosing(webSocket:WebSocket,code:Int,reason:String) {
+            // Reply to peer close; this is a MockWebServer socket, not an OkHttp client call.
+            webSocket.close(code,reason)
         }
         override fun onClosed(webSocket:WebSocket,code:Int,reason:String) { connected.remove(kind,webSocket) }
         override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?) { connected.remove(kind,webSocket) }
@@ -281,10 +295,14 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             } while(SystemClock.elapsedRealtime()<deadline)
             return latest
         }
+        var primaryFailure: Throwable? = null
+        var runtimeStarted = false
+        var runtimeStopped = false
         try {
             // Do not touch any readiness or runtime field. Only install the isolated
             // transport before configure() creates the production engine singleton.
             StandaloneRuntime.start(app)
+            runtimeStarted = true
             val f=StandaloneRuntime::class.java.getDeclaredField("server").apply{isAccessible=true}
             val server=checkNotNull(f.get(StandaloneRuntime))
             val engine=server.javaClass.getDeclaredField("engine").apply{isAccessible=true}
@@ -353,18 +371,47 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val stop=command("/api/v1/control/shutdown")
             snapshots.put(JSONObject().put("stage","shutdown").put("result",stop))
             check(stop.optBoolean("stopped")){stop.toString()}
+            runtimeStopped = true
             app.stopService(Intent(app,TradingForegroundService::class.java))
-            report("OBSERVED")
         } catch(t:Throwable) {
+            primaryFailure = t
             snapshots.put(JSONObject().put("stage","failure").put("type",t.javaClass.simpleName).put("detail",t.message))
-            report("FAIL")
             throw t
         } finally {
-            runCatching { command("/api/v1/control/pause") }
-            runCatching { app.stopService(Intent(app,TradingForegroundService::class.java)) }
-            connected.values.forEach{it.cancel()}
-            ws.shutdown()
-            client.dispatcher.cancelAll()
+            val cleanupFailures = mutableListOf<Throwable>()
+            fun cleanup(stage:String, action:()->Unit) {
+                try { action() } catch(t:Throwable) {
+                    cleanupFailures.add(t)
+                    snapshots.put(JSONObject().put("stage","cleanup_failure").put("operation",stage)
+                        .put("type",t.javaClass.simpleName).put("detail",t.message))
+                }
+            }
+            synchronized(socketLifecycle) {
+                socketShutdown = true
+                connected.clear()
+            }
+            if (runtimeStarted && !runtimeStopped) {
+                cleanup("pause") { command("/api/v1/control/pause") }
+                cleanup("runtime_shutdown") {
+                    val result = command("/api/v1/control/shutdown")
+                    check(result.optBoolean("stopped")) { result.toString() }
+                }
+            }
+            cleanup("service_stop") { app.stopService(Intent(app,TradingForegroundService::class.java)) }
+            // Cancel client-owned Calls first. MockWebServer owns server-side TCP sockets;
+            // RealWebSocket.cancel() dereferences a client-only Call and is invalid on them.
+            cleanup("client_calls") { client.dispatcher.cancelAll() }
+            cleanup("server_shutdown") { ws.shutdown() }
+            cleanup("client_pool") { client.connectionPool.evictAll() }
+            cleanup("client_executor") { client.dispatcher.executorService.shutdown() }
+            cleanup("peer_pool") { peer.client.connectionPool.evictAll() }
+            cleanup("peer_executor") { peer.client.dispatcher.executorService.shutdown() }
+            cleanup("report") { report(if(primaryFailure == null && cleanupFailures.isEmpty()) "OBSERVED" else "FAIL") }
+            val failure = primaryFailure ?: cleanupFailures.firstOrNull()
+            if (failure != null) {
+                cleanupFailures.filter { it !== failure }.forEach { failure.addSuppressed(it) }
+                if (primaryFailure == null) throw failure
+            }
         }
     }
 }
