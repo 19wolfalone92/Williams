@@ -40,7 +40,7 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null) {
     private val app = instrumentation.targetContext
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
@@ -52,8 +52,11 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e") { "R67 source tape mismatch" }
         R65CausalMarketTape(JSONObject(String(raw,Charsets.UTF_8)).getJSONObject("cases").getJSONObject(id))
     }
-    init { require(!lifecycle || tape!=null) }
-    private val epoch = tape?.epoch ?: 1732726830000L
+    init {
+        require(!lifecycle || tape!=null)
+        require(replayStartMs==null || (lifecycle && replayStartMs in checkNotNull(tape).epoch until tape.endExclusive))
+    }
+    private val epoch = replayStartMs ?: tape?.epoch ?: 1732726830000L
     private val elapsedStart = SystemClock.elapsedRealtime()
     private val wallStart = System.currentTimeMillis()
     private fun elapsedNow():Long {
@@ -202,7 +205,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             .put("lifecycle_mode",lifecycle).put("model_now_ms",now())
             .put("private_events_queued",session?.queuedCount() ?: 0)
             .put("private_events_generated",session?.privateFrames()?.size ?: 0)
-            .put("historical_clock_start_ms",epoch).put("android_wall_start_ms",wallStart)
+            .put("historical_clock_start_ms",epoch).put("source_tape_epoch_ms",tape?.epoch ?: epoch).put("android_wall_start_ms",wallStart)
             .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
             .put("snapshots",snapshots).put("requests",requestSnapshot)
             .put("connections",JSONObject(connects.mapValues { it.value.get() }))
