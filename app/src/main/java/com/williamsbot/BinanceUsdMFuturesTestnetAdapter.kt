@@ -412,9 +412,13 @@ internal class BinanceUsdMFuturesTestnetAdapter(
         return JSONArray(body)
     }
 
-    fun account(): JSONObject {
+    fun account(requireCollateralMode: Boolean = false): JSONObject {
         val raw = request("GET", "/fapi/v3/account", emptyMap(), signed = true)
-        val configuration = if (!raw.has("canTrade")) accountConfiguration() else null
+        // Daily Model B requires explicit single-asset evidence, even when a
+        // V3-compatible response already carries canTrade. Only signed V1
+        // configuration can supply a missing mode. Never invent or coerce it.
+        val configuration = if (!raw.has("canTrade") ||
+            (requireCollateralMode && !raw.has("multiAssetsMargin"))) accountConfiguration() else null
         return futuresAccountWithConfiguration(raw, configuration)
     }
 

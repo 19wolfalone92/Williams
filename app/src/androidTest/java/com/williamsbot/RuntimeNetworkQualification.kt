@@ -47,11 +47,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val elapsedStart = SystemClock.elapsedRealtime()
     private fun now() = epoch + SystemClock.elapsedRealtime() - elapsedStart
     private val symbols = BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.toList()
-    private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG).apply {
-        // Existing isolated flat-account fixture; declare the mode consistently with accountConfig.
-        // Do not change any balance or the production Model B validation.
-        accountTransform = { it.put("multiAssetsMargin", false) }
-    }
+    // Exercise mixed V3 shape: canTrade present, collateral mode absent.
+    // The production daily-risk adapter must obtain the mode from signed V1.
+    private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG)
     private val lock = Any()
     private val journal = CopyOnWriteArrayList<JSONObject>()
     private val snapshots = JSONArray()
@@ -360,11 +358,11 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 !ss.optBoolean("user_stream_sync_required"))
             // Resume using normal operator API, only after the actual runtime has
             // proven full history and baseline readiness. No mutation is accepted.
-            if(ss.optBoolean("history_ready") && second.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M") {
-                check(command("/api/v1/control/resume").optBoolean("resumed"))
-                await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
-                command("/api/v1/control/pause")
-            }
+            check(ss.optBoolean("history_ready") && second.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M") { second.toString() }
+            check(command("/api/v1/control/resume").optBoolean("resumed"))
+            val resumed=await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
+            check(resumed.getJSONObject("health").optBoolean("execution_ready")){resumed.toString()}
+            check(command("/api/v1/control/pause").optBoolean("paused"))
             check(forbidden.get()==0){"Unexpected route or signature"}
             val final=observe("before_shutdown")
             check(final.optBoolean("worker_alive"))

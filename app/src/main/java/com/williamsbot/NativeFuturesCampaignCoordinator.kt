@@ -1198,7 +1198,7 @@ internal class NativeFuturesCampaignCoordinator(
     )
     private val activeStatuses = ENTRY_ORDER_ACTIVE_STATUSES
 
-    fun accountSnapshot(): JSONObject = adapterFactory().account()
+    fun accountSnapshot(requireCollateralMode: Boolean = false): JSONObject = adapterFactory().account(requireCollateralMode)
     fun positionsSnapshot(): JSONArray = adapterFactory().positions()
 
     /**

@@ -46,4 +46,31 @@ class FuturesAccountContractTest {
             fail("Collateral modes cannot be silently overwritten")
         } catch (e:java.io.IOException) { assertTrue(e.message.orEmpty().contains("CONFIGURATION_CONFLICT")) }
     }
+
+    @Test fun presentPermissionDoesNotHideMissingCollateralModeOrContradictions() {
+        val raw=JSONObject().put("canTrade",true)
+            .put("totalWalletBalance","1000.00000001")
+            .put("totalUnrealizedProfit","-30.00000001")
+            .put("totalMarginBalance","970")
+        val config=JSONObject().put("canTrade",true).put("multiAssetsMargin",false)
+            .put("dualSidePosition",false).put("totalWalletBalance","999999")
+        assertNull(parseFuturesDailyRiskAccountB(raw))
+        val joined=futuresAccountWithConfiguration(raw,config)
+        assertNotNull(parseFuturesDailyRiskAccountB(joined))
+        assertEquals("1000.00000001",joined.getString("totalWalletBalance"))
+        assertEquals("/fapi/v3/account",joined.getString("account_permission_source"))
+        assertFalse(raw.has("multiAssetsMargin"))
+        for (invalid in listOf(JSONObject.NULL,"false",0,1,true)) {
+            val bad=JSONObject(config.toString()).put("multiAssetsMargin",invalid)
+            val result=runCatching { futuresAccountWithConfiguration(raw,bad) }
+            if (invalid == true) assertNull(parseFuturesDailyRiskAccountB(result.getOrThrow()))
+            else assertTrue(result.exceptionOrNull() is java.io.IOException)
+        }
+        assertNull(parseFuturesDailyRiskAccountB(futuresAccountWithConfiguration(raw,JSONObject().put("canTrade",true))))
+        for ((key,value) in listOf("canTrade" to false,"multiAssetsMargin" to true,"dualSidePosition" to true)) {
+            val conflicting=JSONObject(raw.toString()).put(key,value)
+            assertTrue(runCatching { futuresAccountWithConfiguration(conflicting,config) }.exceptionOrNull() is java.io.IOException)
+        }
+    }
+
 }

@@ -13,6 +13,8 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.fail
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -146,6 +148,41 @@ class BinanceUsdMFuturesTestnetAdapterContractTest {
             assertEquals(permission,account.getBoolean("canTrade"))
             assertEquals("990",account.getString("totalMarginBalance"))
             assertEquals("/fapi/v1/accountConfig",account.getString("account_permission_source"))
+        }
+    }
+
+    @Test fun dailyRiskReadsSignedCollateralModeEvenWithPresentV3Permission() {
+        for (mode in listOf<Any?>(false,true,"false",null)) {
+            val signedPaths=mutableListOf<String>()
+            val http=OkHttpClient.Builder().addInterceptor { chain ->
+                val r=chain.request()
+                assertEquals("demo-fapi.binance.com",r.url.host)
+                assertEquals("GET",r.method)
+                val body=when(r.url.encodedPath) {
+                    "/fapi/v1/time" -> """{"serverTime":${System.currentTimeMillis()}}"""
+                    "/fapi/v3/account" -> {
+                        signedPaths+=r.url.encodedPath
+                        assertNotNull(r.url.queryParameter("signature"))
+                        """{"canTrade":true,"totalWalletBalance":"1000","totalUnrealizedProfit":"-30","totalMarginBalance":"970"}"""
+                    }
+                    "/fapi/v1/accountConfig" -> {
+                        signedPaths+=r.url.encodedPath
+                        assertNotNull(r.url.queryParameter("signature"))
+                        JSONObject().put("canTrade",true).apply { if(mode!=null) put("multiAssetsMargin",mode) }.toString()
+                    }
+                    else -> throw AssertionError("Unexpected request ${r.url.encodedPath}")
+                }
+                Response.Builder().request(r).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }.build()
+            val adapter=BinanceUsdMFuturesTestnetAdapter("key","secret",http)
+            val result=runCatching { adapter.account(requireCollateralMode = true) }
+            assertEquals(listOf("/fapi/v3/account","/fapi/v1/accountConfig"),signedPaths)
+            when(mode) {
+                false -> assertNotNull(parseFuturesDailyRiskAccountB(result.getOrThrow()))
+                "false" -> assertTrue(result.exceptionOrNull() is java.io.IOException)
+                else -> assertNull(parseFuturesDailyRiskAccountB(result.getOrThrow()))
+            }
         }
     }
 

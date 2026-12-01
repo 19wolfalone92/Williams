@@ -5963,7 +5963,7 @@ private class NativeEngine(
             return false
         }
         val account = try {
-            futuresCampaignCoordinator.accountSnapshot()
+            futuresCampaignCoordinator.accountSnapshot(requireCollateralMode = true)
         } catch (failure: Exception) {
             restAccountReady = false
             restAccountLastError = failure.message ?: failure.javaClass.simpleName
