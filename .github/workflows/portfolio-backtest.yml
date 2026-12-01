@@ -1,6 +1,7 @@
 name: Williams unified portfolio backtest
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - 'architecture/reconstruction-safety-performance-20261124'
