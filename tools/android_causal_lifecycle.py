@@ -35,6 +35,37 @@ def load_tape():
     return raw, json.loads(raw)
 
 
+def synchronize_pre_runtime_clock(case, start, process):
+    """Set UTC only after the correct fresh test process has parsed its tape.
+
+    The instrumentation parks before creating the production runtime. Binding
+    its marker/release to PID, case and source epoch prevents stale handoff.
+    """
+    deadline = time.monotonic() + 90
+    while True:
+        result = shell("run-as", PACKAGE, "cat", "files/r68-clock-ready.json", check=False, timeout=10)
+        if result.returncode == 0:
+            marker = json.loads(result.stdout)
+            break
+        if process.poll() is not None:
+            raise RuntimeError("Instrumentation exited before pre-runtime clock readiness")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Pre-runtime clock readiness timeout")
+        time.sleep(0.1)
+    pids = shell("pidof", PACKAGE).stdout.decode().split()
+    if (marker.get("schema") != "R68_PRE_RUNTIME_CLOCK_V1" or marker.get("case_id") != case
+            or marker.get("target_epoch_ms") != start or str(marker.get("pid")) not in pids):
+        raise RuntimeError("Pre-runtime clock marker identity mismatch")
+    shell("date", "-s", f"@{start // 1000}")
+    actual = int(shell("date", "+%s").stdout.strip()) * 1000
+    if not start <= actual <= start + 5000:
+        raise RuntimeError("Historical Android clock was not set")
+    shell("run-as", PACKAGE, "sh", "-c", "'cat > files/r68-clock-release.json'",
+          data=json.dumps(marker).encode())
+    return {"marker": marker, "android_clock_before_ms": actual,
+            "scope": "Clock handoff before production runtime startup; no clock changes during replay"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", type=Path, required=True)
@@ -85,20 +116,22 @@ def main():
                     for name, data in [("r63-original-history.json", history),
                                        ("r65-synchronized-tape-24h.json", raw)]:
                         shell("run-as", PACKAGE, "sh", "-c", f"'cat > files/{name}'", data=data)
-                    # Clock changes occur before the runtime exists, never during replay.
-                    shell("date", "-s", f"@{start // 1000}")
-                    actual = int(shell("date", "+%s").stdout.strip()) * 1000
-                    if not start <= actual <= start + 5000:
-                        raise RuntimeError("Historical Android clock was not set")
-                    item["android_clock_before_ms"] = actual
                     command = ["shell", "am", "instrument", "-w", "-e", "r67_mode", "causal_lifecycle_probe",
                                "-e", "case_id", case, "-e", "start_ms", str(start),
+                               "-e", "clock_handshake", "true",
                                "-e", "observation_ms", str(args.observation_seconds * 1000),
                                f"{PACKAGE}.test/com.williamsbot.HistoryStoreInstrumentation"]
                     began = time.monotonic()
                     with (args.output / f"{tag}.log").open("wb") as log:
-                        proc = subprocess.run(["adb", *command], stdout=log, stderr=subprocess.STDOUT,
-                                              timeout=args.observation_seconds + 300)
+                        proc = subprocess.Popen(["adb", *command], stdout=log, stderr=subprocess.STDOUT)
+                        try:
+                            item["clock_handshake"] = synchronize_pre_runtime_clock(case, start, proc)
+                            proc.wait(timeout=args.observation_seconds + 300)
+                        finally:
+                            if proc.poll() is None:
+                                shell("am", "force-stop", PACKAGE, check=False)
+                                proc.kill()
+                                proc.wait(timeout=10)
                     item["elapsed_seconds"] = time.monotonic() - began
                     item["return_code"] = proc.returncode
                     result = shell("run-as", PACKAGE, "cat", f"files/r67-{case}.json", check=False)

@@ -25,7 +25,8 @@ class HistoryStoreInstrumentation : Instrumentation() {
                 check(caseId in setOf("R44-079","R44-119"))
                 val observationMs=testArguments.getString("observation_ms")?.toLongOrNull() ?: 180_000L
                 val replayStartMs=testArguments.getString("start_ms")?.toLongOrNull()
-                RuntimeNetworkQualification(this,caseId,true,observationMs,replayStartMs).run()
+                val clockHandshake=testArguments.getString("clock_handshake")=="true"
+                RuntimeNetworkQualification(this,caseId,true,observationMs,replayStartMs,clockHandshake).run()
                 result.putString("stream","\nR67_CORE_CAMPAIGN_OBSERVED $caseId\n")
                 finish(Activity.RESULT_OK,result)
                 return

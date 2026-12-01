@@ -40,7 +40,7 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false) {
     private val app = instrumentation.targetContext
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
@@ -57,6 +57,28 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         require(replayStartMs==null || (lifecycle && replayStartMs in checkNotNull(tape).epoch until tape.endExclusive))
     }
     private val epoch = replayStartMs ?: tape?.epoch ?: 1732726830000L
+    init {
+        if(clockHandshake) {
+            check(lifecycle && Build.HARDWARE in setOf("ranchu","goldfish"))
+            // Source parsing and cold process startup finish BEFORE the host
+            // sets UTC. No production runtime, service or transport is started
+            // until the host releases this constructor. Keep the existing
+            // 15s alignment and 1s clock-continuity checks unchanged.
+            val release=File(app.filesDir,"r68-clock-release.json")
+            check(!release.exists()) { "R68_STALE_CLOCK_RELEASE" }
+            File(app.filesDir,"r68-clock-ready.json").writeText(JSONObject()
+                .put("schema","R68_PRE_RUNTIME_CLOCK_V1").put("pid",Process.myPid())
+                .put("case_id",replayCase).put("target_epoch_ms",epoch).toString())
+            val deadline=SystemClock.elapsedRealtime()+90_000L
+            while(!release.isFile && SystemClock.elapsedRealtime()<deadline) Thread.sleep(50L)
+            check(release.isFile) { "R68_HOST_CLOCK_RELEASE_TIMEOUT" }
+            val receipt=JSONObject(release.readText())
+            check(receipt.optString("schema")=="R68_PRE_RUNTIME_CLOCK_V1" &&
+                receipt.optString("case_id")==replayCase && receipt.optLong("pid")==Process.myPid().toLong() &&
+                receipt.optLong("target_epoch_ms")==epoch) { "R68_CLOCK_RELEASE_IDENTITY" }
+            check(release.delete())
+        }
+    }
     private val elapsedStart = SystemClock.elapsedRealtime()
     private val wallStart = System.currentTimeMillis()
     private fun elapsedNow():Long {
