@@ -36,7 +36,7 @@ internal class R65CausalExchangeLedger(
                     val qty:BigDecimal,val price:BigDecimal,val realized:BigDecimal,val commission:BigDecimal,val timeMs:Long,val reduceOnly:Boolean)
     data class Event(val seq:Long,val type:String,val symbol:String,val clientId:String,val timeMs:Long,val orderId:Long?)
     data class Quote(val contract:BigDecimal,val mark:BigDecimal,val observedMs:Long)
-    data class Account(val wallet:BigDecimal,val unrealized:BigDecimal,val equity:BigDecimal,val margin:BigDecimal,val available:BigDecimal)
+    data class Account(val wallet:BigDecimal,val unrealized:BigDecimal,val equity:BigDecimal,val margin:BigDecimal,val available:BigDecimal, val positionMargin:BigDecimal, val orderMargin:BigDecimal)
     private val positions=linkedMapOf<String,Position>()
     private val orders=linkedMapOf<String,Algo>()
     private val quotes=linkedMapOf<String,Quote>()
@@ -63,7 +63,7 @@ internal class R65CausalExchangeLedger(
         quotes[s]=quote
     }
     @Synchronized fun submit(request:Request,now:Long):Algo {
-        require(request.clientId.matches(Regex("[A-Za-z0-9_./:-]{1,36}")) && request.clientId !in orders) { "duplicate/invalid client id" }
+        require(request.clientId.matches(Regex("[A-Za-z0-9_./:-]{1,36}")) && request.clientId !in orders && tradeJournal.none { it.clientId==request.clientId }) { "duplicate/invalid client id" }
         val r=rules.getValue(request.symbol); val q=quotes.getValue(request.symbol)
         require(now>=q.observedMs && r.price(request.trigger)) { "invalid time/price filter" }
         val reducing=request.closePosition || request.reduceOnly
@@ -117,6 +117,26 @@ internal class R65CausalExchangeLedger(
         observedBars[bar.symbol]=bar
         return listOfNotNull(fill)
     }
+    /** Advance the whole portfolio at one closed-M5 boundary. No observer can
+     * see a partially applied market boundary. Any invalid/ambiguous symbol
+     * rolls the entire batch back, including journal and identity counters. */
+    @Synchronized fun observeBatch(bars:List<Bar>,now:Long):List<Fill> {
+        require(bars.size==rules.size && bars.map{it.symbol}.toSet()==rules.keys)
+        require(bars.all{it.closeMs+1==now}) { "mixed/future market boundary" }
+        val oldPositions=positions.toMap();val oldOrders=orders.toMap();val oldQuotes=quotes.toMap()
+        val oldBars=observedBars.toMap();val oldWallet=wallet;val oldNextId=nextId;val oldSequence=sequence
+        val oldTrades=tradeJournal.size;val oldEvents=eventJournal.size
+        try {
+            return bars.sortedBy{it.symbol}.flatMap{observe(it,now)}
+        } catch(e:Exception) {
+            positions.clear();positions.putAll(oldPositions);orders.clear();orders.putAll(oldOrders)
+            quotes.clear();quotes.putAll(oldQuotes);observedBars.clear();observedBars.putAll(oldBars)
+            wallet=oldWallet;nextId=oldNextId;sequence=oldSequence
+            while(tradeJournal.size>oldTrades)tradeJournal.removeAt(tradeJournal.lastIndex)
+            while(eventJournal.size>oldEvents)eventJournal.removeAt(eventJournal.lastIndex)
+            throw e
+        }
+    }
     /** Ordinary modeled reduce-only market exit; never creates new exposure. */
     @Synchronized fun reduceMarket(symbol:String,side:Side,qty:BigDecimal,client:String,now:Long):Fill {
         require(client.matches(Regex("[A-Za-z0-9_./:-]{1,36}")) && client !in orders && tradeJournal.none { it.clientId==client })
@@ -125,7 +145,8 @@ internal class R65CausalExchangeLedger(
     }
     private fun execute(s:String,side:Side,q:BigDecimal,p:BigDecimal,t:Long,client:String,reduce:Boolean,a:Algo?):Fill {
         val old=positions[s];val signed=if(side==Side.BUY)q else q.negate()
-        require(q.signum()>0 && p.signum()>0 && q.remainder(rules.getValue(s).step).signum()==0)
+        val rule=rules.getValue(s)
+        require(q>=rule.minQty && q<=rule.maxQty && p.signum()>0 && q.remainder(rule.step).signum()==0)
         val newPosition:Position?;val realized:BigDecimal
         if(reduce) {
             require(old!=null && signed.signum()==-old.amount.signum() && q<=old.amount.abs()) { "reduce-only reversal prohibited" }
@@ -148,6 +169,6 @@ internal class R65CausalExchangeLedger(
         val positionMargin=positions.entries.fold(BigDecimal.ZERO){acc,(s,p)->acc+(p.amount.abs()*quotes.getValue(s).mark).divide(BigDecimal(leverage(s)),18,RoundingMode.CEILING)}
         val reserved=orders.values.filter{it.status==Status.NEW&&!it.request.reduceOnly&&!it.request.closePosition}.fold(BigDecimal.ZERO){acc,a->acc+(checkNotNull(a.request.qty)*a.request.trigger).divide(BigDecimal(leverage(a.request.symbol)),18,RoundingMode.CEILING)}
         val equity=wallet+unrealized;val margin=positionMargin+reserved
-        return Account(wallet,unrealized,equity,margin,equity-margin)
+        return Account(wallet,unrealized,equity,margin,equity-margin,positionMargin,reserved)
     }
 }

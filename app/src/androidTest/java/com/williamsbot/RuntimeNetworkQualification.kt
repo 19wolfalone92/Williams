@@ -40,15 +40,34 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L) {
     private val app = instrumentation.targetContext
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
     private val listen = "R63_LOCAL_LISTEN"
-    private val tape = replayCase?.let { id -> R65CausalMarketTape(JSONObject(File(app.filesDir,"r65-replay-observations.json").readText()).getJSONObject("cases").getJSONObject(id)) }
+    private val tape = replayCase?.let { id ->
+        val file=File(app.filesDir,if(lifecycle) "r65-synchronized-tape-24h.json" else "r65-replay-observations.json")
+        val raw=file.readBytes()
+        if(lifecycle) check(MessageDigest.getInstance("SHA-256").digest(raw).joinToString(""){"%02x".format(it.toInt() and 255)}==
+            "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e") { "R67 source tape mismatch" }
+        R65CausalMarketTape(JSONObject(String(raw,Charsets.UTF_8)).getJSONObject("cases").getJSONObject(id))
+    }
+    init { require(!lifecycle || tape!=null) }
     private val epoch = tape?.epoch ?: 1732726830000L
     private val elapsedStart = SystemClock.elapsedRealtime()
-    private fun now() = epoch + SystemClock.elapsedRealtime() - elapsedStart
+    private val wallStart = System.currentTimeMillis()
+    private fun elapsedNow():Long {
+        val elapsed=SystemClock.elapsedRealtime()-elapsedStart
+        if(!lifecycle)return epoch+elapsed
+        // The native coordinator persists Android UTC timestamps, while the
+        // exchange supplies historical UTC. A disposable emulator MUST start
+        // with that UTC clock. Never relabel fills or alter production clocks.
+        val target=wallStart+elapsed
+        check(kotlin.math.abs(System.currentTimeMillis()-target)<=1000L) { "R67_DEVICE_CLOCK_DISCONTINUITY" }
+        return target
+    }
+    @Volatile private var modelNow=epoch
+    private fun now() = if(lifecycle) modelNow else elapsedNow()
     private val symbols = BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.toList()
     // Exercise mixed V3 shape: canTrade present, collateral mode absent.
     // The production daily-risk adapter must obtain the mode from signed V1.
@@ -65,7 +84,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private var socketShutdown = false
     private val connects = ConcurrentHashMap<String,AtomicInteger>()
     private val frames = JSONObject(File(app.filesDir,"r63-original-history.json").readText())
-    private val reportFile = File(app.filesDir,if(replayCase==null) "r63-runtime.json" else "r65-$replayCase.json")
+    private val reportFile = File(app.filesDir,if(lifecycle) "r67-$replayCase.json" else if(replayCase==null) "r63-runtime.json" else "r65-$replayCase.json")
     private val prices = symbols.associateWith { s ->
         val a = frames.getJSONArray("$s:1h")
         a.getJSONArray(a.length()-1).getString(4)
@@ -79,7 +98,33 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val ledger=R65CausalExchangeLedger(BigDecimal("10000"),BigDecimal("0.0004"),rules)
             for(s in symbols) ledger.seedQuote(s,R65CausalExchangeLedger.Quote(
                 source.price(s,epoch).toBigDecimal(),source.price(s,epoch,true).toBigDecimal(),epoch))
-            R65PendingExchange(ledger,symbols.toSet(),epoch,(epoch/300000L+1)*300000L)
+            R65PendingExchange(ledger,symbols.toSet(),epoch,if(lifecycle) source.endExclusive+1 else (epoch/300000L+1)*300000L,lifecycle)
+        }
+    }
+    private val session:R67CausalReplaySession? by lazy {
+        if(!lifecycle)null else {
+            val source=checkNotNull(tape)
+            R67CausalReplaySession(checkNotNull(pendingPeer),epoch,source.endExclusive+1) { boundary ->
+                source.batchAt(boundary,symbols.toSet())
+            }
+        }
+    }
+    /** Must be called under the shared transport lock, before any REST/WS
+     * projection. The production signed clock sees real elapsed time, not an
+     * accelerated virtual timestamp or readiness override. */
+    private fun refreshLifecycle() {
+        val replay=session ?: return
+        replay.advanceTo(elapsedNow())
+        modelNow=replay.nowMs
+        flushPrivate()
+    }
+    private fun flushPrivate() {
+        session?.flush { frame ->
+            val socket=connected["private"] ?: return@flush false
+            val accepted=socket.send(JSONObject(frame).toString())
+            if(accepted) journal.add(JSONObject().put("method","WS_ENQUEUED").put("path","/private/ws")
+                .put("at",now()).put("event",JSONObject(frame)).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart))
+            accepted
         }
     }
     private fun price(s:String)=tape?.price(s,now()) ?: prices.getValue(s)
@@ -106,8 +151,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         val start=p["startTime"]?.toLongOrNull() ?: Long.MIN_VALUE
         val end=p["endTime"]?.toLongOrNull() ?: Long.MAX_VALUE
         val limit=(p["limit"]?.toIntOrNull() ?: 500).coerceIn(1,1500)
-        val valid=(0 until a.length()).map { a.getJSONArray(it) }
-            .filter { it.getLong(0) in start..end && it.getLong(6)<now() }.toMutableList()
+        val visible=if(lifecycle) checkNotNull(tape).lifecycleRows(p.getValue("symbol"),p.getValue("interval"),now(),frames)
+            else (0 until a.length()).map { a.getJSONArray(it) }
+        val valid=visible.filter { it.getLong(0) in start..end && it.getLong(6)<now() }.toMutableList()
         if(p["interval"]=="1h") tape?.partialHour(p.getValue("symbol"),now())
             ?.takeIf { it.getLong(0) in start..end }?.let { valid.add(it) }
         return JSONArray(if(p.containsKey("startTime")) valid.take(limit) else valid.takeLast(limit))
@@ -136,7 +182,8 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?) { connected.remove(kind,webSocket) }
     }
     private fun envelope(data:JSONObject)=JSONObject().put("data",data).toString()
-    private fun pulse() {
+    private fun pulse() = synchronized(lock) {
+        refreshLifecycle()
         pendingPeer?.checkTime(now())
         for(s in symbols) {
             connected["market"]?.send(envelope(JSONObject().put("e","aggTrade").put("s",s)
@@ -150,9 +197,13 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         val requestSnapshot=synchronized(lock) { JSONArray(journal.map { JSONObject(it.toString()) }) }
         reportFile.writeText(JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
             .put("pid",Process.myPid()).put("version",BuildConfig.VERSION_NAME)
-            .put("scope",if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual autonomous conditional entry, signed ACK/query/cancel in one observed M5 interval; no fills or full campaign proof")
+            .put("scope",if(lifecycle) "R67 causal Android transport qualification; OBSERVED is not full campaign PASS" else if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual autonomous conditional entry, signed ACK/query/cancel in one observed M5 interval; no fills or full campaign proof")
             .put("case_id",replayCase ?: JSONObject.NULL)
-            .put("historical_clock_start_ms",epoch).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
+            .put("lifecycle_mode",lifecycle).put("model_now_ms",now())
+            .put("private_events_queued",session?.queuedCount() ?: 0)
+            .put("private_events_generated",session?.privateFrames()?.size ?: 0)
+            .put("historical_clock_start_ms",epoch).put("android_wall_start_ms",wallStart)
+            .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
             .put("snapshots",snapshots).put("requests",requestSnapshot)
             .put("connections",JSONObject(connects.mapValues { it.value.get() }))
             .put("forbidden",forbidden.get()).put("denied_mutations",deniedMutations.get())
@@ -166,6 +217,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
 
     fun run() {
         check(Build.HARDWARE in setOf("ranchu","goldfish"))
+        if(lifecycle) {
+            check(wallStart in epoch..epoch+15_000L) { "R67_DISPOSABLE_EMULATOR_UTC_NOT_ALIGNED" }
+            check(observationMs in 1_000L..86_400_000L)
+        }
         check(symbols.size==15 && symbols.all { frames.getJSONArray("$it:1h").length()>=500 })
         val cert=HeldCertificate.Builder().commonName("R63 loopback").addSubjectAlternativeName("localhost").build()
         val serverTls=HandshakeCertificates.Builder().heldCertificate(cert).build()
@@ -218,6 +273,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         .host("localhost").port(ws.port).build()).build())
                 }
                 synchronized(lock) {
+                    refreshLifecycle()
                     val row=JSONObject().put("method",r.method).put("path",path).put("at",now())
                         .put("symbol",p["symbol"] ?: JSONObject.NULL)
                         .put("interval",p["interval"] ?: JSONObject.NULL)
@@ -256,8 +312,19 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         row.put("signature_verified",authenticated)
                             .put("order_parameters",JSONObject(p.filterKeys { it in setOf("symbol","side","type","algoType","quantity","triggerPrice","workingType","clientAlgoId","algoId","positionSide","reduceOnly","closePosition","priceProtect","timeInForce") }))
                         if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
-                        val result=pendingPeer!!.order(r.method,p,now())
+                        val result=if(lifecycle) checkNotNull(session).order(r.method,p) else pendingPeer!!.order(r.method,p,now())
+                        flushPrivate()
                         if(result.code!=200 && r.method!="GET") deniedMutations.incrementAndGet()
+                        row.put("http_status",result.code).put("order_response",JSONObject(result.body))
+                        return@synchronized reply(r,JSONObject(result.body),result.code)
+                    }
+                    if(lifecycle && path=="/fapi/v1/order" && r.method in setOf("POST","GET")) {
+                        val authenticated=signed(r,p);row.put("signature_verified",authenticated)
+                            .put("order_parameters",JSONObject(p.filterKeys{it in setOf("symbol","side","type","quantity","newClientOrderId","origClientOrderId","orderId","reduceOnly","positionSide","newOrderRespType")}))
+                        if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
+                        val result=checkNotNull(session).standardOrder(r.method,p)
+                        flushPrivate()
+                        if(result.code!=200 && r.method!="GET")deniedMutations.incrementAndGet()
                         row.put("http_status",result.code).put("order_response",JSONObject(result.body))
                         return@synchronized reply(r,JSONObject(result.body),result.code)
                     }
@@ -279,10 +346,34 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         if(!ok){forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403)}
                         if(tape!=null && path=="/fapi/v1/order")
                             return@synchronized reply(r,JSONObject().put("code",-2013).put("msg","Order does not exist."),400)
-                        if(tape!=null && path=="/fapi/v1/openAlgoOrders")
-                            return@synchronized reply(r,JSONArray(pendingPeer!!.open(p["symbol"],now()).map { JSONObject(it) }))
-                        if(tape!=null && path=="/fapi/v3/account")
-                            return@synchronized reply(r,JSONObject(pendingPeer!!.account(now())))
+                        if(tape!=null && path=="/fapi/v1/openAlgoOrders") {
+                            val data=JSONArray(pendingPeer!!.open(p["symbol"],now()).map{JSONObject(it)})
+                            if(lifecycle)row.put("http_status",200).put("projection_response",data)
+                            return@synchronized reply(r,data)
+                        }
+                        if(tape!=null && path=="/fapi/v3/account") {
+                            val data=JSONObject(pendingPeer!!.account(now()))
+                            if(lifecycle)row.put("http_status",200).put("projection_response",data)
+                            return@synchronized reply(r,data)
+                        }
+                        if(lifecycle) {
+                            val model=checkNotNull(pendingPeer)
+                            val start=p["startTime"]?.toLongOrNull() ?: 0L
+                            val end=minOf(p["endTime"]?.toLongOrNull() ?: now(),now())
+                            val limit=(p["limit"]?.toIntOrNull() ?: 1000).coerceIn(1,1000)
+                            val projection=when(path) {
+                                "/fapi/v3/positionRisk" -> model.positions(now())
+                                "/fapi/v1/openOrders" -> emptyList() // synchronous full MARKET only
+                                "/fapi/v1/income" -> if(start>end)emptyList() else model.income(start,end).take(limit)
+                                "/fapi/v1/userTrades" -> if(start>end)emptyList() else model.trades(p.getValue("symbol"),start,end,p["orderId"]).take(limit)
+                                else -> null
+                            }
+                            if(projection!=null) {
+                                val data=JSONArray(projection.map{JSONObject(it)})
+                                row.put("http_status",200).put("projection_response",data)
+                                return@synchronized reply(r,data)
+                            }
+                        }
                         if(path in setOf("/fapi/v1/income","/fapi/v1/userTrades"))
                             return@synchronized reply(r,JSONArray())
                         if(path=="/fapi/v1/symbolConfig")
@@ -310,6 +401,18 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                                 }
                             }
                             reply(r,a)
+                        }
+                        "/fapi/v1/markPriceKlines" -> {
+                            if(!lifecycle || s !in symbols || p["interval"]!="5m") {
+                                unsupported.incrementAndGet();row.put("unsupported",true)
+                                reply(r,JSONObject().put("msg","No authenticated original Mark Price interval"),400)
+                            } else {
+                                val start=p["startTime"]?.toLongOrNull() ?: Long.MIN_VALUE
+                                val end=p["endTime"]?.toLongOrNull() ?: Long.MAX_VALUE
+                                val limit=(p["limit"]?.toIntOrNull() ?: 500).coerceIn(1,1500)
+                                val visible=checkNotNull(tape).markRows(s!!,now()).filter{it.getLong(0) in start..end}
+                                reply(r,JSONArray(if(p.containsKey("startTime"))visible.take(limit) else visible.takeLast(limit)))
+                            }
                         }
                         "/fapi/v1/ticker/price","/fapi/v2/ticker/price","/fapi/v1/ticker/24hr" ->
                             reply(r,if(s in symbols) ticker(s!!) else JSONArray(symbols.map(::ticker)))
@@ -468,7 +571,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 report("IN_PROGRESS")
                 check(complete){"Autonomous post-resume scan and accepted pending entry were not observed"}
             }
-            check(command("/api/v1/control/pause").optBoolean("paused"))
+            if(!lifecycle) check(command("/api/v1/control/pause").optBoolean("paused"))
             fun durableIntents():JSONArray {
                 // The qualification must not create, migrate or update this database.
                 val dbFile=app.getDatabasePath("williams_futures_execution.sqlite")
@@ -481,7 +584,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     }
                 }
             }
-            if(tape!=null) {
+            if(tape!=null && !lifecycle) {
                 val model=checkNotNull(pendingPeer)
                 // Wait for durable ACK, never write SQLite or invoke a writer from the test.
                 val deadline=SystemClock.elapsedRealtime()+10_000L
@@ -509,6 +612,124 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     .put("exchange_orders",JSONArray(accepted.map { JSONObject(it) })))
                 report("IN_PROGRESS")
             }
+            if(lifecycle) {
+                val model=checkNotNull(pendingPeer)
+                // Read-only observation of the normal service. Never invoke a
+                // writer, scanner refresh, manual close or pause before proof.
+                val deadline=SystemClock.elapsedRealtime()+observationMs
+                val expectedDirection=if(replayCase=="R44-079")"LONG" else "SHORT"
+                val protected=linkedMapOf<String,JSONObject>()
+                val closedScan=mutableMapOf<String,Long>()
+                var verified:JSONObject?=null
+                fun objects(a:JSONArray)=(0 until a.length()).map{a.getJSONObject(it)}
+                fun decimal(v:Any?)=v.toString().toBigDecimalOrNull()
+                fun exact8(v:Any?,expected:BigDecimal)=decimal(v)?.setScale(8,java.math.RoundingMode.HALF_UP)
+                    ?.compareTo(expected.setScale(8,java.math.RoundingMode.HALF_UP))==0
+                fun processedFill(orderId:String,symbol:String):Boolean {
+                    val dbFile=app.getDatabasePath("williams_trading_audit.db")
+                    if(!dbFile.isFile)return false
+                    return android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath,null,
+                        android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { db ->
+                        db.rawQuery("SELECT e.raw_json FROM events e JOIN private_user_event_inbox i ON i.event_id=e.id WHERE i.status='PROCESSED' AND e.event_type='ORDER_TRADE_UPDATE'",null).use { c ->
+                            var found=false
+                            while(c.moveToNext()) {
+                                val o=JSONObject(c.getString(0)).optJSONObject("o") ?: continue
+                                if(o.optString("i")==orderId && o.optString("s")==symbol && o.optString("X")=="FILLED")found=true
+                            }
+                            found
+                        }
+                    }
+                }
+                do {
+                    pulse()
+                    val at=now()
+                    val intents=durableIntents()
+                    val scan=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner")
+                    val scanAt=scan.optLong("last_scan_at")
+                    // Read a consistent peer snapshot, along with signed request
+                    // evidence, under the same lock as market updates.
+                    val observation=synchronized(lock) {
+                        val stamp=now()
+                        Triple(model.all(),model.positions(stamp),journal.toList())
+                    }
+                    val orders=observation.first;val positions=observation.second;val requests=observation.third
+                    val owners=objects(intents).filter{it.optString("intent_role","ENTRY")=="ENTRY" &&
+                        it.optString("direction")==expectedDirection && it.optString("signal_id").isNotBlank() &&
+                        it.optString("signal_type")!="OPERATOR_FORCED_DIRECTION"}
+                    for(owner in owners) {
+                        val id=owner.optString("client_id");val symbol=owner.optString("symbol")
+                        val entry=orders.singleOrNull{it["clientAlgoId"]==id && it["symbol"]==symbol && it["workingType"]=="CONTRACT_PRICE"} ?: continue
+                        val child=entry["actualOrderId"].toString().takeIf{it.toLongOrNull()?.let{v->v>0}==true} ?: continue
+                        val post=requests.singleOrNull{it.optBoolean("signature_verified") && it.optString("method")=="POST" &&
+                            it.optJSONObject("order_response")?.optString("clientAlgoId")==id} ?: continue
+                        if(post.optJSONObject("order_response")?.optString("algoStatus")!="NEW")continue
+                        if(!processedFill(child,symbol))continue
+                        val stopId=owner.optString("protection_client_id")
+                        val proof=requests.firstOrNull{r->
+                            val q=r.optJSONObject("order_response")
+                            r.optBoolean("signature_verified") && r.optString("method")=="GET" &&
+                                q!=null && q.optString("clientAlgoId")==stopId && q.optString("symbol")==symbol &&
+                                q.optString("algoStatus")=="NEW" && q.optString("workingType")=="MARK_PRICE" &&
+                                (q.optBoolean("closePosition")||q.optBoolean("reduceOnly")) &&
+                                q.optString("side")== (if(expectedDirection=="LONG")"SELL" else "BUY")
+                        }
+                        if(owner.optString("campaign_status")=="OPEN_PROTECTED" && owner.optString("protection_status")=="PROTECTED" &&
+                            owner.optBoolean("strategy_ownership_verified") && owner.optLong("first_signed_stop_observed_at_ms")>0 &&
+                            proof!=null && positions.any{it["symbol"]==symbol && decimal(it["positionAmt"])?.signum()== (if(expectedDirection=="LONG")1 else -1)}) {
+                            protected.putIfAbsent(id,JSONObject().put("owner",JSONObject(owner.toString())).put("signed_stop_get",proof)
+                                .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart))
+                        }
+                        if(id !in protected || owner.optString("campaign_status")!="CLOSED_OR_STOPPED" ||
+                            owner.optString("trade_journal_status")!="RECORDED" || !owner.optBoolean("net_result_fees_known") ||
+                            owner.optString("net_result_source")!="BINANCE_USER_TRADES" || positions.any{it["symbol"]==symbol} ||
+                            orders.any{it["symbol"]==symbol && it["algoStatus"]=="NEW"})continue
+                        val closedAt=owner.optLong("closed_observed_at_ms")
+                        val createdAt=owner.optLong("created_at_ms")
+                        if(createdAt<=0 || closedAt<createdAt)continue
+                        val ledgerSnapshot=synchronized(lock) {
+                            val stamp=now()
+                            Triple(model.trades(symbol,createdAt,minOf(stamp,closedAt)),model.income(epoch,stamp),model.account(stamp))
+                        }
+                        val fills=ledgerSnapshot.first;val income=ledgerSnapshot.second;val account=ledgerSnapshot.third
+                        if(fills.size<2 || fills.any{it["commissionAsset"]!="USDT" || !processedFill(it.getValue("orderId").toString(),symbol)})continue
+                        val net=fills.sumOf{decimal(it["realizedPnl"])!!-decimal(it["commission"])!!}
+                        if(!exact8(owner.opt("verified_net_pnl_usdt"),net) || owner.optInt("net_result_fill_count")!=fills.size)continue
+                        val history=objects(JSONArray(StandaloneRuntime.request(app,"GET","/api/v1/trades")))
+                            .singleOrNull{it.optString("id")=="FUTURES:$id" && it.optString("status")=="CLOSED"} ?: continue
+                        if(!history.optBoolean("pnl_complete") || !exact8(history.opt("net_pnl_usdt"),net))continue
+                        val signedTrades=requests.filter{it.optBoolean("signature_verified") && it.optString("path")=="/fapi/v1/userTrades"}
+                            .flatMap{r->r.optJSONArray("projection_response")?.let(::objects).orEmpty()}
+                        if(!fills.all{f->signedTrades.any{r->r.optString("symbol")==symbol && r.optString("id")==f["id"].toString() && r.optString("orderId")==f["orderId"].toString()}})continue
+                        val signedFlat=requests.any{r->r.optBoolean("signature_verified") && r.optString("path")=="/fapi/v3/positionRisk" &&
+                            r.optLong("at")>=closedAt && r.optJSONArray("projection_response")?.let{a->objects(a).none{it.optString("symbol")==symbol}}==true}
+                        if(!signedFlat)continue
+                        val wallet=BigDecimal("10000")+income.sumOf{decimal(it["income"])!!}
+                        if(decimal(account["totalWalletBalance"])?.compareTo(wallet)!=0)continue
+                        val prior=closedScan.getOrPut(id){scanAt}
+                        if(scan.optBoolean("scanning") || scanAt<=prior)continue
+                        verified=JSONObject().put("campaign_id",id).put("direction",expectedDirection).put("symbol",symbol)
+                            .put("entry",JSONObject(entry)).put("entry_post",post).put("protected",protected.getValue(id))
+                            .put("closed_owner",owner).put("history",history).put("fills",JSONArray(fills.map{JSONObject(it)}))
+                            .put("income",JSONArray(income.map{JSONObject(it)})).put("account",JSONObject(account))
+                            .put("net_decimal",net.toPlainString()).put("next_scan_at",scanAt)
+                            .put("scope","bounded core lifecycle; funding, partial fills, STOP25/15 and full acceptance not proven")
+                        break
+                    }
+                    snapshots.put(JSONObject().put("stage","r67_lifecycle_observation").put("model_ms",at)
+                        .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart).put("intents",intents)
+                        .put("positions",JSONArray(positions.map{JSONObject(it)})).put("orders",JSONArray(orders.map{JSONObject(it)})))
+                    if(verified!=null)break
+                    report("IN_PROGRESS")
+                    Thread.sleep(1000L)
+                } while(SystemClock.elapsedRealtime()<deadline)
+                snapshots.put(JSONObject().put("stage","r67_bounded_probe_result").put("proof",verified ?: JSONObject.NULL)
+                    .put("core_campaign_observed",verified!=null))
+                report(if(verified==null)"PARTIAL" else "CORE_CAMPAIGN_OBSERVED")
+                check(verified!=null){"R67_CORE_CAMPAIGN_NOT_OBSERVED; see causal observations"}
+                // Only after verified closure and next scan can operator cleanup
+                // begin; cleanup is not part of the proof above.
+                check(command("/api/v1/control/pause").optBoolean("paused"))
+            }
             check(forbidden.get()==0){"Unexpected route or signature"}
             val final=observe("before_shutdown")
             check(final.optBoolean("worker_alive"))
@@ -516,7 +737,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             snapshots.put(JSONObject().put("stage","shutdown").put("result",stop))
             check(stop.optBoolean("stopped")){stop.toString()}
             runtimeStopped = true
-            if(tape!=null) {
+            if(tape!=null && !lifecycle) {
                 val model=checkNotNull(pendingPeer)
                 check(model.isFlatAndNoOrders()) { "Pending-only exchange is not proven flat/canceled" }
                 check(deniedMutations.get()==0) { "Unexpected mutation in pending-only probe" }
