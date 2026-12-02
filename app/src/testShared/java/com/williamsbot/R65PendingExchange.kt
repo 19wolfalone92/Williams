@@ -6,8 +6,9 @@ import java.math.BigDecimal
  * single-interval pending probe remains the default. Explicit lifecycle mode
  * advances a complete portfolio at closed-M5 boundaries, exposes ledger-derived
  * positions/child orders/trades/income, and permits protective STOP_MARKET and
- * reduce-only MARKET operations. No partial fills, funding or exchange liquidity
- * are modeled here. The caller must enforce loopback and HMAC before REST calls.
+ * reduce-only MARKET operations. Optional original funding inputs create modeled
+ * payments. No partial fills or exchange liquidity are modeled. The caller must
+ * enforce loopback and HMAC before REST calls.
  * This class is not a production transport or evidence of actual Binance fills. */
 internal class R65PendingExchange(
     private val ledger: R65CausalExchangeLedger,
@@ -95,6 +96,9 @@ internal class R65PendingExchange(
     }
     @Synchronized fun positions(now:Long):List<Map<String,Any>> {
         checkTime(now)
+        return positionRows()
+    }
+    private fun positionRows():List<Map<String,Any>> {
         return symbols.sorted().mapNotNull { s -> ledger.position(s)?.let { p ->
             val q=checkNotNull(ledger.quote(s));val notional=p.amount.abs()*q.mark
             val margin=notional.divide(BigDecimal(ledger.leverage(s)),18,java.math.RoundingMode.CEILING)
@@ -155,14 +159,44 @@ internal class R65PendingExchange(
     }
     @Synchronized fun income(start:Long,end:Long):List<Map<String,Any>> {
         require(causalLifecycle && start<=end)
-        return ledger.fills().filter{it.timeMs in start..end}.flatMap{f ->
+        val trades=ledger.fills().filter{it.timeMs in start..end}.flatMap{f ->
             listOf("COMMISSION" to f.commission.negate(),"REALIZED_PNL" to f.realized).filter{it.second.signum()!=0}.map{(kind,value)->
                 linkedMapOf("symbol" to f.symbol,"incomeType" to kind,"income" to value.toPlainString(),"asset" to "USDT",
                     "time" to f.timeMs,"tranId" to f.tradeId*2+(if(kind=="COMMISSION")0 else 1),"tradeId" to f.tradeId.toString())
             }
         }
+        val funding=ledger.fundingPayments().filter{it.input.timeMs in start..end}.map{p ->
+            linkedMapOf<String,Any>("symbol" to p.input.symbol,"incomeType" to "FUNDING_FEE",
+                "income" to p.amount.toPlainString(),"asset" to "USDT","time" to p.input.timeMs,
+                "tranId" to p.id,"tradeId" to "")
+        }
+        return (trades+funding).sortedWith(compareBy({it.getValue("time").toString().toLong()},
+            {it.getValue("tranId").toString().toLong()}))
     }
     data class PrivateBatch(val lastSequence:Long,val frames:List<Map<String,Any>>)
+    /** Settlement precedes matching of a bar closing at the same instant.
+     * The boundary allowance is internal to settlement/capture; ordinary REST
+     * still fails if a market boundary has not been observed.
+     */
+    @Synchronized fun settleFunding(inputs:List<R65CausalExchangeLedger.Funding>,now:Long,sequence:Long):PrivateBatch {
+        check(causalLifecycle && now in startMs until endExclusiveMs && now>=observedBoundary && now<=nextBoundary())
+        require(sequence==(ledger.events().lastOrNull()?.seq ?: 0L))
+        return ledger.transaction { ledger.settleFunding(inputs,now);privateFrames(sequence,now) }
+    }
+    @Synchronized fun advanceWithFunding(bars:List<R65CausalExchangeLedger.Bar>,
+        inputs:List<R65CausalExchangeLedger.Funding>,now:Long,sequence:Long):PrivateBatch {
+        check(causalLifecycle && now in startMs until endExclusiveMs && now==nextBoundary())
+        require(sequence==(ledger.events().lastOrNull()?.seq ?: 0L))
+        val result=ledger.transaction {
+            ledger.settleFunding(inputs,now)
+            val settlement=privateFrames(sequence,now)
+            ledger.observeBatch(bars,now)
+            val market=privateFrames(settlement.lastSequence,now)
+            PrivateBatch(market.lastSequence,settlement.frames+market.frames)
+        }
+        observedBoundary=now
+        return result
+    }
     /** Materialize private messages immediately following one atomic mutation or
      * complete market boundary. REST and private messages use the same ledger.
      * Account snapshot after a multi-symbol boundary is emitted once, not as
@@ -170,6 +204,9 @@ internal class R65PendingExchange(
      */
     @Synchronized fun privateFramesAfter(sequence:Long,now:Long):PrivateBatch {
         require(causalLifecycle && sequence>=0);checkTime(now)
+        return privateFrames(sequence,now)
+    }
+    private fun privateFrames(sequence:Long,now:Long):PrivateBatch {
         val journal=ledger.events();require(sequence<=(journal.lastOrNull()?.seq ?: 0L))
         val events=journal.filter{it.seq>sequence}
         require(events.all{it.timeMs==now}) { "R67_PRIVATE_CAPTURE_NOT_AT_TRANSACTION_BOUNDARY" }
@@ -199,12 +236,13 @@ internal class R65PendingExchange(
                         "n" to f.commission.toPlainString(),"T" to f.timeMs,"t" to f.tradeId,"m" to false,
                         "R" to f.reduceOnly,"ps" to "BOTH","rp" to f.realized.toPlainString())))
                 }
+                "FUNDING_FEE" -> Unit // one account update for the atomic settlement below
                 else -> error("R67_UNMAPPED_PEER_EVENT ${e.type}")
             }
         }
-        val affected=events.filter{it.type=="FILL"}.map{it.symbol}.distinct().sorted()
+        val affected=events.filter{it.type in setOf("FILL","FUNDING_FEE")}.map{it.symbol}.distinct().sorted()
         if(affected.isNotEmpty()) {
-            val positions=positions(now).associateBy{it.getValue("symbol").toString()}
+            val positions=positionRows().associateBy{it.getValue("symbol").toString()}
             val balance=ledger.account().wallet.toPlainString()
             val positionUpdates=affected.map{s->
                 val p=positions[s]
@@ -212,7 +250,8 @@ internal class R65PendingExchange(
                     "ep" to (p?.get("entryPrice") ?: "0"),"up" to (p?.get("unrealizedProfit") ?: "0"),
                     "ps" to "BOTH","mt" to "isolated")
             }
-            frames.add(frame("ACCOUNT_UPDATE",now,"a",linkedMapOf("m" to "ORDER",
+            val reason=if(events.any{it.type=="FUNDING_FEE"})"FUNDING_FEE" else "ORDER"
+            frames.add(frame("ACCOUNT_UPDATE",now,"a",linkedMapOf("m" to reason,
                 "B" to listOf(linkedMapOf("a" to "USDT","wb" to balance,"bc" to "0")),"P" to positionUpdates)))
         }
         return PrivateBatch(events.lastOrNull()?.seq ?: sequence,frames)

@@ -57,6 +57,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         require(replayStartMs==null || (lifecycle && replayStartMs in checkNotNull(tape).epoch until tape.endExclusive))
     }
     private val epoch = replayStartMs ?: tape?.epoch ?: 1732726830000L
+    private val financialTape=if(!lifecycle)null else R68OriginalFinancialTape.original(
+        File(app.filesDir,"original-mark1m-15-symbols.json").readBytes(),
+        File(app.filesDir,"original-funding-15-symbols.json").readBytes())
     init {
         if(clockHandshake) {
             check(lifecycle && Build.HARDWARE in setOf("ranchu","goldfish"))
@@ -129,9 +132,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val session:R67CausalReplaySession? by lazy {
         if(!lifecycle)null else {
             val source=checkNotNull(tape)
-            R67CausalReplaySession(checkNotNull(pendingPeer),epoch,source.endExclusive+1) { boundary ->
-                source.batchAt(boundary,symbols.toSet())
-            }
+            val finance=checkNotNull(financialTape)
+            check(finance.symbols==symbols.toSet() && epoch>=finance.startMs && source.endExclusive<=finance.endExclusiveMs)
+            R67CausalReplaySession(checkNotNull(pendingPeer),epoch,source.endExclusive+1,
+                { boundary -> source.batchAt(boundary,symbols.toSet()) },finance.fundingInputs)
         }
     }
     /** Must be called under the shared transport lock, before any REST/WS
@@ -428,14 +432,18 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             reply(r,a)
                         }
                         "/fapi/v1/markPriceKlines" -> {
-                            if(!lifecycle || s !in symbols || p["interval"]!="5m") {
+                            if(!lifecycle || s !in symbols || p["interval"] !in setOf("1m","5m")) {
                                 unsupported.incrementAndGet();row.put("unsupported",true)
                                 reply(r,JSONObject().put("msg","No authenticated original Mark Price interval"),400)
                             } else {
                                 val start=p["startTime"]?.toLongOrNull() ?: Long.MIN_VALUE
                                 val end=p["endTime"]?.toLongOrNull() ?: Long.MAX_VALUE
                                 val limit=(p["limit"]?.toIntOrNull() ?: 500).coerceIn(1,1500)
-                                val visible=checkNotNull(tape).markRows(s!!,now()).filter{it.getLong(0) in start..end}
+                                val original=if(p["interval"]=="1m")checkNotNull(financialTape).markRows(s!!,now())
+                                    else checkNotNull(tape).markRows(s!!,now())
+                                val visible=original.filter{it.getLong(0) in start..end}
+                                row.put("original_interval",p["interval"]).put("source_sha256",
+                                    if(p["interval"]=="1m")R68OriginalFinancialTape.MARK_SHA else "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e")
                                 reply(r,JSONArray(if(p.containsKey("startTime"))visible.take(limit) else visible.takeLast(limit)))
                             }
                         }

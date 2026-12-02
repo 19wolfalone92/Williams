@@ -36,6 +36,9 @@ internal class R65CausalExchangeLedger(
                     val qty:BigDecimal,val price:BigDecimal,val realized:BigDecimal,val commission:BigDecimal,val timeMs:Long,val reduceOnly:Boolean)
     data class Event(val seq:Long,val type:String,val symbol:String,val clientId:String,val timeMs:Long,val orderId:Long?)
     data class Quote(val contract:BigDecimal,val mark:BigDecimal,val observedMs:Long)
+    /** Original public settlement inputs; resulting payments are MODELED account entries. */
+    data class Funding(val symbol:String,val timeMs:Long,val rate:BigDecimal,val mark:BigDecimal)
+    data class FundingPayment(val id:Long,val input:Funding,val amount:BigDecimal)
     data class Account(val wallet:BigDecimal,val unrealized:BigDecimal,val equity:BigDecimal,val margin:BigDecimal,val available:BigDecimal, val positionMargin:BigDecimal, val orderMargin:BigDecimal)
     private val positions=linkedMapOf<String,Position>()
     private val orders=linkedMapOf<String,Algo>()
@@ -44,16 +47,42 @@ internal class R65CausalExchangeLedger(
     private val observedBars=linkedMapOf<String,Bar>()
     private val tradeJournal=mutableListOf<Fill>()
     private val eventJournal=mutableListOf<Event>()
+    private val observedFunding=linkedMapOf<Pair<String,Long>,Funding>()
+    private val fundingJournal=mutableListOf<FundingPayment>()
     private var nextId=1L
     private var sequence=1L
     private var wallet=initialWallet
     init { require(initialWallet.signum()>0 && feeRate.signum()>=0 && feeRate<BigDecimal.ONE && rules.isNotEmpty()) }
+    private fun economicTime(s:String)=maxOf(quotes.getValue(s).observedMs,
+        observedFunding.keys.filter{it.first==s}.maxOfOrNull{it.second} ?: 0L,
+        eventJournal.filter{it.symbol==s}.maxOfOrNull{it.timeMs} ?: 0L)
     private fun event(kind:String,symbol:String,client:String,time:Long,id:Long?) { eventJournal.add(Event(sequence++,kind,symbol,client,time,id)) }
     @Synchronized fun position(s:String)=positions[s]
     @Synchronized fun algo(client:String)=orders[client]
     @Synchronized fun algos()=orders.values.toList()
     @Synchronized fun fills()=tradeJournal.toList()
     @Synchronized fun events()=eventJournal.toList()
+    @Synchronized fun fundingPayments()=fundingJournal.toList()
+    /** Validate the entire settlement before mutating. Flat symbols are consumed
+     * too: opening later cannot claim an earlier funding event. Repeats are
+     * idempotent; conflicting duplicates and retrospective settlements fail.
+     */
+    @Synchronized fun settleFunding(inputs:List<Funding>,now:Long) {
+        require(inputs.isNotEmpty() && inputs.map{it.symbol}.distinct().size==inputs.size)
+        require(inputs.all{it.symbol in rules && it.timeMs==now && it.mark.signum()>0 && it.rate.abs()<=BigDecimal.ONE})
+        require(inputs.all{f->observedFunding[f.symbol to now]?.let{it==f} ?: true}) { "conflicting funding input" }
+        val fresh=inputs.filter{it.symbol to now !in observedFunding}
+        require(fresh.all{now>=economicTime(it.symbol)}) { "retrospective funding" }
+        for(f in fresh.sortedBy{it.symbol}) {
+            observedFunding[f.symbol to now]=f
+            val amount=positions[f.symbol]?.amount ?: BigDecimal.ZERO
+            if(amount.signum()==0)continue
+            val payment=FundingPayment(1_000_000_000L+fundingJournal.size,
+                f,(amount.negate()*f.mark*f.rate).setScale(8,RoundingMode.HALF_UP))
+            fundingJournal.add(payment);wallet+=payment.amount
+            event("FUNDING_FEE",f.symbol,"funding:${payment.id}",now,null)
+        }
+    }
     @Synchronized fun quote(s:String)=quotes[s]
     @Synchronized fun leverage(s:String)=leverages[s] ?: 2
     @Synchronized fun setLeverage(s:String,value:Int) { require(s in rules && value in 1..125);if(value==leverage(s))return;require(positions[s]==null && orders.values.none{it.request.symbol==s&&it.status==Status.NEW});leverages[s]=value }
@@ -65,7 +94,7 @@ internal class R65CausalExchangeLedger(
     @Synchronized fun submit(request:Request,now:Long):Algo {
         require(request.clientId.matches(Regex("[A-Za-z0-9_./:-]{1,36}")) && request.clientId !in orders && tradeJournal.none { it.clientId==request.clientId }) { "duplicate/invalid client id" }
         val r=rules.getValue(request.symbol); val q=quotes.getValue(request.symbol)
-        require(now>=q.observedMs && r.price(request.trigger)) { "invalid time/price filter" }
+        require(now>=economicTime(request.symbol) && r.price(request.trigger)) { "invalid time/price filter" }
         val reducing=request.closePosition || request.reduceOnly
         require(!(request.closePosition && request.reduceOnly))
         if(reducing) {
@@ -84,7 +113,7 @@ internal class R65CausalExchangeLedger(
         val a=Algo(nextId++,request,now);orders[request.clientId]=a;event("ALGO_NEW",request.symbol,request.clientId,now,a.id);return a
     }
     @Synchronized fun cancel(client:String,now:Long):Algo {
-        val a=orders.getValue(client);require(now>=a.acceptedMs)
+        val a=orders.getValue(client);require(now>=a.acceptedMs && now>=economicTime(a.request.symbol))
         if(a.status!=Status.NEW) return a
         val result=a.copy(status=Status.CANCELED);orders[client]=result;event("ALGO_CANCELED",a.request.symbol,client,now,a.id);return result
     }
@@ -92,7 +121,7 @@ internal class R65CausalExchangeLedger(
      * on existing exchange orders. Multiple competing trigger extrema in one
      * M5 bar are ambiguous: reject BEFORE committing any state. */
     @Synchronized fun observe(bar:Bar,now:Long):List<Fill> {
-        require(bar.symbol in rules && now>bar.closeMs && now>=quotes.getValue(bar.symbol).observedMs)
+        require(bar.symbol in rules && now>bar.closeMs && now>=economicTime(bar.symbol))
         val previous=observedBars[bar.symbol]
         if(previous?.openMs==bar.openMs) {
             require(previous==bar) { "conflicting duplicate market bar" }
@@ -123,24 +152,31 @@ internal class R65CausalExchangeLedger(
     @Synchronized fun observeBatch(bars:List<Bar>,now:Long):List<Fill> {
         require(bars.size==rules.size && bars.map{it.symbol}.toSet()==rules.keys)
         require(bars.all{it.closeMs+1==now}) { "mixed/future market boundary" }
+        return transaction { bars.sortedBy{it.symbol}.flatMap{observe(it,now)} }
+    }
+    /** One atomic test-peer transaction, including funding and both journals. */
+    @Synchronized fun <T> transaction(action:()->T):T {
         val oldPositions=positions.toMap();val oldOrders=orders.toMap();val oldQuotes=quotes.toMap()
         val oldBars=observedBars.toMap();val oldWallet=wallet;val oldNextId=nextId;val oldSequence=sequence
         val oldTrades=tradeJournal.size;val oldEvents=eventJournal.size
+        val oldFunding=observedFunding.toMap();val oldPayments=fundingJournal.size
         try {
-            return bars.sortedBy{it.symbol}.flatMap{observe(it,now)}
+            return action()
         } catch(e:Exception) {
             positions.clear();positions.putAll(oldPositions);orders.clear();orders.putAll(oldOrders)
             quotes.clear();quotes.putAll(oldQuotes);observedBars.clear();observedBars.putAll(oldBars)
             wallet=oldWallet;nextId=oldNextId;sequence=oldSequence
             while(tradeJournal.size>oldTrades)tradeJournal.removeAt(tradeJournal.lastIndex)
             while(eventJournal.size>oldEvents)eventJournal.removeAt(eventJournal.lastIndex)
+            observedFunding.clear();observedFunding.putAll(oldFunding)
+            while(fundingJournal.size>oldPayments)fundingJournal.removeAt(fundingJournal.lastIndex)
             throw e
         }
     }
     /** Ordinary modeled reduce-only market exit; never creates new exposure. */
     @Synchronized fun reduceMarket(symbol:String,side:Side,qty:BigDecimal,client:String,now:Long):Fill {
         require(client.matches(Regex("[A-Za-z0-9_./:-]{1,36}")) && client !in orders && tradeJournal.none { it.clientId==client })
-        val quote=quotes.getValue(symbol);require(now>=quote.observedMs)
+        val quote=quotes.getValue(symbol);require(now>=economicTime(symbol))
         return execute(symbol,side,qty,quote.contract,now,client,true,null)
     }
     private fun execute(s:String,side:Side,q:BigDecimal,p:BigDecimal,t:Long,client:String,reduce:Boolean,a:Algo?):Fill {

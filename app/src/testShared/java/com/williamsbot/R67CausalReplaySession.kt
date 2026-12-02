@@ -9,13 +9,19 @@ internal class R67CausalReplaySession(
     private val peer:R65PendingExchange,
     val startMs:Long,
     private val endExclusiveMs:Long,
-    private val batchAt:(Long)->List<R65CausalExchangeLedger.Bar>
+    private val batchAt:(Long)->List<R65CausalExchangeLedger.Bar>,
+    funding:List<R65CausalExchangeLedger.Funding>
 ) {
+    constructor(peer:R65PendingExchange,startMs:Long,endExclusiveMs:Long,
+                batchAt:(Long)->List<R65CausalExchangeLedger.Bar>):this(peer,startMs,endExclusiveMs,batchAt,emptyList())
     var nowMs=startMs
         private set
     private var nextBoundary=(startMs/300_000L+1)*300_000L
     private var observedSeq=0L
     private var sent=0
+    private val settlements=funding.filter{it.timeMs>=startMs && it.timeMs<endExclusiveMs}
+        .groupBy{it.timeMs}.toSortedMap().entries.toList()
+    private var nextSettlement=0
     private val frames=mutableListOf<Map<String,Any>>()
     init { require(startMs>0 && startMs<endExclusiveMs) }
 
@@ -25,7 +31,18 @@ internal class R67CausalReplaySession(
      */
     @Synchronized fun advanceTo(targetMs:Long) {
         require(targetMs>=nowMs && targetMs<endExclusiveMs) { "R67_REPLAY_CLOCK_RANGE" }
-        while(nextBoundary<=targetMs) {
+        while(true) {
+            val settlement=settlements.getOrNull(nextSettlement)
+            if(settlement!=null && settlement.key<=minOf(nextBoundary,targetMs)) {
+                val atBoundary=settlement.key==nextBoundary
+                val batch=if(atBoundary)peer.advanceWithFunding(batchAt(nextBoundary),settlement.value,settlement.key,observedSeq)
+                    else peer.settleFunding(settlement.value,settlement.key,observedSeq)
+                frames.addAll(batch.frames);observedSeq=batch.lastSequence
+                nowMs=settlement.key;nextSettlement++
+                if(atBoundary)nextBoundary+=300_000L
+                continue
+            }
+            if(nextBoundary>targetMs)break
             peer.advance(batchAt(nextBoundary),nextBoundary)
             nowMs=nextBoundary
             nextBoundary+=300_000L

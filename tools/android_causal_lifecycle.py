@@ -17,6 +17,20 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "com.williamsbot.debug"
 TAPE_SHA = "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e"
+FINANCIAL_INPUTS = {
+    "original-mark1m-15-symbols.json": "93abdf6006b7c1e2c8d1418f854df6da0c210fea08114e1e5a73c38435589451",
+    "original-funding-15-symbols.json": "f46ddea60bdc3e31fd749ccd15e132b0be924e5815dd28865b29e1a3bae78750",
+}
+
+
+def load_financial_inputs():
+    inputs = {}
+    for name, digest in FINANCIAL_INPUTS.items():
+        raw = gzip.decompress((ROOT / "research/r68" / (name + ".gz")).read_bytes())
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError(f"Original financial input digest mismatch: {name}")
+        inputs[name] = raw
+    return inputs
 
 
 def adb(*args, data=None, timeout=60, check=True):
@@ -83,6 +97,7 @@ def main():
     if shell("getprop", "ro.hardware").stdout.strip() not in (b"ranchu", b"goldfish"):
         raise RuntimeError("Unexpected emulator hardware")
     raw, tape = load_tape()
+    financial_inputs = load_financial_inputs()
     if not 60 <= args.observation_seconds <= 1800 or any(x < 0 for x in args.offset_minutes):
         raise ValueError("Invalid bounded observation window")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -114,7 +129,7 @@ def main():
                     shell("pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
                     shell("run-as", PACKAGE, "mkdir", "-p", "files")
                     for name, data in [("r63-original-history.json", history),
-                                       ("r65-synchronized-tape-24h.json", raw)]:
+                                       ("r65-synchronized-tape-24h.json", raw), *financial_inputs.items()]:
                         shell("run-as", PACKAGE, "sh", "-c", f"'cat > files/{name}'", data=data)
                     command = ["shell", "am", "instrument", "-w", "-e", "r67_mode", "causal_lifecycle_probe",
                                "-e", "case_id", case, "-e", "start_ms", str(start),
