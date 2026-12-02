@@ -8,7 +8,8 @@ internal fun futuresAccountWithConfiguration(account: JSONObject, configuration:
     if (account.has("canTrade")) {
         if (account.opt("canTrade") !is Boolean)
             throw IOException("FUTURES_ACCOUNT_PERMISSION_INVALID")
-        return JSONObject(account.toString()).put("account_permission_source", "/fapi/v3/account")
+        if (configuration == null)
+            return JSONObject(account.toString()).put("account_permission_source", "/fapi/v3/account")
     }
     val config = configuration
         ?: throw IOException("FUTURES_ACCOUNT_CONFIGURATION_PERMISSION_UNAVAILABLE")
@@ -24,5 +25,5 @@ internal fun futuresAccountWithConfiguration(account: JSONObject, configuration:
             throw IOException("FUTURES_ACCOUNT_CONFIGURATION_CONFLICT:$field")
         result.put(field, value)
     }
-    return result.put("account_permission_source", "/fapi/v1/accountConfig")
+    return result.put("account_permission_source", if (account.has("canTrade")) "/fapi/v3/account" else "/fapi/v1/accountConfig")
 }

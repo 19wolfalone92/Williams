@@ -28,6 +28,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   # Each commit validates its exact source tree; never cancel a different commit's APK build.
@@ -51,6 +52,21 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
+      - name: Archive exact source tree and R62 patch
+        run: |
+          set -euo pipefail
+          mkdir -p r62-source-evidence
+          git archive --format=zip --prefix=Williams-R62/ HEAD > r62-source-evidence/Williams-R62-source.zip
+          git rev-parse HEAD HEAD^{tree} > r62-source-evidence/source-identities.txt
+          git fetch --no-tags --depth=1 origin 0531832eafd5c8ba17c32eb2ef72ffc77c9c9a66
+          git diff --binary 0531832eafd5c8ba17c32eb2ef72ffc77c9c9a66 HEAD > r62-source-evidence/R62.patch
+      - name: Upload source evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: williams-r62-source-${{ github.run_number }}
+          path: r62-source-evidence/
+          retention-days: 7
+          if-no-files-found: error
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
@@ -196,19 +212,53 @@ jobs:
           path: app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Build summary
+        run: |
+          {
+            echo '## Android debug build complete'
+            echo ''
+            echo 'Version metadata is read from VERSION and verified from the APK manifest.'
+            echo ''
+            echo '### Artifacts'
+            echo '- Installable debug APK: `app-debug.apk` (signed and certificate-pinned)'
+            echo '- History instrumentation APK: `app-debug-androidTest.apk`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-release-apk:
+    name: Optional unsigned release APK
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "${ANDROID_PLATFORM}" "${ANDROID_BUILD_TOOLS}"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          validate-wrappers: false
       - name: Build release APK
         run: gradle --no-daemon :app:assembleRelease --stacktrace
-      - name: Verify APK files
+      - name: Verify release APK file
+        run: test -s app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Inspect release APK metadata
         run: |
           set -euo pipefail
-          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
-          RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
-          test -f "$DEBUG_APK"
-          test -f "$RELEASE_APK"
-      - name: Inspect APK metadata
-        run: |
-          set -euo pipefail
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging app/build/outputs/apk/debug/app-debug.apk | grep -E "package:|sdkVersion:|targetSdkVersion:"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging app/build/outputs/apk/release/app-release-unsigned.apk | grep -E "package:|sdkVersion:|targetSdkVersion:"
       - name: Generate unsigned release APK SHA-256 checksum
         run: sha256sum app/build/outputs/apk/release/app-release-unsigned.apk > app/build/outputs/apk/release/app-release-unsigned.apk.sha256
@@ -221,23 +271,19 @@ jobs:
             app/build/outputs/apk/release/app-release-unsigned.apk.sha256
           if-no-files-found: error
           retention-days: 14
-      - name: Build summary
+      - name: Release build summary
+        if: always()
         run: |
           {
-            echo '## Android build complete'
-            echo ''
-            echo "Version code: ${{ github.run_number }}"
-            echo ''
-            echo '### APKs'
-            echo '- Installable debug APK: `app-debug.apk`'
-            echo '- Release APK: `app-release-unsigned.apk`'
+            echo '## Optional unsigned release APK'
+            echo 'This job does not gate the installable debug APK or API 33-36 emulator smoke tests.'
           } >> "$GITHUB_STEP_SUMMARY"
 
   emulator-smoke:
     name: APK UI and lifecycle (API ${{ matrix.api }})
     needs: build-apk
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -296,6 +342,82 @@ jobs:
           adb install -r -t smoke-test-apk/app-debug-androidTest.apk
           adb shell am instrument -w com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/history-sqlite.txt
           grep -qx HISTORY_SQLITE_PASS <(tr -d '\r' < build/emulator-smoke/history-sqlite.txt)
+      - name: Actual Android process termination and SQLite outbox recovery
+        if: matrix.api == 35
+        timeout-minutes: 8
+        run: python3 tools/android_outbox_crash_qualification.py --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r58-outbox
+      - name: NativeEngine signed deterministic reconciliation through Execution Door
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb shell am force-stop com.williamsbot.debug
+          adb shell pm clear com.williamsbot.debug
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          adb shell am instrument -w -e r61_mode native_reconciliation com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r61-reconciliation.log
+          adb shell run-as com.williamsbot.debug cat files/r61-reconciliation.json > build/emulator-smoke/r61-reconciliation.json
+          grep -qx 'R61_NATIVE_RECONCILIATION_PASS 15' <(tr -d '\r' < build/emulator-smoke/r61-reconciliation.log)
+      - name: NativeEngine signed writer recovery and manual exit (bounded)
+        timeout-minutes: 8
+        run: python3 -m tools.android_writer_qualification --api ${{ matrix.api }} --output build/emulator-smoke --version "$(cat VERSION)-debug"
+      - name: Actual foreground runtime and isolated TLS WebSocket qualification
+        if: matrix.api == 35
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          python3 tools/r63_runtime_history.py build/emulator-smoke/r63-input --h6-extension research/r64/h6-extension
+          adb shell am force-stop com.williamsbot.debug
+          adb shell pm clear com.williamsbot.debug
+          adb shell pm grant com.williamsbot.debug android.permission.POST_NOTIFICATIONS
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          adb shell run-as com.williamsbot.debug mkdir -p files
+          adb shell run-as com.williamsbot.debug sh -c "'cat > files/r63-original-history.json'" < build/emulator-smoke/r63-input/r63-original-history.json
+          set +e
+          timeout 300 adb shell am instrument -w -e r63_mode runtime com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r63-runtime.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          adb shell run-as com.williamsbot.debug cat files/r63-runtime.json > build/emulator-smoke/r63-runtime.json
+          adb shell run-as com.williamsbot.debug cat files/r63-services-active.txt > build/emulator-smoke/r63-services-active.txt || true
+          adb shell dumpsys activity services com.williamsbot.debug > build/emulator-smoke/r63-services-after.txt
+          adb logcat -d -t 2000 > build/emulator-smoke/r63-logcat.txt || true
+          test "$rc" = 0
+          grep -qx R63_RUNTIME_NETWORK_OBSERVED <(tr -d '\r' < build/emulator-smoke/r63-runtime.log)
+      - name: R65 autonomous pending-order ACK and terminal cancellation (isolated; no fills)
+        if: matrix.api == 35 && !cancelled()
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          python3 tools/r65_causal_replay.py research/r65/replay-observations.json | tee build/emulator-smoke/r65-fixture-verification.txt
+          python3 tools/r63_runtime_history.py build/emulator-smoke/r65-input --h6-extension research/r64/h6-extension
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          failures=0
+          for case in R44-079 R44-119; do
+            adb shell am force-stop com.williamsbot.debug
+            adb shell pm clear com.williamsbot.debug
+            adb shell pm grant com.williamsbot.debug android.permission.POST_NOTIFICATIONS
+            adb shell run-as com.williamsbot.debug mkdir -p files
+            adb shell run-as com.williamsbot.debug sh -c "'cat > files/r63-original-history.json'" < build/emulator-smoke/r65-input/r63-original-history.json
+            adb shell run-as com.williamsbot.debug sh -c "'cat > files/r65-replay-observations.json'" < research/r65/replay-observations.json
+            set +e
+            timeout 240 adb shell am instrument -w -e r65_mode admission_observation -e case_id "$case" com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee "build/emulator-smoke/r65-$case.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            adb shell run-as com.williamsbot.debug cat "files/r65-$case.json" > "build/emulator-smoke/r65-$case.json" || failures=1
+            test "$rc" = 0 && grep -qx "R65_PENDING_ACK_CANCEL_OBSERVED $case" <(tr -d '\r' < "build/emulator-smoke/r65-$case.log") || failures=1
+          done
+          test "$failures" = 0
+      - name: Original historical NativeEngine scanner integration (sharded)
+        if: always() && !cancelled()
+        timeout-minutes: 30
+        run: python3 tools/android_native_integration.py --api ${{ matrix.api }} --head "$GITHUB_SHA" --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r60-native
       - name: Upload UI assertions, screenshots and crash evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -305,5 +427,110 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Stop disposable emulator
+        if: always()
+        run: adb emu kill || true
+
+  causal-long-source-diagnostic:
+    name: Exact BTCUSDT October source comparison (diagnostic only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Preserve exact original archive and field-by-field conflict
+        run: python3 tools/r71_long_source_diagnostic.py --output build/r71-long-source --download-public
+      - name: Upload source diagnostic, not source acceptance
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: williams-r71-long-source-${{ github.run_number }}
+          path: build/r71-long-source/
+          if-no-files-found: error
+          retention-days: 30
+
+  causal-lifecycle:
+    name: Causal Android lifecycle (${{ matrix.case_id }})
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 260
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case_id: R44-125
+            observation_seconds: 11400
+          - case_id: R44-053
+            observation_seconds: 7200
+    env:
+      WILLIAMS_DISPOSABLE_EMULATOR: 'true'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-${{ github.run_number }}
+          path: causal-apk
+      - uses: actions/download-artifact@v8
+        with:
+          name: williams-history-instrumentation-${{ github.run_number }}
+          path: causal-test-apk
+      - name: Verify extended original source before emulator provisioning
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          mkdir -p build/causal-lifecycle/input data/original
+          for symbol in BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT DOGEUSDT ADAUSDT LINKUSDT AVAXUSDT LTCUSDT SUIUSDT NEARUSDT DOTUSDT TRXUSDT BCHUSDT; do
+            target="data/original/portfolio-archives-${symbol}"
+            mkdir -p "$target"
+            gh run download 45633468011 --repo "$GITHUB_REPOSITORY" --name "portfolio-archives-${symbol}" --dir "$target"
+          done
+          # Preserve the exact downloaded original, even if an overlap fails.
+          status=0
+          python3 tools/r70_extended_fixture.py --data-root data --output build/causal-lifecycle/input --case ${{ matrix.case_id }} --download-public || status=$?
+          if [ -d data/r70-public ]; then cp -a data/r70-public build/causal-lifecycle/; fi
+          exit "$status"
+      - name: Enable disposable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: android-actions/setup-android@v4
+      - name: Start isolated API 35 emulator
+        run: |
+          set -euo pipefail
+          sdkmanager "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force --name williams-causal --package "system-images;android-35;google_apis;x86_64" --device pixel
+          mkdir -p build/causal-lifecycle
+          "$ANDROID_HOME/emulator/emulator" -avd williams-causal -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > build/causal-lifecycle/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          booted=false
+          for attempt in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then booted=true; break; fi
+            sleep 2
+          done
+          test "$booted" = true
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell wm dismiss-keyguard
+      - name: Real causal runtime, immutable tape, historical Android UTC, no injected signal
+        timeout-minutes: 205
+        run: |
+          set -euo pipefail
+          # Prior R44-079/119 evidence is retained. The strict lifecycle assertion remains mandatory.
+          python3 tools/android_causal_lifecycle.py --apk causal-apk/app-debug.apk --test-apk causal-test-apk/app-debug-androidTest.apk --extended-input build/causal-lifecycle/input --output build/causal-lifecycle/evidence --offset-minutes 0 --case-ids ${{ matrix.case_id }} --observation-seconds ${{ matrix.observation_seconds }}
+      - name: Preserve all causal evidence including failed assertions
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: williams-causal-lifecycle-${{ matrix.case_id }}-${{ github.run_number }}
+          path: build/causal-lifecycle/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Stop disposable causal emulator
         if: always()
         run: adb emu kill || true

@@ -4,12 +4,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 import java.io.IOException
+import java.math.BigDecimal
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 
 
 private const val INITIAL_STOP_TRIGGER_REJECTED = "INITIAL_STOP_TRIGGER_REJECTED"
+private const val INITIAL_STOP_DEFINITIVE_REJECTION_LIMIT = 2
 private val ENTRY_ORDER_ACTIVE_STATUSES = setOf(
     "NEW", "PENDING", "WORKING", "PARTIALLY_FILLED", "SUBMISSION_UNKNOWN",
     "ACCEPTED", "TRIGGERING", "TRIGGERED", "CANCEL_SUBMISSION_UNKNOWN"
@@ -24,6 +26,47 @@ internal fun hasUnresolvedTriggeringEntry(rows:JSONArray):Boolean =
             exchangeOrderStatus(it) in setOf("TRIGGERING","TRIGGERED") &&
             campaignLifecycleStatus(it)!="OPEN_PROTECTED"
     }
+/**
+ * A terminal cancellation is not a proof of zero executions. Conditional
+ * parents may already have spawned a matching-engine child; standard orders
+ * must report an explicit zero cumulative execution. Missing/malformed
+ * evidence remains unresolved and is never converted to an empty campaign.
+ * The caller obtains the parent from an exact signed GET; an optional child
+ * comes only from the existing signed order-id attribution in reconcile().
+ */
+internal fun futuresTerminalEntryProvenUnfilled(
+    intent: JSONObject, order: JSONObject, child: JSONObject? = null
+): Boolean {
+    val terminalNoFill = ENTRY_ORDER_TERMINAL_STATUSES - setOf("FILLED", "FINISHED")
+    val status = order.optString("status").ifBlank { order.optString("algoStatus") }.uppercase(Locale.US)
+    if (status !in terminalNoFill) return false
+    if (campaignLifecycleStatus(intent) == "FILL_CONFIRMATION_PENDING" ||
+        intent.optString("cancel_prior_order_status").uppercase(Locale.US) == "PARTIALLY_FILLED" ||
+        listOf("executed_qty", "actual_entry_executed_qty", "confirmed_position_qty").any {
+            intent.has(it) && intent.optString(it).toBigDecimalOrNull()?.signum() != 0
+        }) return false
+    fun zeroExecuted(row: JSONObject, required: Boolean): Boolean {
+        val fields = listOf("executedQty", "cumQty", "cumBase", "filledQty").filter { row.has(it) }
+        return (!required || fields.isNotEmpty()) &&
+            fields.all { row.optString(it).toBigDecimalOrNull()?.signum() == 0 }
+    }
+    return when (intent.optString("kind")) {
+        "LIMIT", "MARKET" -> zeroExecuted(order, true)
+        "STOP", "TAKE_PROFIT" -> {
+            if (!order.has("actualOrderId") || order.isNull("actualOrderId") ||
+                !zeroExecuted(order, false)) return false
+            val actualId = order.optString("actualOrderId")
+            if (actualId in setOf("", "0")) {
+                intent.optString("actual_entry_order_id") in setOf("", "0") &&
+                    intent.optString("conditional_actual_order_id") in setOf("", "0")
+            } else child != null && actualId.toLongOrNull()?.let { it > 0L } == true &&
+                child.optString("orderId") == actualId &&
+                child.optString("status").uppercase(Locale.US) in terminalNoFill &&
+                zeroExecuted(child, true)
+        }
+        else -> false
+    }
+}
 private val ACTIVE_CAMPAIGN_STATUSES = setOf(
     "ENTRY_PENDING", "FILL_CONFIRMATION_PENDING", "POSITION_OPEN", "OPEN_PROTECTED", "EXIT_PENDING"
 )
@@ -439,21 +482,93 @@ internal fun verifiedProtectedRiskCapManagement(
     return true
 }
 
-/** Sum each admitted entry exactly once while its primary campaign remains active. */
-internal fun futuresCampaignRiskComponents(owner:JSONObject,all:JSONArray):List<Double> {
+/** Each unresolved or filled tranche retains its own original liability. */
+internal fun futuresCampaignRiskRows(owner:JSONObject,all:JSONArray):List<JSONObject> {
     if(!isEntryCampaignReserved(owner)) return emptyList()
-    val components=mutableListOf(conservativeRiskReservation(owner.optDouble("risk_pct",Double.NaN),.006))
+    val components=mutableListOf(owner)
     for(i in 0 until all.length()) {
         val child=all.optJSONObject(i) ?: error("Malformed Futures risk journal")
         if(child.optString("intent_role")!="ADD_ON" || child.optString("entry_client_id")!=owner.optString("client_id")) continue
         val status=exchangeOrderStatus(child)
         val executed=child.optString("executed_qty","0").toBigDecimalOrNull() ?: error("Malformed child fill reservation")
         if(status !in ENTRY_ORDER_TERMINAL_STATUSES || executed.signum()>0 || status=="FILLED")
-            components+=conservativeRiskReservation(child.optDouble("risk_pct",Double.NaN),.006)
+            components+=child
     }
     return components
 }
+// Legacy percentage view retained for diagnostics, not new-risk admission.
+internal fun futuresCampaignRiskComponents(owner:JSONObject,all:JSONArray):List<Double> =
+    futuresCampaignRiskRows(owner,all).map { conservativeRiskReservation(it.optDouble("risk_pct",Double.NaN),.006) }
 internal fun futuresCampaignReservedRisk(owner:JSONObject,all:JSONArray):Double=futuresCampaignRiskComponents(owner,all).sum()
+
+/** The original monetary budget is authoritative. Never rebase an old
+ * percentage on today's equity. Pre-upgrade journals without an equity
+ * basis can recover the conservative full planned loss from exact persisted
+ * quantity/entry/initial stop, without releasing any residual fill liability.
+ * Missing/corrupt evidence is UNKNOWN, not zero.
+ */
+internal fun futuresQuoteRiskDecimal(row:JSONObject):BigDecimal? {
+    // Decimal strings preserve exchange/persisted money exactly. Older
+    // JSON numeric values retain only the precision originally stored.
+    fun positive(key:String):BigDecimal? =
+        row.optString(key,"").toBigDecimalOrNull()?.takeIf { it.signum()>0 && it.precision()<=128 && it.scale() in -128..128 }
+    if(row.has("risk_quote_usdt")) return positive("risk_quote_usdt")
+    val budget=positive("risk_budget_usdt")
+    if(row.has("risk_budget_usdt") && budget==null) return null
+    if(row.has("risk_reservation_adjusted_at_ms")) {
+        // Old builds did not persist the adjustment's monetary basis.
+        // Keep at least the original budget and observed actual loss.
+        val measured=positive("actual_all_in_stop_loss_usdt") ?: return null
+        return maxOf(budget ?: BigDecimal.ZERO,measured)
+    }
+    if(budget!=null) return budget
+    val historic=positive("risk_equity_snapshot_usdt")
+    val pct=positive("risk_pct")
+    if(historic!=null && pct!=null) return historic*pct
+    val q=positive("quantity")
+    val p=positive("entry_price")
+    val s=positive("initial_protective_stop")
+    if(q!=null && p!=null && s!=null && pct!=null && pct<=FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal())
+        return q*((p-s).abs()+p*BigDecimal("0.0035"))
+    // An exchange-confirmed orphan can establish its actual monetary loss,
+    // but no pending/ambiguous order is released on that basis.
+    if(campaignLifecycleStatus(row)=="OPEN_PROTECTED" && exchangeOrderStatus(row)=="FILLED" &&
+        row.optString("protection_status")=="PROTECTED")
+        return positive("actual_all_in_stop_loss_usdt")
+    return null
+}
+// Compatibility projection for existing UI/percentage diagnostics only.
+// The money cap itself never converts decimal reservations to binary64.
+internal fun futuresQuoteRiskUsdt(row:JSONObject):Double =
+    futuresQuoteRiskDecimal(row)?.toDouble() ?: Double.NaN
+
+internal fun futuresCampaignQuoteRiskComponents(owner:JSONObject,all:JSONArray,equity:Double):List<Double> =
+    futuresCampaignRiskRows(owner,all).map { futuresQuoteRiskUsdt(it)/equity }
+
+internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equity:Double):String? =
+    if(!equity.isFinite()) "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
+    else futuresQuoteRiskTransportBlocker(all,clientId,equity.toBigDecimal())
+
+internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equity:BigDecimal):String? {
+    if(equity.signum()<=0 || equity.precision()>128 || equity.scale() !in -128..128 ||
+        clientId.isBlank()) return "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
+    val active=(0 until all.length()).flatMap { i ->
+        val row=all.optJSONObject(i) ?: return "QUOTE_RISK_LEDGER_JOURNAL_UNKNOWN"
+        if(row.optString("intent_role","ENTRY")=="ENTRY") futuresCampaignRiskRows(row,all) else emptyList()
+    }
+    val candidates=active.filter { it.optString("client_id")==clientId }
+    if(candidates.size!=1) return "QUOTE_RISK_LEDGER_RESERVATION_IDENTITY"
+    // Compare monetary obligations directly, not a sum of rounded ratios.
+    val cap=equity
+    val money=active.map { futuresQuoteRiskDecimal(it) ?: return "QUOTE_RISK_LEDGER_RESERVATION_UNKNOWN" }
+    val entryCap=cap.multiply(FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal())
+    val portfolioCap=cap.multiply(FUTURES_MAX_PORTFOLIO_RISK_PCT.toBigDecimal())
+    val tolerance="0.00000001".toBigDecimal()
+    if(money.any { it>entryCap+tolerance }) return "QUOTE_RISK_LEDGER_ENTRY_CAP"
+    if(money.fold(java.math.BigDecimal.ZERO) { sum,amount -> sum+amount }>portfolioCap+tolerance)
+        return "QUOTE_RISK_LEDGER_PORTFOLIO_CAP"
+    return null
+}
 
 internal fun assessActualFuturesCampaignRisk(direction:String,quantity:Double,entry:Double,stop:Double,
     equity:Double,reserved:Double):FuturesActualPositionRiskCheck {
@@ -500,15 +615,58 @@ internal fun exchangeOrderStatus(intent: JSONObject): String {
  * into a flat/terminal campaign.
  */
 internal fun isDefinitiveBinanceOrderNotFound(failure: Throwable): Boolean {
-    val text = generateSequence(failure) { it.cause }
-        .mapNotNull { it.message }
-        .joinToString(" ")
-    val notFound2013 = Regex("""\"code\"\s*:\s*-2013""").containsMatchIn(text)
-    val unknown2011 = Regex("""\"code\"\s*:\s*-2011""").containsMatchIn(text) &&
-        listOf("unknown order", "order does not exist", "order not found")
-            .any { text.contains(it, ignoreCase = true) }
-    return notFound2013 || unknown2011
+    // A message containing an exchange code is not an authenticated order
+    // response. In particular 429/503 and generic transport errors can never
+    // establish absence, even when their body contains a stale -2013.
+    val response = failure as? FuturesHttpException ?: return false
+    if (response.statusCode !in setOf(400, 404) ||
+        response.requestPath !in setOf("/fapi/v1/order", "/fapi/v1/algoOrder")) return false
+    return response.exchangeCode == -2013 ||
+        (response.exchangeCode == -2011 && listOf("unknown order", "order does not exist", "order not found")
+            .any { response.message.orEmpty().contains(it, ignoreCase = true) })
 }
+
+private const val ENTRY_PREPARED = "PREPARED_NO_DISPATCH_V1"
+private const val ENTRY_ARMED = "DISPATCH_ARMED_V1"
+private const val ENTRY_RECOVERED = "NEVER_DISPATCHED_RECOVERED_V1"
+private const val ENTRY_RECOVERY_PROOF = "DURABLE_PREPARE_AND_SIGNED_FLAT_ABSENCE_V1"
+
+/** Only new ordinary initial TC2 intents have this proof. Legacy rows,
+ * additions, reversals, armed requests, malformed/contradictory evidence
+ * cannot be released by a negative query or a flat snapshot. */
+internal fun futuresEntryNeverDispatched(intent: JSONObject, recovered: Boolean = false): Boolean {
+    if (intent.optString("entry_dispatch_phase") != (if (recovered) ENTRY_RECOVERED else ENTRY_PREPARED) ||
+        intent.optLong("entry_dispatch_prepared_at_ms") <= 0L ||
+        intent.has("entry_dispatch_armed_at_ms") ||
+        intent.optString("intent_role") != "ENTRY" ||
+        intent.optString("strategy_profile") != williamsTc2Profile ||
+        !intent.optBoolean("strategy_ownership_verified", false) ||
+        intent.optString("client_id").isBlank() ||
+        intent.optString("protection_status") != "NOT_SUBMITTED" ||
+        (intent.has("entry_submission_attempted") && intent.opt("entry_submission_attempted") != false) ||
+        listOf("entry_client_id", "reentry_owner_id", "reversal_owner_id", "exchange_order_id",
+            "actual_entry_order_id", "conditional_parent_status", "conditional_actual_order_id",
+            "protection_client_id", "previous_protection_client_id").any { intent.optString(it).isNotBlank() } ||
+        listOf("submitted_at_ms", "fill_observed_at_ms", "position_open_observed_at_ms",
+            "cancel_attempt_at_ms", "cancel_reconciled_at_ms", "entry_order_observed_at_ms",
+            "actual_entry_observed_at_ms").any { intent.has(it) } ||
+        listOf("executed_qty", "actual_entry_executed_qty", "confirmed_position_qty").any {
+            intent.has(it) && intent.optString(it).toBigDecimalOrNull()?.signum() != 0
+        }) return false
+    return if (recovered) campaignLifecycleStatus(intent) == "CLOSED_OR_STOPPED" &&
+        exchangeOrderStatus(intent) == "NOT_FOUND" &&
+        intent.optString("entry_dispatch_recovery_proof") == ENTRY_RECOVERY_PROOF &&
+        intent.optLong("entry_dispatch_recovered_at_ms") >= intent.optLong("entry_dispatch_prepared_at_ms")
+    else campaignLifecycleStatus(intent) == "ENTRY_PENDING" &&
+        exchangeOrderStatus(intent) == "SUBMISSION_UNKNOWN"
+}
+
+private fun signedOrderBookHasNoSymbol(rows: JSONArray, symbol: String, idKey: String): Boolean =
+    (0 until rows.length()).all { index ->
+        val row = rows.optJSONObject(index) ?: return@all false
+        row.optString("symbol").isNotBlank() && row.optString(idKey).isNotBlank() &&
+            !row.optString("symbol").equals(symbol, true)
+    }
 
 internal fun latestEntryIntentIndex(intents: JSONArray, symbol: String): Int? {
     var latest: Int? = null
@@ -629,6 +787,44 @@ internal fun futuresContractRuleBlocker(
         }
     }
     return null
+}
+
+/** Fresh Demo price grid after a definite precision rejection. Null trigger means
+ * no nearest protective grid point exists without widening the original risk.
+ * Invalid or incomplete exchange evidence throws; it is NOT proof of impossibility. */
+internal data class FuturesPrecisionRecoveryPlan(
+    val trigger: String?, val minPrice: String, val maxPrice: String, val tickSize: String
+)
+
+internal fun futuresPrecisionRecoveryPlan(
+    exchangeInfo: JSONObject, symbol: String, direction: String, originalStop: String, markPrice: String
+): FuturesPrecisionRecoveryPlan {
+    require(direction == "LONG" || direction == "SHORT")
+    val symbols = exchangeInfo.getJSONArray("symbols")
+    val row = (0 until symbols.length()).map { symbols.getJSONObject(it) }
+        .single { it.getString("symbol") == symbol }
+    require(row.getString("status") == "TRADING") { "$symbol not TRADING" }
+    val filters = row.getJSONArray("filters")
+    val price = (0 until filters.length()).map { filters.getJSONObject(it) }
+        .single { it.getString("filterType") == "PRICE_FILTER" }
+    val min = price.getString("minPrice").toBigDecimal()
+    val max = price.getString("maxPrice").toBigDecimal()
+    val tick = price.getString("tickSize").toBigDecimal()
+    val raw = originalStop.toBigDecimal()
+    val mark = markPrice.toBigDecimal()
+    require(min.signum() >= 0 && max.signum() >= 0 && tick.signum() >= 0 &&
+        (max.signum() == 0 || max >= min) && raw.signum() > 0 && mark.signum() > 0)
+    // PRICE_FILTER grid is anchored at minPrice; pricePrecision is NOT tickSize.
+    val candidate = if (tick.signum() == 0) raw else min.add(
+        raw.subtract(min).divide(tick, 0, if (direction == "LONG")
+            java.math.RoundingMode.CEILING else java.math.RoundingMode.FLOOR).multiply(tick))
+    val allowed = candidate.signum() > 0 && (min.signum() == 0 || candidate >= min) &&
+        (max.signum() == 0 || candidate <= max) &&
+        (if (direction == "LONG") candidate >= raw && candidate < mark
+         else candidate <= raw && candidate > mark)
+    fun plain(x: java.math.BigDecimal) = x.stripTrailingZeros().toPlainString()
+    return FuturesPrecisionRecoveryPlan(if (allowed) plain(candidate) else null,
+        plain(min), plain(max), plain(tick))
 }
 
 internal fun hasValidStructuralStop(direction: String, entryPrice: String, stopPrice: String): Boolean {
@@ -853,6 +1049,10 @@ internal class NativeFuturesCampaignCoordinator(
     var m15EntryVerifier:((EntryPlan)->Unit)? = null
     var requireBookH1ProofForAutomatedEntries:Boolean = false
     var bookH1EntryVerifier:((EntryPlan)->Unit)? = null
+    // Production StandaloneRuntime requires a fresh, identity-bound TC2
+    // receipt. Legacy isolated tests may use the older Unit verifier.
+    var requireTc2SourceReceipt:Boolean = false
+    var tc2SourceReceiptVerifier:((EntryPlan)->Tc2H1SourceReceipt)? = null
     var bookNtdExitVerifier:((JSONObject,String)->Unit)? = null
     var bookCourseTrimVerifier:((JSONObject,String)->Unit)? = null
     var bookCourseExitVerifier:((JSONObject,String)->Unit)? = null
@@ -935,11 +1135,16 @@ internal class NativeFuturesCampaignCoordinator(
     @Volatile private var externalStopManagementSymbolsJson = "[]"
     @Volatile private var externalStopManagementVerifiedAtMs = 0L
 
+    // Financial read-modify-write operations must serialize against reconciliation.
+    // Read-only snapshots and the short admission fence remain independent.
+    private val mutationLock = Any()
     private val lock = Any()
+    private var reconciliationFenceRevision = 0L
+    private var reconciliationFenceReason = "startup_reconciliation_required"
     @Volatile private var observationSink: ((JSONArray) -> Unit)? = null
     @Volatile private var entryPassportAuditSink:((JSONObject)->Long)?=null
 
-    fun setEntryPassportAuditSink(sink:(JSONObject)->Long)=synchronized(lock) {
+    fun setEntryPassportAuditSink(sink:(JSONObject)->Long)=synchronized(mutationLock) {
         check(state==State.UNINITIALIZED) { "Entry audit must be bound before reconciliation" }
         entryPassportAuditSink=sink
     }
@@ -951,15 +1156,15 @@ internal class NativeFuturesCampaignCoordinator(
     }
 
     @Volatile private var editionSelectionProvider:(()->String)?=null
-    fun setEditionSelectionProvider(provider:()->String)=synchronized(lock) {
+    fun setEditionSelectionProvider(provider:()->String)=synchronized(mutationLock) {
         check(state==State.UNINITIALIZED) { "Edition selection must be bound before reconciliation" }
         editionSelectionProvider=provider
     }
     @Volatile private var entryTimePolicyProvider:()->WilliamsEntryTimePolicy={ WilliamsEntryTimePolicy() }
-    fun setEntryTimePolicyProvider(provider:()->WilliamsEntryTimePolicy)=synchronized(lock) {
+    fun setEntryTimePolicyProvider(provider:()->WilliamsEntryTimePolicy)=synchronized(mutationLock) {
         check(state==State.UNINITIALIZED);entryTimePolicyProvider=provider
     }
-    fun configureWhenFlat(save:()->Unit)=synchronized(lock) {
+    fun configureWhenFlat(save:()->Unit)=synchronized(mutationLock) {
         check(state==State.READY && reservedFuturesPositionSymbols(emptyList(),intents()).isEmpty()) {
             "Смена книги доступна после сверки Binance, без позиций и ожидающих входов"
         }
@@ -980,7 +1185,7 @@ internal class NativeFuturesCampaignCoordinator(
      */
     fun setStructuralStopRecoveryProvider(
         provider: (String, String, Double, Double, Double) -> RecoveredStructuralStop?
-    ) = synchronized(lock) {
+    ) = synchronized(mutationLock) {
         check(state == State.UNINITIALIZED) {
             "Structural-stop recovery provider must be configured before reconciliation"
         }
@@ -993,7 +1198,7 @@ internal class NativeFuturesCampaignCoordinator(
     )
     private val activeStatuses = ENTRY_ORDER_ACTIVE_STATUSES
 
-    fun accountSnapshot(): JSONObject = adapterFactory().account()
+    fun accountSnapshot(requireCollateralMode: Boolean = false): JSONObject = adapterFactory().account(requireCollateralMode)
     fun positionsSnapshot(): JSONArray = adapterFactory().positions()
 
     /**
@@ -1002,7 +1207,7 @@ internal class NativeFuturesCampaignCoordinator(
      * NO normal/conditional pending orders. A failed GET is UNKNOWN, never
      * permission to shut down the only live STOP reconciliation worker.
      */
-    fun signedFlatForMonitoringShutdown(): Boolean = synchronized(lock) {
+    fun signedFlatForMonitoringShutdown(): Boolean = synchronized(mutationLock) {
         val adapter=adapterFactory()
         adapter.requireOneWayMode()
         val before=adapter.positions()
@@ -1054,7 +1259,7 @@ internal class NativeFuturesCampaignCoordinator(
     /** Called ONLY under the shared account-wide reconciliation Execution Door. */
     fun handoffManualPriceProtectedStop(
         symbol:String, accountFingerprint:String
-    ):JSONObject = synchronized(lock) {
+    ):JSONObject = synchronized(mutationLock) {
         require(symbol in allowedSymbols && accountFingerprint.isNotBlank()) {
             "Manual STOP handoff account identity or symbol is not approved"
         }
@@ -1077,6 +1282,11 @@ internal class NativeFuturesCampaignCoordinator(
     }
     fun userTrades(symbol: String, startTime: Long, endTime: Long, limit: Int = 1000): JSONArray =
         adapterFactory().userTrades(symbol, startTime, endTime, limit)
+    fun completeUserTrades(symbol: String, startTime: Long, endTime: Long): JSONArray =
+        adapterFactory().completeUserTrades(symbol, startTime, endTime)
+
+    fun markPriceAtUtcDayStart(symbol: String, utcDayStartMs: Long): java.math.BigDecimal =
+        adapterFactory().markPriceAtUtcDayStart(symbol, utcDayStartMs)
     // intents() already parses a NEW JSONArray from the durable SQLite bytes.
     // Re-serializing that fresh object and parsing it a second time used to
     // allocate another full historical campaign ledger on every diagnostics /
@@ -1086,7 +1296,7 @@ internal class NativeFuturesCampaignCoordinator(
 
     /** Persist the outcome of read-only trade-stat reconstruction; never alters exchange state. */
     fun markTradeJournalStatus(clientId: String, status: String, detail: String? = null): Boolean =
-        synchronized(lock) {
+        synchronized(mutationLock) {
             if (clientId.isBlank() || status.isBlank()) return@synchronized false
             val rows = intents()
             val row = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
@@ -1102,7 +1312,7 @@ internal class NativeFuturesCampaignCoordinator(
             true
         }
 
-    fun recordVerifiedCampaignResult(clientId:String,netPnl:Double,feesKnown:Boolean,fillCount:Int):Boolean=synchronized(lock) {
+    fun recordVerifiedCampaignResult(clientId:String,netPnl:Double,feesKnown:Boolean,fillCount:Int):Boolean=synchronized(mutationLock) {
         if(!netPnl.isFinite() || fillCount<2) return@synchronized false
         val all=intents()
         val owner=(0 until all.length()).mapNotNull { all.optJSONObject(it) }.singleOrNull {
@@ -1160,6 +1370,8 @@ internal class NativeFuturesCampaignCoordinator(
     /** Record failures that happen before reconcile() is entered (for example, a busy or unpersisted Execution Door lease). */
     fun recordReconciliationBlocker(reason: String): JSONObject = synchronized(lock) {
         val safeReason = reason.trim().take(500).ifBlank { "reconciliation_blocked_before_exchange_snapshot" }
+        reconciliationFenceRevision++
+        reconciliationFenceReason = safeReason
         state = State.RECONCILE_REQUIRED
         lastBlocker = safeReason
         JSONObject()
@@ -1170,7 +1382,8 @@ internal class NativeFuturesCampaignCoordinator(
             .put("reconciliation_started", false)
     }
 
-    fun reconcile(): JSONObject = synchronized(lock) {
+    fun reconcile(): JSONObject = synchronized(mutationLock) {
+        val fenceAtStart = synchronized(lock) { reconciliationFenceRevision }
         // A stale success cannot authorize a later stop mutation while the
         // account is being refreshed or when a REST call fails halfway.
         externalStopManagementSymbolsJson = "[]"
@@ -1195,6 +1408,7 @@ internal class NativeFuturesCampaignCoordinator(
             val exchangePositions = adapter.positions()
             noteReconciliationPhase("SIGNED_POSITIONS_RETURNED")
             val openBySymbol = linkedMapOf<String, JSONObject>()
+            val unmanagedPositions = JSONArray()
             val seenPositionSymbols = mutableSetOf<String>()
             for (i in 0 until exchangePositions.length()) {
                 val row = exchangePositions.optJSONObject(i)
@@ -1210,9 +1424,19 @@ internal class NativeFuturesCampaignCoordinator(
                     "Live Futures position does not prove the required one-way mode"
                 }
                 if (symbol !in allowedSymbols) {
-                    throw IllegalStateException(
-                        "Unmanaged live Futures position $symbol detected outside the approved ${allowedSymbols.size}-symbol universe; manual reconciliation required"
-                    )
+                    val direction = if (amount.signum() > 0) "LONG" else "SHORT"
+                    unmanagedPositions.put(JSONObject()
+                        .put("symbol",symbol).put("direction",direction)
+                        .put("quantity",amount.toPlainString())
+                        .put("entry_price",row.optString("entryPrice").toBigDecimalOrNull()?.toPlainString() ?: JSONObject.NULL)
+                        .put("mark_price",row.optString("markPrice").toBigDecimalOrNull()?.toPlainString() ?: JSONObject.NULL)
+                        .put("leverage",row.optString("leverage"))
+                        .put("margin_type",row.optString("marginType"))
+                        .put("unrealized_pnl",row.optString("unRealizedProfit"))
+                        .put("origin","UNVERIFIED_EXTERNAL_OR_LEGACY")
+                        .put("supervision_state",FuturesProtectionSupervisorState.RECOVERY_REQUIRED.name)
+                        .put("automatic_management_authorized",false))
+                    continue
                 }
                 openBySymbol[symbol] = row
             }
@@ -1276,6 +1500,7 @@ internal class NativeFuturesCampaignCoordinator(
             val activeEntryClientIdsBySymbol = mutableMapOf<String, MutableSet<String>>()
             val activeExitClientIdsBySymbol = mutableMapOf<String, MutableSet<String>>()
             val activeProtectionClientIdsBySymbol = mutableMapOf<String, MutableSet<String>>()
+            val symbolResolutionFailures = linkedMapOf<String,String>()
             fun addOwner(destination: MutableMap<String, MutableSet<String>>, symbol: String, clientId: String) {
                 if (symbol.isNotBlank() && clientId.isNotBlank()) {
                     destination.getOrPut(symbol.uppercase(Locale.US)) { mutableSetOf() }.add(clientId)
@@ -1314,6 +1539,7 @@ internal class NativeFuturesCampaignCoordinator(
             for (i in 0 until persisted.length()) {
                 val owner = persisted.optJSONObject(i) ?: continue
                 val symbol = owner.optString("symbol")
+                try {
                 if (owner.optString("intent_role", "ENTRY") !in setOf("ENTRY", "ADD_ON") ||
                     (owner.optString("intent_role","ENTRY")=="ENTRY" && campaignLifecycleStatus(owner) in TERMINAL_CAMPAIGN_STATUSES) ||
                     (owner.optString("intent_role")=="ADD_ON" && (0 until persisted.length()).mapNotNull { persisted.optJSONObject(it) }
@@ -1375,6 +1601,11 @@ internal class NativeFuturesCampaignCoordinator(
                         .put("actual_entry_observed_at_ms", clock())
                     entryExecutions[cid] = execution
                 }
+                } catch (failure: Exception) {
+                    val key = symbol.uppercase(Locale.US).ifBlank { "__MALFORMED_ENTRY_$i" }
+                    symbolResolutionFailures[key] = safeDiagnosticText(
+                        failure.message ?: failure.javaClass.simpleName).take(500)
+                }
             }
             // A manual or orphaned order can create exposure without a local intent.
             // Do NOT abort account-wide auditing on its first occurrence: doing
@@ -1408,6 +1639,7 @@ internal class NativeFuturesCampaignCoordinator(
             // exchange entry fill, volume and average; never infer ownership
             // from the W2PS prefix or an unrelated orphan Binance position.
             for ((symbol, position) in openBySymbol) {
+                try {
                 val owner = latestEntryIndexBySymbol[symbol]?.let { persisted.optJSONObject(it) }
                     ?: continue
                 if (!owner.optBoolean("strategy_ownership_verified",false) ||
@@ -1455,6 +1687,10 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("protection_rebound_proof","EXACT_DERIVED_W2PS_AND_AUTHENTICATED_FILL")
                 addOwner(activeProtectionClientIdsBySymbol,symbol,stopId)
                 saveIntents(persisted)
+                } catch (failure: Exception) {
+                    symbolResolutionFailures[symbol.ifBlank { "__MALFORMED_REBIND" }] = safeDiagnosticText(
+                        failure.message ?: failure.javaClass.simpleName).take(500)
+                }
             }
             for (i in 0 until allOpenAlgoOrders.length()) {
                 val order = allOpenAlgoOrders.optJSONObject(i)
@@ -1484,24 +1720,80 @@ internal class NativeFuturesCampaignCoordinator(
             }
             externalOrderObservationsJson=externalOrders.toString()
             val protectionObservations=JSONArray()
+            for (i in 0 until unmanagedPositions.length()) {
+                val unmanaged = unmanagedPositions.getJSONObject(i)
+                val symbol = unmanaged.getString("symbol")
+                val standard = (0 until allOpenOrders.length()).mapNotNull { allOpenOrders.optJSONObject(it) }
+                    .filter { it.optString("symbol") == symbol }
+                val algos = (0 until allOpenAlgoOrders.length()).mapNotNull { allOpenAlgoOrders.optJSONObject(it) }
+                    .filter { it.optString("symbol") == symbol }
+                val summary = JSONArray()
+                for (row in standard) summary.put(JSONObject()
+                    .put("scope","STANDARD").put("order_id",row.optString("orderId"))
+                    .put("client_id",row.optString("clientOrderId"))
+                    .put("order_type",row.optString("type")).put("status",row.optString("status"))
+                    .put("side",row.optString("side")).put("quantity",row.optString("origQty")))
+                for (row in algos) summary.put(JSONObject()
+                    .put("scope","CONDITIONAL").put("algo_id",row.optString("algoId"))
+                    .put("client_id",row.optString("clientAlgoId"))
+                    .put("order_type",row.optString("orderType")).put("status",row.optString("algoStatus"))
+                    .put("side",row.optString("side")).put("position_side",row.optString("positionSide"))
+                    .put("working_type",row.optString("workingType")).put("trigger_price",row.optString("triggerPrice"))
+                    .put("quantity",row.optString("quantity"))
+                    .put("close_position",row.opt("closePosition") ?: JSONObject.NULL)
+                    .put("reduce_only",row.opt("reduceOnly") ?: JSONObject.NULL)
+                    .put("price_protect",row.opt("priceProtect") ?: JSONObject.NULL))
+                unmanaged.put("signed_standard_orders_seen",standard.size)
+                    .put("signed_algo_orders_seen",algos.size)
+                    .put("signed_order_summaries",summary)
+                protectionObservations.put(JSONObject()
+                    .put("symbol",symbol).put("direction",unmanaged.optString("direction"))
+                    .put("quantity",unmanaged.optString("quantity")).put("observed_at_ms",clock())
+                    .put("stop_proof","UNMANAGED_POSITION")
+                    .put("supervisor_state",FuturesProtectionSupervisorState.RECOVERY_REQUIRED.name)
+                    .put("stop",JSONObject.NULL).put("protection_client_id",JSONObject.NULL)
+                    .put("origin","UNVERIFIED_EXTERNAL_OR_LEGACY")
+                    .put("strategy_ownership_verified",false).put("automatic_trailing_authorized",false)
+                    .put("management_mode","OBSERVE_ONLY")
+                    .put("signed_standard_orders_seen",standard.size)
+                    .put("signed_algo_orders_seen",algos.size)
+                    .put("signed_order_summaries",summary)
+                    .put("stop_proof_rejection","SYMBOL_OUTSIDE_APPROVED_UNIVERSE"))
+            }
             var hasPendingExit = false
             var hasPendingAddition = false
-            var anyUnprotected = false
+            var anyUnprotected = unmanagedPositions.length() > 0
             val entryPriceConflicts = mutableListOf<String>()
             val requiredSafetyExits = JSONArray()
-            var actualRiskAuditBlocked = reversedCampaignSymbols.isNotEmpty()
-            var actualRiskAuditBlocker: String? =
-                if (reversedCampaignSymbols.isNotEmpty())
+            var actualRiskAuditBlocked = reversedCampaignSymbols.isNotEmpty() ||
+                symbolResolutionFailures.isNotEmpty() || unmanagedPositions.length() > 0
+            var actualRiskAuditBlocker: String? = when {
+                unmanagedPositions.length() > 0 ->
+                    "UNMANAGED_LIVE_FUTURES_POSITIONS: " +
+                        (0 until unmanagedPositions.length()).joinToString(",") {
+                            unmanagedPositions.getJSONObject(it).optString("symbol")
+                        } + "; positions outside the approved universe are observe-only; new entries blocked"
+                symbolResolutionFailures.isNotEmpty() ->
+                    "SYMBOL_RECONCILIATION_FAILED: " + symbolResolutionFailures.entries.joinToString("; ") {
+                        it.key + "=" + it.value
+                    } + "; independent protection sweep continues; new entries blocked"
+                reversedCampaignSymbols.isNotEmpty() ->
                     "Signed Futures exposure reversed relative to persisted campaign on " +
                         reversedCampaignSymbols.joinToString(",") +
                         "; no old-owner mutation or new entries authorized"
-                else null
+                else -> null
+            }
+            if (actualRiskAuditBlocker != null) lastBlocker = actualRiskAuditBlocker
             // Resolve persisted entry and exit intents against Binance. Older completed
             // campaigns on a symbol must not be mistaken for the campaign now in market.
+            val preparedRecoveryCandidates = mutableListOf<JSONObject>()
             val resolutionOrder=(0 until persisted.length()).sortedBy {
                 when(persisted.optJSONObject(it)?.optString("intent_role")) { "ADD_ON" -> 0; "EXIT" -> 1; else -> 2 }
             }
             for (i in resolutionOrder) {
+                val failureSymbol = persisted.optJSONObject(i)?.optString("symbol")
+                    .orEmpty().uppercase(Locale.US)
+                try {
                 val intent = persisted.optJSONObject(i)
                     ?: throw IllegalStateException("Persisted Futures intent is malformed")
                 val symbol = intent.optString("symbol").uppercase(Locale.US)
@@ -1882,15 +2174,18 @@ internal class NativeFuturesCampaignCoordinator(
                             row.optString("clientAlgoId") == clientId
                     }
                     if (position == null && !stillOpenStandard && !stillOpenConditional) {
-                        // Binance definitively reports no historical order and its fresh
-                        // position/open-order snapshots show no remaining exposure. Do not
-                        // resend the client id; retire the stale local intent durably.
-                        intent.put("exchange_status", "NOT_FOUND_FLAT_CONFIRMED")
-                            .put("order_status", "NOT_FOUND")
-                            .put("campaign_status", "CLOSED_OR_STOPPED")
-                            .put("closed_observed_at_ms", clock())
-                            .put("last_reconciled_ms", clock())
-                        continue
+                        // A negative lookup is NOT proof that an armed POST
+                        // never executed (or that a fill did not already close).
+                        // Keep its original reservation and ownership. Only a
+                        // durable PREPARE before the dispatch fence may recover.
+                        if (futuresEntryNeverDispatched(intent) &&
+                            symbol !in symbolResolutionFailures &&
+                            signedOrderBookHasNoSymbol(allOpenOrders, symbol, "clientOrderId") &&
+                            signedOrderBookHasNoSymbol(allOpenAlgoOrders, symbol, "clientAlgoId")) {
+                            preparedRecoveryCandidates += intent
+                            continue
+                        }
+                        error("ENTRY_DISPATCH_UNRESOLVED: $symbol/$clientId; negative lookup and flat snapshot do not prove non-submission")
                     }
                     throw IllegalStateException(
                         "Cannot reconcile persisted entry $clientId: order is not queryable while " +
@@ -1922,22 +2217,43 @@ internal class NativeFuturesCampaignCoordinator(
                     exchangeStatus in setOf("CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED") -> {
                         val executedQty = order.optString("executedQty").toBigDecimalOrNull()
                             ?: order.optString("cumQty").toBigDecimalOrNull()
+                        val child = entryExecutions[clientId]
                         val possiblePartialFill = prior == "FILL_CONFIRMATION_PENDING" ||
                             (executedQty?.signum() ?: 0) > 0 ||
+                            (child?.optString("executedQty")?.toBigDecimalOrNull()?.signum() ?: 0) > 0 ||
                             intent.optString("cancel_prior_order_status").uppercase(Locale.US) == "PARTIALLY_FILLED"
                         if (possiblePartialFill) {
                             intent.put("campaign_status", "FILL_CONFIRMATION_PENDING")
                             if (intent.optLong("fill_observed_at_ms", 0L) <= 0L) {
                                 intent.put("fill_observed_at_ms", clock())
                             }
-                        } else {
+                        } else if (futuresTerminalEntryProvenUnfilled(intent, order, child)) {
                             intent.put("campaign_status", "CLOSED_OR_STOPPED")
                                 .put("closed_observed_at_ms", clock())
+                        } else {
+                            intent.put("order_status", "CANCEL_SUBMISSION_UNKNOWN")
+                                .put("campaign_status", "ENTRY_PENDING")
+                                .put("cancel_observed_terminal_status", exchangeStatus)
+                            error("ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN: $symbol/$clientId")
                         }
                     }
                     exchangeStatus in activeStatuses -> intent.put("campaign_status", "ENTRY_PENDING")
                     else -> throw IllegalStateException("Entry $clientId has unsupported exchange status $exchangeStatus")
                 }
+                } catch (failure: Exception) {
+                    val key = failureSymbol.ifBlank { "__MALFORMED_INTENT_$i" }
+                    symbolResolutionFailures[key] = safeDiagnosticText(
+                        failure.message ?: failure.javaClass.simpleName).take(500)
+                }
+            }
+            if (symbolResolutionFailures.isNotEmpty()) {
+                actualRiskAuditBlocked = true
+                if (actualRiskAuditBlocker == null) actualRiskAuditBlocker =
+                    "SYMBOL_RECONCILIATION_FAILED: " + symbolResolutionFailures.entries.joinToString("; ") {
+                        it.key + "=" + it.value
+                    }
+                if (lastBlocker == "exchange_reconciliation_in_progress")
+                    lastBlocker = actualRiskAuditBlocker.orEmpty()
             }
 
             // DIAG9: a foreign active conditional is not automatically either a
@@ -1999,6 +2315,55 @@ internal class NativeFuturesCampaignCoordinator(
             } else null
             val supervisionAudit=operatorSupervisions()
             for ((symbol, position) in openBySymbol) {
+                try {
+                val resolutionFailure = symbolResolutionFailures[symbol]
+                if (resolutionFailure != null) {
+                    val amount = position.optString("positionAmt").toBigDecimalOrNull()
+                    val direction = amount?.let { if (it.signum() > 0) "LONG" else "SHORT" } ?: "UNKNOWN"
+                    val mark = runCatching { adapter.markPrice(symbol) }.getOrNull()
+                        ?.takeIf { it.isFinite() && it > 0.0 }
+                    val symbolAlgos = runCatching { adapter.openAlgoOrders(symbol) }.getOrNull()
+                    val symbolRows = symbolAlgos?.let {
+                        (0 until it.length()).mapNotNull { index -> it.optJSONObject(index) }
+                    }.orEmpty()
+                    val accountRows = (0 until allOpenAlgoOrders.length()).mapNotNull {
+                        allOpenAlgoOrders.optJSONObject(it)
+                    }.filter { it.optString("symbol") == symbol }
+                    val snapshotMatches = symbolAlgos != null &&
+                        symbolRows.size == symbolAlgos.length() &&
+                        symbolRows.all { it.optString("symbol") == symbol } &&
+                        symbolRows.map(::signedExternalContractStopFingerprint).sorted() ==
+                            accountRows.map(::signedExternalContractStopFingerprint).sorted()
+                    val candidates = if (amount != null && mark != null)
+                        symbolRows.filter { isFullPositionFuturesStop(it,symbol,direction,amount.abs(),mark) }
+                        else emptyList()
+                    val candidate = candidates.singleOrNull()
+                    val candidateStop = candidate?.optString("triggerPrice")?.takeIf { it.isNotBlank() }
+                        ?: candidate?.optString("stopPrice")?.takeIf { it.isNotBlank() }
+                    val state = futuresProtectionSupervisorState(
+                        signedSnapshotComplete=mark!=null && snapshotMatches,
+                        positionOpen=true,matchingFullStops=if(snapshotMatches) candidates.size else 0,
+                        recoveryRequired=true
+                    )
+                    protectionObservations.put(JSONObject().put("symbol",symbol).put("direction",direction)
+                        .put("quantity",amount?.toPlainString() ?: position.optString("positionAmt"))
+                        .put("observed_at_ms",clock()).put("stop_proof",
+                            if(state==FuturesProtectionSupervisorState.PROTECTED) "EXTERNAL_PROTECTED"
+                            else "PROTECTION_UNKNOWN")
+                        .put("supervisor_state",state.name)
+                        .put("stop",candidateStop ?: JSONObject.NULL)
+                        .put("protection_client_id",candidate?.optString("clientAlgoId") ?: JSONObject.NULL)
+                        .put("strategy_ownership_verified",false).put("automatic_trailing_authorized",false)
+                        .put("management_mode","OBSERVE_ONLY")
+                        .put("stop_proof_rejection","SYMBOL_INTENT_RECONCILIATION_FAILED")
+                        .put("read_error",resolutionFailure))
+                    if(state!=FuturesProtectionSupervisorState.PROTECTED) anyUnprotected=true
+                    actualRiskAuditBlocked=true
+                    if(actualRiskAuditBlocker==null)
+                        actualRiskAuditBlocker="SYMBOL_RECONCILIATION_FAILED: $symbol=$resolutionFailure"
+                    lastBlocker="$symbol signed intent reconciliation failed; protection observation=${state.name}; new entries blocked"
+                    continue
+                }
                 val amount = position.optString("positionAmt").toDoubleOrNull()
                     ?: throw IllegalStateException("Binance returned a malformed position amount for $symbol during protection audit")
                 val direction = if (amount > 0.0) "LONG" else "SHORT"
@@ -2125,6 +2490,9 @@ internal class NativeFuturesCampaignCoordinator(
                         .put("symbol",symbol).put("direction",direction)
                         .put("quantity",position.optString("positionAmt"))
                         .put("observed_at_ms",clock()).put("stop_proof",proof)
+                        .put("supervisor_state",futuresProtectionSupervisorState(
+                            signedSnapshotComplete=true,positionOpen=true,matchingFullStops=signedFullStops.size,
+                            recoveryRequired=uniquelyProtected==null).name)
                         .put("stop",uniquelyProtected?.optString("triggerPrice",
                             uniquelyProtected.optString("stopPrice")) ?: JSONObject.NULL)
                         .put("protection_client_id",
@@ -2375,6 +2743,11 @@ internal class NativeFuturesCampaignCoordinator(
                         referenceMark==null -> "MARK_PRICE_UNAVAILABLE"
                         else -> "STOP_UNCONFIRMED"
                     })
+                    .put("supervisor_state",futuresProtectionSupervisorState(
+                        signedSnapshotComplete=referenceMark!=null,positionOpen=true,
+                        matchingFullStops=signedFullStops.size,
+                        mutationPending=matchingIntent?.optString("protection_status")=="SUBMISSION_UNKNOWN",
+                        recoveryRequired=matchingIntent==null).name)
                     .put("stop",if(signedFullStops.size==1)
                         signedFullStops.single().optString("triggerPrice",
                             signedFullStops.single().optString("stopPrice")) else JSONObject.NULL)
@@ -2602,6 +2975,24 @@ internal class NativeFuturesCampaignCoordinator(
                         saveIntents(persisted)
                     }
                 }
+                // A formerly impossible price grid may become usable again. Never
+                // close solely from an old filter snapshot if protection is now feasible.
+                if (matchingIntent != null && matchingIntent.optBoolean("initial_stop_grid_unplaceable", false) &&
+                    matchingIntent.optString("protection_status") == INITIAL_STOP_TRIGGER_REJECTED &&
+                    matchingIntent.optString("protection_client_id").isBlank() &&
+                    matchingIntent.optString("previous_protection_client_id").isBlank() && algos.length() == 0) {
+                    val restored = runCatching {
+                        futuresPrecisionRecoveryPlan(adapter.exchangeInfo(), symbol, direction,
+                            matchingIntent.optString("protective_stop"), adapter.markPrice(symbol).toString())
+                    }.getOrNull()
+                    if (restored?.trigger != null) {
+                        matchingIntent.remove("initial_stop_grid_unplaceable")
+                        matchingIntent.remove("unprotected_safety_guard_origin")
+                        matchingIntent.remove("unprotected_safety_exit_required_at_ms")
+                        matchingIntent.put("protection_status", "NOT_SUBMITTED")
+                        saveIntents(persisted)
+                    }
+                }
                 val currentProtectionId = matchingIntent?.optString("protection_client_id").orEmpty()
                 val previousProtectionId = matchingIntent?.optString("previous_protection_client_id").orEmpty()
                 val rejectedProtectionId = matchingIntent?.optString("initial_stop_rejection_id").orEmpty()
@@ -2625,7 +3016,12 @@ internal class NativeFuturesCampaignCoordinator(
                 val previousStopSafe = matchingIntent != null && liveMark != null &&
                     previousProtectionId.isNotBlank() && previousStopPrice.isNotBlank() &&
                     isProtectiveStopOnCorrectSide(direction, liveMark.toString(), previousStopPrice)
-                if (matchingIntent != null && !currentStopSafe && !previousStopSafe) {
+                val repeatedInitialPrecisionRejection = priorInitialStopGuard &&
+                    matchingIntent?.optInt("initial_stop_definitive_rejection_code", 0) == -1111 &&
+                    ((matchingIntent?.optInt("initial_stop_definitive_rejection_count", 0) ?: 0) >= INITIAL_STOP_DEFINITIVE_REJECTION_LIMIT ||
+                        matchingIntent?.optBoolean("initial_stop_grid_unplaceable", false) == true)
+                if (matchingIntent != null && ((!currentStopSafe && !previousStopSafe) ||
+                        repeatedInitialPrecisionRejection)) {
                     anyUnprotected = true
                     // Missing MARK_PRICE is not proof that the initial trigger
                     // was crossed. Require a valid quote and durable evidence
@@ -2652,7 +3048,11 @@ internal class NativeFuturesCampaignCoordinator(
                                 matchingIntent.optLong("unprotected_safety_exit_required_at_ms")
                                     .takeIf { it>0L } ?: clock())
                         saveIntents(persisted)
-                        lastBlocker="$symbol initial protective stop was not accepted and MARK_PRICE crossed its level; verified emergency reduction required"
+                        lastBlocker = if (repeatedInitialPrecisionRejection) {
+                            "$symbol initial protective STOP precision recovery exhausted; verified emergency reduction required"
+                        } else {
+                            "$symbol initial protective stop was not accepted and MARK_PRICE crossed its level; verified emergency reduction required"
+                        }
                     } else {
                         // The first missing-SL rescue was masked by this
                         // stale-price guard when the market had ALREADY crossed
@@ -2756,6 +3156,13 @@ internal class NativeFuturesCampaignCoordinator(
                     val protectionStatus = matchingIntent.optString("protection_status", "NOT_SUBMITTED")
                         .uppercase(Locale.US)
                     var protectionClientId = matchingIntent.optString("protection_client_id")
+                    if (protectionStatus == INITIAL_STOP_TRIGGER_REJECTED &&
+                        (matchingIntent.optInt("initial_stop_definitive_rejection_count", 0) >= INITIAL_STOP_DEFINITIVE_REJECTION_LIMIT ||
+                            matchingIntent.optBoolean("initial_stop_grid_unplaceable", false))) {
+                        anyUnprotected = true
+                        lastBlocker = "$symbol initial protective STOP precision recovery exhausted; emergency reduce-only exit requires signed absence proof"
+                        continue
+                    }
                     if (protectionStatus == "SUBMISSION_UNKNOWN" || protectionStatus == "PROTECTED") {
                         if (protectionClientId.isBlank()) {
                             anyUnprotected = true
@@ -2935,6 +3342,52 @@ internal class NativeFuturesCampaignCoordinator(
                                     "emergency H1 STOP preparation; no STOP submitted"
                             }
                         }
+                        if (preparedRearm == null && rejectedProtectionId.isNotBlank() &&
+                            matchingIntent.optInt("initial_stop_definitive_rejection_code", 0) == -1111) {
+                            val original = matchingIntent.optString("protective_stop")
+                            val freshMark = runCatching { adapter.markPrice(symbol).toString() }.getOrNull()
+                            val grid = freshMark?.let { mark ->
+                                runCatching { futuresPrecisionRecoveryPlan(adapter.exchangeInfo(), symbol,
+                                    direction, original, mark) }.getOrNull()
+                            }
+                            if (grid == null) {
+                                anyUnprotected = true
+                                lastBlocker = "$symbol fresh Demo PRICE_FILTER unavailable; precision retry not sent"
+                                continue
+                            }
+                            matchingIntent.put("initial_stop_precision_recovery", JSONObject()
+                                .put("original_trigger", original)
+                                .put("retry_trigger", grid.trigger ?: JSONObject.NULL)
+                                .put("min_price", grid.minPrice).put("max_price", grid.maxPrice)
+                                .put("tick_size", grid.tickSize).put("mark_price", freshMark)
+                                .put("observed_at_ms", clock()))
+                            if (grid.trigger == null) {
+                                anyUnprotected = true
+                                matchingIntent.put("initial_stop_grid_unplaceable", true)
+                                    .put("protection_status", INITIAL_STOP_TRIGGER_REJECTED)
+                                    .put("unprotected_safety_guard_origin", INITIAL_STOP_TRIGGER_REJECTED)
+                                    .put("unprotected_safety_exit_required_at_ms", clock())
+                                saveIntents(persisted)
+                                if (matchingIntent.optBoolean("strategy_ownership_verified", false) &&
+                                    previousProtectionId.isBlank() && algos.length() == 0 &&
+                                    matchingIntent.optString("confirmed_position_qty").toBigDecimalOrNull()
+                                        ?.compareTo(position.getString("positionAmt").toBigDecimal().abs()) == 0) {
+                                    requiredSafetyExits.put(JSONObject().put("symbol", symbol)
+                                        .put("direction", direction)
+                                        .put("entry_client_id", matchingIntent.optString("client_id"))
+                                        .put("quantity", matchingIntent.optString("confirmed_position_qty"))
+                                        .put("missing_protection_client_id", "")
+                                        .put("guard_origin", INITIAL_STOP_TRIGGER_REJECTED)
+                                        .put("reason", "UNPROTECTED_POSITION_GUARD"))
+                                }
+                                lastBlocker = "$symbol no risk-preserving protective tick on fresh Demo grid; signed emergency revalidation required"
+                                continue
+                            }
+                            // Persist the exact value before any POST. The unchanged original
+                            // structural STOP remains in initial_protective_stop for risk audit.
+                            matchingIntent.put("protective_stop", grid.trigger)
+                            saveIntents(persisted)
+                        }
                         if (protectionClientId.isBlank()) {
                             protectionClientId = stableProtectionId(symbol, matchingIntent.optString("client_id"))
                             matchingIntent.put("protection_client_id", protectionClientId)
@@ -2991,6 +3444,48 @@ internal class NativeFuturesCampaignCoordinator(
                                 }
                                 saveIntents(persisted)
                                 lastBlocker = "$symbol protective STOP rejected (-2021); recheck MARK_PRICE and signed orders"
+                            } else if (failure is FuturesHttpException && failure.statusCode == 400 &&
+                                failure.exchangeCode == -1111 && failure.requestPath == "/fapi/v1/algoOrder" &&
+                                preparedRearm == null) {
+                                // -1111 is a definitive exchange rejection, not an unknown POST outcome.
+                                // Recheck the exact rejected clientAlgoId before one bounded retry. If
+                                // Binance rejects the replacement again, require a signed absence proof
+                                // and reduce-only emergency close instead of leaving an unprotected position.
+                                val rejectionCount = matchingIntent.optInt("initial_stop_definitive_rejection_count", 0) + 1
+                                matchingIntent.put("initial_stop_rejection_id", protectionClientId)
+                                    .put("initial_stop_definitive_rejection_code", -1111)
+                                    .put("initial_stop_definitive_rejection_count", rejectionCount)
+                                    .put("protection_post_attempted", true)
+                                matchingIntent.remove("protection_client_id")
+                                if (rejectionCount < INITIAL_STOP_DEFINITIVE_REJECTION_LIMIT) {
+                                    matchingIntent.put("protection_status", "NOT_SUBMITTED")
+                                        .put("protection_preflight_rejected_at_ms", clock())
+                                    lastBlocker = "$symbol initial protective STOP rejected (-1111); one bounded signed-revalidation retry remains"
+                                } else {
+                                    matchingIntent.put("protection_status", INITIAL_STOP_TRIGGER_REJECTED)
+                                        .put("unprotected_safety_guard_origin", INITIAL_STOP_TRIGGER_REJECTED)
+                                        .put("unprotected_safety_exit_required_at_ms", clock())
+                                    lastBlocker = "$symbol initial protective STOP rejected twice (-1111); verified reduce-only emergency close required"
+                                }
+                                saveIntents(persisted)
+                                // Emit the durable exit request in this same reconciliation.
+                                // Execution must independently revalidate exact signed absence,
+                                // both order books and the attributed exposure before mutation.
+                                if (rejectionCount >= INITIAL_STOP_DEFINITIVE_REJECTION_LIMIT &&
+                                    matchingIntent.optBoolean("strategy_ownership_verified", false) &&
+                                    previousProtectionId.isBlank() && algos.length() == 0 &&
+                                    matchingIntent.optString("confirmed_position_qty").toBigDecimalOrNull()
+                                        ?.compareTo(position.getString("positionAmt").toBigDecimal().abs()) == 0 &&
+                                    runCatching { initialStopStillUnavailable(adapter, matchingIntent, symbol, direction) }
+                                        .getOrDefault(false)) {
+                                    requiredSafetyExits.put(JSONObject().put("symbol", symbol)
+                                        .put("direction", direction)
+                                        .put("entry_client_id", matchingIntent.optString("client_id"))
+                                        .put("quantity", matchingIntent.optString("confirmed_position_qty"))
+                                        .put("missing_protection_client_id", "")
+                                        .put("guard_origin", INITIAL_STOP_TRIGGER_REJECTED)
+                                        .put("reason", "UNPROTECTED_POSITION_GUARD"))
+                                }
                             } else {
                                 lastBlocker = "$symbol protective-stop placement ambiguous: ${failure.message ?: failure.javaClass.simpleName}"
                             }
@@ -3112,6 +3607,9 @@ internal class NativeFuturesCampaignCoordinator(
                         .put("position_open_observed_at_ms",
                             matchingIntent.optLong("position_open_observed_at_ms", confirmedAt).takeIf { it > 0L } ?: confirmedAt)
                         .put("last_reconciled_ms", confirmedAt)
+                    matchingIntent.remove("initial_stop_definitive_rejection_count")
+                    matchingIntent.remove("initial_stop_definitive_rejection_code")
+                    matchingIntent.remove("initial_stop_grid_unplaceable")
 
                     // A currently active stop is not proof that the filled quantity still
                     // fits the original risk allocation. Recompute against live exchange
@@ -3132,7 +3630,12 @@ internal class NativeFuturesCampaignCoordinator(
                     } else {
                         val additions=(0 until persisted.length()).mapNotNull { persisted.optJSONObject(it) }
                             .filter { it.optString("intent_role")=="ADD_ON" && it.optString("entry_client_id")==matchingIntent.optString("client_id") }
-                        val reservedPct = futuresCampaignReservedRisk(matchingIntent,persisted)
+                        val quotePct = futuresCampaignQuoteRiskComponents(matchingIntent,persisted,actualRiskAccount.equityUsdt).sum()
+                        // Existing orphan recovery may not yet have a monetary
+                        // basis; its legacy percent is diagnostic until signed
+                        // actual loss is recorded. New entries cannot use it.
+                        val reservedPct = if(quotePct.isFinite() && quotePct>0) quotePct
+                            else futuresCampaignReservedRisk(matchingIntent,persisted)
                         val riskAudit = if(additions.any { it.optString("executed_qty","0").toDoubleOrNull()?.let { q -> q>0 }==true })
                             assessActualFuturesCampaignRisk(direction,positionQty,positionEntry,
                                 matchingIntent.getString("protective_stop").toDouble(),actualRiskAccount.equityUsdt,reservedPct)
@@ -3158,7 +3661,7 @@ internal class NativeFuturesCampaignCoordinator(
                             val otherActiveRisks = (0 until persisted.length()).flatMap { riskIndex ->
                                 val other=persisted.getJSONObject(riskIndex)
                                 if(other.optString("intent_role","ENTRY")=="ENTRY" && other.optString("client_id")!=currentClientIdForRiskAudit &&
-                                    campaignLifecycleStatus(other) in ACTIVE_CAMPAIGN_STATUSES) futuresCampaignRiskComponents(other,persisted) else emptyList()
+                                    campaignLifecycleStatus(other) in ACTIVE_CAMPAIGN_STATUSES) futuresCampaignQuoteRiskComponents(other,persisted,actualRiskAccount.equityUsdt) else emptyList()
                             }
                             val adjustmentBlocker = actualRiskReservationAdjustmentBlocker(
                                 actualRiskPct = riskAudit.actualAllInRiskPct,
@@ -3171,6 +3674,7 @@ internal class NativeFuturesCampaignCoordinator(
                                 // permit risk to exceed the approved per-entry/portfolio limits.
                                 matchingIntent
                                     .put("risk_pct", riskAudit.actualAllInRiskPct)
+                                    .put("risk_quote_usdt", riskAudit.estimatedAllInLossUsdt.toBigDecimal().toPlainString())
                                     .put("risk_reservation_adjusted_at_ms", confirmedAt)
                                     .put("risk_reservation_adjustment_reason", "EXCHANGE_CONFIRMED_FILL_COST_RECONCILIATION")
                                     .put("actual_risk_audit_status", "PASS_RESERVATION_ADJUSTED")
@@ -3329,8 +3833,75 @@ internal class NativeFuturesCampaignCoordinator(
                             put("observed_at_ms", clock())
                             put("strategy_ownership_verified", owned)
                             put("automatic_trailing_authorized", owned)
+                            put("supervisor_state",FuturesProtectionSupervisorState.PROTECTED.name)
                             put("management_mode", if (owned) "STRATEGY_OWNED" else "OBSERVE_ONLY")
                         }
+                }
+                } catch (failure: Exception) {
+                    val reason = "$symbol protection supervision failed: " +
+                        safeDiagnosticText(failure.message ?: failure.javaClass.simpleName).take(500)
+                    symbolResolutionFailures[symbol] = reason
+                    actualRiskAuditBlocked = true
+                    if (actualRiskAuditBlocker == null) actualRiskAuditBlocker = reason
+                    lastBlocker = reason
+
+                    // A strategy/ledger failure is not proof that the exchange
+                    // STOP disappeared. Re-read symbol and account-wide algo
+                    // snapshots independently before classifying protection.
+                    val signedAmount = position.optString("positionAmt").toBigDecimalOrNull()
+                    val direction = signedAmount?.let { if (it.signum() > 0) "LONG" else "SHORT" } ?: "UNKNOWN"
+                    val mark = runCatching { adapter.markPrice(symbol) }.getOrNull()
+                        ?.takeIf { it.isFinite() && it > 0.0 }
+                    val symbolAlgos = runCatching { adapter.openAlgoOrders(symbol) }.getOrNull()
+                    val accountAlgos = runCatching { adapter.allOpenAlgoOrders() }.getOrNull()
+                    val symbolRows = symbolAlgos?.let {
+                        (0 until it.length()).mapNotNull { index -> it.optJSONObject(index) }
+                    }.orEmpty()
+                    val accountRows = accountAlgos?.let {
+                        (0 until it.length()).mapNotNull { index -> it.optJSONObject(index) }
+                    }?.filter { it.optString("symbol") == symbol }.orEmpty()
+                    val snapshotMatches = symbolAlgos != null && accountAlgos != null &&
+                        symbolRows.size == symbolAlgos.length() &&
+                        symbolRows.all { it.optString("symbol") == symbol } &&
+                        (0 until accountAlgos.length()).all { index ->
+                            accountAlgos.optJSONObject(index)?.optString("symbol")?.isNotBlank() == true
+                        } &&
+                        symbolRows.map(::signedExternalContractStopFingerprint).sorted() ==
+                            accountRows.map(::signedExternalContractStopFingerprint).sorted()
+                    val fullStops = if (signedAmount != null && mark != null && snapshotMatches)
+                        symbolRows.filter { isFullPositionFuturesStop(it,symbol,direction,signedAmount.abs(),mark) }
+                        else emptyList()
+                    val candidate = fullStops.singleOrNull()
+                    val candidateStop = candidate?.optString("triggerPrice")?.takeIf { it.isNotBlank() }
+                        ?: candidate?.optString("stopPrice")?.takeIf { it.isNotBlank() }
+                    val supervisorState = futuresProtectionSupervisorState(
+                        signedSnapshotComplete=mark!=null && snapshotMatches,
+                        positionOpen=true,matchingFullStops=if(snapshotMatches) fullStops.size else 0,
+                        recoveryRequired=snapshotMatches && fullStops.isEmpty()
+                    )
+                    if (supervisorState != FuturesProtectionSupervisorState.PROTECTED) anyUnprotected = true
+                    val ledgerPersisted = runCatching { saveIntents(persisted) }.isSuccess
+                    val existing = (0 until protectionObservations.length()).mapNotNull {
+                        protectionObservations.optJSONObject(it)
+                    }.singleOrNull { it.optString("symbol") == symbol }
+                    val observation = existing ?: JSONObject().also { protectionObservations.put(it) }
+                    val proof = when (supervisorState) {
+                        FuturesProtectionSupervisorState.PROTECTED -> "EXTERNAL_PROTECTED"
+                        FuturesProtectionSupervisorState.UNPROTECTED,
+                        FuturesProtectionSupervisorState.RECOVERY_REQUIRED -> "STOP_UNCONFIRMED"
+                        else -> "PROTECTION_UNKNOWN"
+                    }
+                    observation.put("symbol",symbol).put("direction",direction)
+                        .put("quantity",signedAmount?.toPlainString() ?: position.optString("positionAmt"))
+                        .put("observed_at_ms",clock()).put("stop_proof",proof)
+                        .put("supervisor_state",supervisorState.name)
+                        .put("stop",candidateStop ?: JSONObject.NULL)
+                        .put("protection_client_id",candidate?.optString("clientAlgoId") ?: JSONObject.NULL)
+                        .put("signed_symbol_snapshot_complete",snapshotMatches)
+                        .put("strategy_ownership_verified",false).put("automatic_trailing_authorized",false)
+                        .put("management_mode","OBSERVE_ONLY")
+                        .put("protection_supervisor_error",reason)
+                        .put("durable_ledger_commit",if(ledgerPersisted) "CONFIRMED" else "FAILED")
                 }
             }
 
@@ -3541,6 +4112,42 @@ internal class NativeFuturesCampaignCoordinator(
             check(futuresSignedExposureStable(exchangePositions,finalPositions)) {
                 "FUTURES_POSITION_CHANGED_DURING_SIGNED_RECONCILIATION; new entries blocked; repeat full account/STOP proof"
             }
+            // Finish rare pre-dispatch recovery only AFTER the protection
+            // sweep and final signed exposure-stability proof. Recheck both
+            // books; a conflict leaves the entire original reserve in place.
+            if (preparedRecoveryCandidates.isNotEmpty()) {
+                val recoveryStandard = adapter.allOpenOrders()
+                val recoveryAlgos = adapter.allOpenAlgoOrders()
+                val recoveryPositions = validateFuturesPositionSnapshot(adapter.positions())
+                check(futuresSignedExposureStable(finalPositions, recoveryPositions)) {
+                    "FUTURES_PREPARED_RECOVERY_EXPOSURE_CHANGED"
+                }
+                for (intent in preparedRecoveryCandidates) {
+                    val symbol = intent.optString("symbol")
+                    if (symbol in symbolResolutionFailures ||
+                        !futuresEntryNeverDispatched(intent) ||
+                        !signedOrderBookHasNoSymbol(recoveryStandard, symbol, "clientOrderId") ||
+                        !signedOrderBookHasNoSymbol(recoveryAlgos, symbol, "clientAlgoId")) {
+                        actualRiskAuditBlocked = true
+                        actualRiskAuditBlocker = "ENTRY_PREPARED_RECOVERY_CONFLICT: $symbol"
+                        continue
+                    }
+                    val recoveredAt = clock()
+                    check(recoveredAt >= intent.optLong("entry_dispatch_prepared_at_ms")) {
+                        "ENTRY_PREPARED_RECOVERY_CLOCK_INVALID"
+                    }
+                    intent.put("entry_dispatch_phase", ENTRY_RECOVERED)
+                        .put("entry_dispatch_recovery_proof", ENTRY_RECOVERY_PROOF)
+                        .put("entry_dispatch_recovered_at_ms", recoveredAt)
+                        .put("entry_submission_attempted", false)
+                        .put("executed_qty", "0")
+                        .put("exchange_status", "NOT_FOUND_FLAT_CONFIRMED")
+                        .put("order_status", "NOT_FOUND")
+                        .put("campaign_status", "CLOSED_OR_STOPPED")
+                        .put("closed_observed_at_ms", recoveredAt)
+                        .put("last_reconciled_ms", recoveredAt)
+                }
+            }
             // Account-wide signed snapshots are already in this reconciliation.
             // Identify ALL live manual priceProtected STOPs, not only those
             // associated with opposite historic Williams campaigns. Hints are
@@ -3585,7 +4192,8 @@ internal class NativeFuturesCampaignCoordinator(
                 requiredSafetyExits.getJSONObject(it).optString("symbol")
             }.toSet()
             val isolatedQuarantineScope=verifiedQuarantineStopManagementScope(
-                protectionObservations,externalOrders,persisted,reversedCampaignSymbols,clock()
+                protectionObservations,externalOrders,persisted,reversedCampaignSymbols,clock(),
+                symbolResolutionFailures
             ) - emergencySymbols
             val eligibleExternalStopManagement=externalOrderOnlyScope + isolatedQuarantineScope
             externalStopManagementSymbolsJson=JSONArray(eligibleExternalStopManagement.sorted()).toString()
@@ -3602,6 +4210,16 @@ internal class NativeFuturesCampaignCoordinator(
                 lastBlocker = "SIGNED_ENTRY_PRICE_CONFLICT_ON: " +
                     entryPriceConflicts.joinToString(",") +
                     "; verify exchange fills, open STOPs and account before resuming trading"
+            }
+            synchronized(lock) {
+            val fenceChanged = reconciliationFenceRevision != fenceAtStart
+            if (fenceChanged) {
+                actualRiskAuditBlocked = true
+                actualRiskAuditBlocker = reconciliationFenceReason
+                lastBlocker = reconciliationFenceReason
+                verifiedRiskCapManagementAtMs = 0L
+                externalStopManagementSymbolsJson = "[]"
+                externalStopManagementVerifiedAtMs = 0L
             }
             state = when {
                 anyUnprotected -> State.POSITION_UNPROTECTED
@@ -3622,7 +4240,8 @@ internal class NativeFuturesCampaignCoordinator(
             }
             JSONObject()
                 .put("ok", !anyUnprotected && !actualRiskAuditBlocked && !hasPendingExit)
-                .put("exchange_snapshot_complete", true)
+                .put("exchange_snapshot_complete", !fenceChanged && symbolResolutionFailures.isEmpty())
+                .put("reconciliation_fence_changed", fenceChanged)
                 .put("exchange_snapshot_started_at_ms", reconciliationStartedAtMs)
                 .put("exchange_snapshot_completed_at_ms", clock())
                 .put("external_open_orders",JSONArray(externalOrderObservationsJson))
@@ -3632,17 +4251,32 @@ internal class NativeFuturesCampaignCoordinator(
                 .put("verified_external_stop_management_at_ms",
                     externalStopManagementVerifiedAtMs)
                 .put("actual_risk_audit_blocked", actualRiskAuditBlocked)
-                .put("protected_over_cap_management_allowed", verifiedOverCap)
+                .put("protected_over_cap_management_allowed", verifiedOverCap && !fenceChanged)
                 .put("actual_risk_audit_blocker", actualRiskAuditBlocker ?: JSONObject.NULL)
                 .put("required_safety_exits", requiredSafetyExits)
                 .put("engine", "USD_M_FUTURES_TESTNET")
                 .put("state", state.name)
                 .put("positions_checked", exchangePositions.length())
-                .put("open_positions", openBySymbol.size)
+                .put("open_positions", openBySymbol.size + unmanagedPositions.length())
+                .put("managed_open_positions",openBySymbol.size)
+                .put("unmanaged_open_positions",unmanagedPositions)
+                .put("unmanaged_open_positions_count",unmanagedPositions.length())
+                .put("symbol_reconciliation_failures",JSONObject().apply {
+                    symbolResolutionFailures.forEach { (symbol,reason) -> put(symbol,reason) }
+                })
+                .put("protection_supervisor",JSONObject()
+                    .put("independent_symbol_failures",symbolResolutionFailures.size)
+                    .put("unmanaged_positions",unmanagedPositions.length())
+                    .put("protection_observations",protectionObservations.length())
+                    .put("mode","PER_SYMBOL_ISOLATED")
+                    .put("state",if(!anyUnprotected && !actualRiskAuditBlocked && symbolResolutionFailures.isEmpty() &&
+                        unmanagedPositions.length()==0 && !fenceChanged)
+                        "HEALTHY" else "DEGRADED_FAIL_CLOSED"))
                 .put("pending_intents_checked", persisted.length())
                 .put("active_pending_entry", hasPendingEntry)
                 .put("active_pending_exit", hasPendingExit)
                 .put("blocker", lastBlocker ?: JSONObject.NULL)
+            }
         } catch (failure: Exception) {
             noteReconciliationPhase("SIGNED_RECONCILIATION_FAILED")
             state = State.RECONCILE_REQUIRED
@@ -3661,7 +4295,7 @@ internal class NativeFuturesCampaignCoordinator(
     }
 
     /** Revalidate an observed liquidation breach before a distinct reduce-only exit. */
-    fun executeRequiredSafetyExit(request: JSONObject): JSONObject = synchronized(lock) {
+    fun executeRequiredSafetyExit(request: JSONObject): JSONObject = synchronized(mutationLock) {
         val symbol = request.optString("symbol")
         val entryClientId = request.optString("entry_client_id")
         val rows = intents()
@@ -3703,7 +4337,7 @@ internal class NativeFuturesCampaignCoordinator(
      * failed GET, unowned position, partial fill, or a merely missing local id.
      * It is an emergency risk reduction, NOT a TC2 strategy exit.
      */
-    fun executeRequiredUnprotectedSafetyExit(request: JSONObject): JSONObject = synchronized(lock) {
+    fun executeRequiredUnprotectedSafetyExit(request: JSONObject): JSONObject = synchronized(mutationLock) {
         fun blocked(why: String) = JSONObject().put("ok", false)
             .put("safe_rejection", true).put("mutation_attempted", false)
             .put("blocker", why)
@@ -3803,9 +4437,19 @@ internal class NativeFuturesCampaignCoordinator(
                 conditionalOrderOrNull(adapter, symbol, rejectedId) == null
             else -> false
         }
-        return absenceProven && !isProtectiveStopOnCorrectSide(
-            direction, adapter.markPrice(symbol).toString(), trigger.toPlainString()
-        )
+        val repeatedDefinitivePrecisionRejection =
+            owner.optInt("initial_stop_definitive_rejection_code", 0) == -1111 &&
+                owner.optInt("initial_stop_definitive_rejection_count", 0) >= INITIAL_STOP_DEFINITIVE_REJECTION_LIMIT
+        if (!absenceProven) return false
+        if (repeatedDefinitivePrecisionRejection) return true
+        if (owner.optBoolean("initial_stop_grid_unplaceable", false)) {
+            // A previous snapshot cannot authorize a market close if the exchange
+            // now offers a valid risk-preserving protective trigger.
+            return futuresPrecisionRecoveryPlan(adapter.exchangeInfo(), symbol, direction,
+                trigger.toPlainString(), adapter.markPrice(symbol).toString()).trigger == null
+        }
+        return !isProtectiveStopOnCorrectSide(
+            direction, adapter.markPrice(symbol).toString(), trigger.toPlainString())
     }
 
     /** Definite pre-order rejection. No exchange mutation was attempted. */
@@ -3867,7 +4511,7 @@ internal class NativeFuturesCampaignCoordinator(
     }
 
     /** Persist the entry request before any account/order mutation. */
-    fun submitPendingEntry(plan: EntryPlan): JSONObject {
+    fun submitPendingEntry(plan: EntryPlan): JSONObject = synchronized(mutationLock) {
         val attempt=java.util.UUID.randomUUID().toString()
         val preparedId=appendEntryPassport(plan,attempt,"PREPARED")
         if(preparedId==0L) {
@@ -3921,7 +4565,7 @@ internal class NativeFuturesCampaignCoordinator(
         if(eventId==0L) result.put("passport_audit_status","OUTCOME_WRITE_FAILED_RECONCILE_REQUIRED")
         // Diagnostic persistence failure after an accepted order NEVER retries that order.
         runCatching { recordEntryDecision(plan,result,attempt,maxOf(0L,eventId,preparedId)) }
-        return result
+        result
     }
     private fun recordEntryDecision(
         plan:EntryPlan,result:JSONObject,attempt:String,auditEventId:Long,
@@ -4002,15 +4646,40 @@ internal class NativeFuturesCampaignCoordinator(
         return result
     }
 
-    private fun submitPendingEntryLocked(submittedPlan: EntryPlan): JSONObject = synchronized(lock) {
+    private fun submitPendingEntryLocked(submittedPlan: EntryPlan): JSONObject = synchronized(mutationLock) {
         // An explicitly authorized *book-native* initial TC2 entry may reduce
         // leverage, never raise it. Other callers keep their configured value.
         // The persisted intent and every exchange write use this effective plan.
         var plan = submittedPlan
+        // Strict production mode never exempts a synthetic operator direction
+        // from the canonical source receipt. Separate engineering fixtures can
+        // use their explicitly non-production coordinator configuration.
+        if(requireTc2SourceReceipt && (plan.strategyProfile!=williamsTc2Profile ||
+            plan.signalType=="OPERATOR_FORCED_DIRECTION"))
+            return@synchronized safePreflightRejection("TC2_CANONICAL_ADMISSION:EXPLICIT_SOURCE_REQUIRED")
         williamsNewRiskSymbolBlocker(plan.symbol)?.let {
             return@synchronized safePreflightRejection(it)
         }
-        val currentIntents = intents()
+        var journalSnapshot = executionStore.readVersionedState(intentsKey)
+        val currentIntents = intents(journalSnapshot.value ?: "[]")
+        var quoteRiskJournalConflict = false
+        fun persistEntry() {
+            val durableSnapshot = currentIntents.toString()
+            val committed = executionStore.compareAndSwapState(intentsKey, journalSnapshot, durableSnapshot)
+            if (committed == null) {
+                quoteRiskJournalConflict = true
+                state = State.RECONCILE_REQUIRED
+                lastBlocker = "QUOTE_RISK_LEDGER_JOURNAL_CHANGED"
+                error("QUOTE_RISK_LEDGER_JOURNAL_CHANGED")
+            }
+            journalSnapshot = committed
+            runCatching { observationSink?.invoke(JSONArray(durableSnapshot)) }
+        }
+        if(plan.strategyProfile==williamsTc2Profile && plan.signalType!="OPERATOR_FORCED_DIRECTION") {
+            williamsTc2TerminalSignalBlocker(currentIntents,plan.signalId)?.let {
+                return@synchronized safePreflightRejection(it)
+            }
+        }
         val isReversal=plan.reversalOwnerId.isNotBlank()
         if(isReversal && (plan.kind!=EntryKind.MARKET || plan.strategyProfile!=williamsTc2Profile ||
             plan.entryClientId.isNotBlank() || plan.reentryOwnerId.isNotBlank() ||
@@ -4250,14 +4919,14 @@ internal class NativeFuturesCampaignCoordinator(
 
         if(isAddition) {
             val campaignBlocker=futuresPortfolioRiskBlocker(plan.riskPct,
-                futuresCampaignRiskComponents(primary!!,currentIntents),maxTotalRiskPct=.006)
+                futuresCampaignQuoteRiskComponents(primary!!,currentIntents,preflightAccount.equityUsdt),maxTotalRiskPct=.006)
             if(campaignBlocker!=null) return@synchronized safePreflightRejection("CAMPAIGN_RISK_LIMIT: "+campaignBlocker)
         }
         // Sum active intent risk conservatively. Missing/invalid reservations cannot
         // silently free aggregate portfolio capacity.
         val reservedRiskPcts=(0 until currentIntents.length()).flatMap { i ->
             val row=currentIntents.optJSONObject(i) ?: error("Malformed Futures risk intent")
-            if(row.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(row)) futuresCampaignRiskComponents(row,currentIntents) else emptyList()
+            if(row.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(row)) futuresCampaignQuoteRiskComponents(row,currentIntents,preflightAccount.equityUsdt) else emptyList()
         }
         val riskBlocker = futuresPortfolioRiskBlocker(plan.riskPct, reservedRiskPcts)
         if (riskBlocker != null) return@synchronized safePreflightRejection(riskBlocker)
@@ -4297,6 +4966,7 @@ internal class NativeFuturesCampaignCoordinator(
             .put("trade_mode", plan.tradeMode)
             .put("wave_context_at_entry", plan.waveContext)
             .put("risk_budget_usdt", preflightAccount.equityUsdt * plan.riskPct)
+            .put("risk_quote_usdt", (preflightAccount.equityUsdt.toBigDecimal() * plan.riskPct.toBigDecimal()).toPlainString())
             .put("risk_equity_snapshot_usdt", preflightAccount.equityUsdt)
             .put("risk_available_snapshot_usdt", preflightAccount.availableUsdt)
             .put("risk_gross_stop_loss_usdt", riskCheck.grossStopLossUsdt)
@@ -4330,14 +5000,22 @@ internal class NativeFuturesCampaignCoordinator(
                 primary.put("edition_management",management)
             }
         }
+        // The same versioned SQLite journal commits intent, owner, client
+        // identity and quote-risk reserve. No second database or lease.
+        val durablePrepare = !isAddition && !isReversal && !reentry &&
+            plan.strategyProfile == williamsTc2Profile && journalSnapshot.revision != null
+        if (durablePrepare) intent.put("entry_dispatch_phase", ENTRY_PREPARED)
+            .put("entry_dispatch_prepared_at_ms", clock())
         currentIntents.put(intent)
-        saveIntents(currentIntents)
+        persistEntry()
         state = State.ENTRY_PENDING
         lastBlocker = "pending_entry_submission_in_progress"
 
         val adapter = adapterFactory()
         var orderSubmissionAttempted = false
         var finalContextCheckStarted = false
+        var tc2SourceReceipt: Tc2H1SourceReceipt? = null
+        val receiptRequired = requireTc2SourceReceipt
         try {
             // Signed reads refresh their own verified clock; avoid duplicate
             // /time probes before the isolated-leverage/STOP sequence.
@@ -4352,7 +5030,7 @@ internal class NativeFuturesCampaignCoordinator(
             }
             intent.put("confirmed_leverage", leverageConfirmation.getInt("leverage"))
                 .put("leverage_confirmed_at_ms", clock())
-            saveIntents(currentIntents)
+            persistEntry()
             finalContextCheckStarted = true
             check(entryTimePolicyProvider().allows(clock())) { "ENTRY_TIME_POLICY_BLOCKED_BEFORE_SUBMISSION" }
             if(requireM15FractalForAutomatedEntries && !isReversal && !isAddition && plan.signalType!="OPERATOR_FORCED_DIRECTION") {
@@ -4370,8 +5048,18 @@ internal class NativeFuturesCampaignCoordinator(
                     plan.executionSemantics,plan.referenceClose)==null) {
                     "H1_BOOK_PROOF_EXPIRED_BEFORE_SUBMISSION"
                 }
-                val verifier=bookH1EntryVerifier ?: error("H1_BOOK_FINAL_VERIFIER_REQUIRED")
-                verifier(plan)
+                if(!receiptRequired) {
+                    val verifier=bookH1EntryVerifier ?: error("H1_BOOK_FINAL_VERIFIER_REQUIRED")
+                    verifier(plan)
+                }
+            }
+            if(receiptRequired) {
+                val verifier=tc2SourceReceiptVerifier ?: error("TC2_CANONICAL_ADMISSION:RECEIPT_REQUIRED")
+                val receipt=verifier(plan)
+                receipt.blocker(plan)?.let { error(it) }
+                tc2SourceReceipt=receipt
+                intent.put("tc2_source_receipt",receipt.toJson())
+                persistEntry()
             }
             if(isReversal) checkBookReversalDoor(plan,currentIntents,adapter,true)?.let { error(it) }
             if(isAddition && plan.strategyProfile in williamsExecutionProfiles) {
@@ -4405,9 +5093,18 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("quantity", plan.quantity).put("price", plan.entryPrice).put("leverage", plan.leverage),
                 marginLiabilities, (System.nanoTime() - marginStartedNs) / 1_000_000L)
             intent.put("half_margin_proof", marginProof)
-            saveIntents(currentIntents)
+            persistEntry()
             check(marginProof.getBoolean("allowed")) { marginProof.getString("blocker") }
+            val riskEquity=minOf(marginFirst.equity,marginSecond.equity)
+            futuresQuoteRiskTransportBlocker(currentIntents,plan.clientId,riskEquity)?.let { error(it) }
+            intent.put("quote_risk_equity_usdt",riskEquity.toPlainString())
+                .put("quote_risk_verified_at_ms",clock())
+            persistEntry()
             adapter.halfMarginTransportFence = { params ->
+                if(receiptRequired) {
+                    val receipt=tc2SourceReceipt ?: error("TC2_CANONICAL_ADMISSION:RECEIPT_REQUIRED")
+                    receipt.blocker(plan)?.let { error(it) }
+                }
                 check(futuresHalfMarginLeaseFresh(marginStartedNs, System.nanoTime())) {
                     "FUTURES_HALF_MARGIN_UNKNOWN:STALE"
                 }
@@ -4425,6 +5122,15 @@ internal class NativeFuturesCampaignCoordinator(
                 if (plan.kind != EntryKind.MARKET) check(transportPrice?.toBigDecimalOrNull()?.compareTo(plan.entryPrice.toBigDecimal()) == 0) {
                     "FUTURES_HALF_MARGIN_UNKNOWN:TRANSPORT_PLAN_CHANGED"
                 }
+                // The same durable journal and signed equity basis are checked
+                // again after any rate/clock wait, before exposure mutation.
+                // The SQLite revision prevents stale writes and identical-byte ABA.
+                // Compare the committed snapshot, never reserialized JSON.
+                val durableRisk=executionStore.readVersionedState(intentsKey)
+                quoteRiskJournalConflict = durableRisk != journalSnapshot
+                check(!quoteRiskJournalConflict) { "QUOTE_RISK_LEDGER_JOURNAL_CHANGED" }
+                val durableRiskRows=JSONArray(checkNotNull(durableRisk.value))
+                futuresQuoteRiskTransportBlocker(durableRiskRows,plan.clientId,riskEquity)?.let { error(it) }
                 // The margin GETs (and a rate/clock wait) must not extend the
                 // lifetime of the earlier source/time admission.
                 check(entryTimePolicyProvider().allows(clock())) { "ENTRY_TIME_POLICY_BLOCKED_BEFORE_TRANSPORT" }
@@ -4442,6 +5148,14 @@ internal class NativeFuturesCampaignCoordinator(
                         clock(), plan.entryClientId, plan.reentryOwnerId, plan.executionSemantics, plan.referenceClose) == null) {
                         "H1_BOOK_PROOF_EXPIRED_BEFORE_TRANSPORT"
                     }
+            }
+            // Commit the conservative dispatch fence BEFORE entering the
+            // adapter. A crash from this point onward is UNKNOWN even when
+            // no socket was opened. Never infer absence from process memory.
+            if (durablePrepare) {
+                intent.put("entry_dispatch_phase", ENTRY_ARMED)
+                    .put("entry_dispatch_armed_at_ms", clock())
+                persistEntry()
             }
             orderSubmissionAttempted = true
             val result = when (plan.kind) {
@@ -4482,13 +5196,14 @@ internal class NativeFuturesCampaignCoordinator(
             val orderStatus = result.optString("status").ifBlank {
                 result.optString("algoStatus")
             }.uppercase(Locale.US)
+            if (durablePrepare) intent.put("entry_dispatch_phase", "ACKNOWLEDGED_V1")
             intent.put("exchange_status", orderStatus)
                 .put("order_status", orderStatus)
                 .put("campaign_status", "ENTRY_PENDING")
                 .put("exchange_order_id", result.optString("orderId", result.optString("algoId", "")))
                 .put("submitted_at_ms", clock())
                 .put("executed_qty",result.optString("executedQty","0"))
-            saveIntents(currentIntents)
+            persistEntry()
             lastBlocker = "entry pending exchange fill and confirmed protective stop"
             JSONObject()
                 .put("accepted", true)
@@ -4507,15 +5222,27 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("all_in_risk_pct", riskCheck.estimatedAllInRiskPct)
                     .put("initial_margin_usdt", riskCheck.initialMarginUsdt))
         } catch (failure: Exception) {
+            if (quoteRiskJournalConflict) {
+                // Preserve newer state even if the exchange already accepted our POST.
+                // A failed post-POST CAS is ambiguous, not a proven rejection or a retry.
+                val mayHaveSent = orderSubmissionAttempted && failure !is FuturesExposureNotSubmittedException
+                state = State.RECONCILE_REQUIRED
+                lastBlocker = "QUOTE_RISK_LEDGER_JOURNAL_CHANGED"
+                return@synchronized JSONObject().put("accepted",false)
+                    .put("safe_rejection",!mayHaveSent).put("mutation_attempted",true)
+                    .put("order_mutation_attempted",mayHaveSent).put("outcome_unknown",mayHaveSent)
+                    .put("state",state.name).put("blocker",lastBlocker).put("error",lastBlocker)
+            }
             if (!orderSubmissionAttempted || failure is FuturesExposureNotSubmittedException) {
                 // Account configuration can fail or time out, but no entry was
                 // sent. Do not reserve a phantom SUBMISSION_UNKNOWN order.
+                if (durablePrepare) intent.put("entry_dispatch_phase", "NOT_SENT_V1")
                 intent.put("exchange_status", "REJECTED")
                     .put("order_status", "REJECTED")
                     .put("entry_submission_attempted",false).put("executed_qty","0")
                     .put("campaign_status", "CLOSED_OR_STOPPED")
                     .put("error", failure.message ?: failure.javaClass.simpleName)
-                saveIntents(currentIntents)
+                persistEntry()
                 state = State.RECONCILE_REQUIRED
                 lastBlocker = if(finalContextCheckStarted) "FUTURES_ENTRY_CONTEXT_REJECTED: "+safeDiagnosticText(intent.optString("error"))
                     else "futures_account_configuration_failed_before_order"
@@ -4529,7 +5256,7 @@ internal class NativeFuturesCampaignCoordinator(
                 .put("campaign_status", "ENTRY_PENDING")
                 .put("error", failure.message ?: failure.javaClass.simpleName)
                 .put("failed_at_ms", clock())
-            saveIntents(currentIntents)
+            persistEntry()
             state = State.RECONCILE_REQUIRED
             lastBlocker = "ambiguous_entry_submission_reconcile_before_any_retry"
             JSONObject()
@@ -4541,7 +5268,7 @@ internal class NativeFuturesCampaignCoordinator(
     }
 
     /** Cancel unfilled entries on STOP/KILL without retrying ambiguous mutations. */
-    fun cancelPendingEntries(reason: String, onlySymbol: String? = null): JSONObject = synchronized(lock) {
+    fun cancelPendingEntries(reason: String, onlySymbol: String? = null): JSONObject = synchronized(mutationLock) {
         val adapter = adapterFactory()
         val all = intents()
         val openPositions = adapter.positions()
@@ -4557,6 +5284,7 @@ internal class NativeFuturesCampaignCoordinator(
         }
         try {
             val failures = mutableListOf<String>()
+            var pendingFillReconciliation = false
             fun persistConfirmedCancellation(
                 intent: JSONObject,
                 symbol: String,
@@ -4597,14 +5325,19 @@ internal class NativeFuturesCampaignCoordinator(
                     .mapNotNull { key -> confirmedOrder?.optString(key)?.toBigDecimalOrNull() }
                     .any { it.signum() > 0 }
                 val priorCancelStatus = intent.optString("cancel_prior_order_status").uppercase(Locale.US)
-                val possiblePartialFill = exchangeStatus == "FINISHED" || reportedExecuted ||
+                val possiblePartialFill = exchangeStatus in setOf("FILLED", "FINISHED") || reportedExecuted ||
                     priorCancelStatus == "PARTIALLY_FILLED" ||
                     campaignLifecycleStatus(intent) == "FILL_CONFIRMATION_PENDING"
                 val campaignStatus = when {
                     liveAmount.signum() != 0 -> "POSITION_OPEN"
                     possiblePartialFill -> "FILL_CONFIRMATION_PENDING"
-                    else -> "CLOSED_OR_STOPPED"
+                    confirmedOrder != null && futuresTerminalEntryProvenUnfilled(intent, confirmedOrder) -> "CLOSED_OR_STOPPED"
+                    else -> {
+                        intent.put("cancel_observed_terminal_status", exchangeStatus)
+                        throw IOException("ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN: $symbol/$clientId")
+                    }
                 }
+                if (campaignStatus == "FILL_CONFIRMATION_PENDING") pendingFillReconciliation = true
                 val nowMs = clock()
                 intent.put("exchange_status", exchangeStatus)
                     .put("order_status", exchangeStatus)
@@ -4627,11 +5360,21 @@ internal class NativeFuturesCampaignCoordinator(
                 val status = exchangeOrderStatus(intent)
                 if (status !in activeStatuses) continue
                 val clientId = intent.optString("client_id")
+                // A cancel request must not destroy the durable PREPARED proof or
+                // convert an unresolved entry submission into a cancellation attempt.
+                // Reconciliation owns the exact signed lookup, position/STOP proof,
+                // and (only for never-dispatched entries) safe reserve release.
+                // Until then keep the original intent bytes and prohibit DELETE.
+                if (status == "SUBMISSION_UNKNOWN") {
+                    failures += "$symbol/$clientId: ENTRY_SUBMISSION_RECONCILE_BEFORE_CANCEL"
+                    continue
+                }
                 var confirmedLiveOrderStatusForCancel: String? = null
                 try {
-                if (status == "CANCEL_SUBMISSION_UNKNOWN") {
-                    // A previous cancellation may have reached Binance before process death.
-                    // Query the exchange; never issue the same cancel again blindly.
+                if (status in activeStatuses) {
+                    // The local NEW status can be stale too. Always obtain a fresh
+                    // exact signed observation before DELETE; an already terminal
+                    // parent must not be overwritten by a speculative cancel.
                     val observed = when (intent.optString("kind")) {
                         EntryKind.LIMIT.name, EntryKind.MARKET.name -> runCatching { adapter.order(symbol, clientId) }.getOrNull()
                         EntryKind.STOP.name, EntryKind.TAKE_PROFIT.name ->
@@ -4648,7 +5391,7 @@ internal class NativeFuturesCampaignCoordinator(
                         continue
                     }
                     if (observedStatus !in setOf(
-                            "NEW", "PENDING", "WORKING", "PARTIALLY_FILLED", "ACCEPTED", "TRIGGERED"
+                            "NEW", "PENDING", "WORKING", "PARTIALLY_FILLED", "ACCEPTED"
                         )
                     ) {
                         throw IOException("Cancellation outcome for $clientId remains ambiguous (observed status=$observedStatus); no cancel retry sent")
@@ -4700,11 +5443,12 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("reason", reason).put("blocker", lastBlocker)
                     .put("errors", JSONArray().apply { failures.forEach { put(it) } })
             }
-            state = if (openSymbols.isEmpty()) State.READY else State.RECONCILE_REQUIRED
-            lastBlocker = if (openSymbols.isEmpty()) null
-                else "open_positions_require_protection_reconciliation_after_pending_entry_cancellation"
-            JSONObject().put("ok", true).put("state", state.name).put("reason", reason)
-                .put("positions_require_reconciliation", openSymbols.isNotEmpty())
+            val needsReconcile = openSymbols.isNotEmpty() || pendingFillReconciliation
+            state = if (needsReconcile) State.RECONCILE_REQUIRED else State.READY
+            lastBlocker = if (needsReconcile)
+                "open_or_unresolved_fills_require_reconciliation_after_pending_entry_cancellation" else null
+            JSONObject().put("ok", !pendingFillReconciliation).put("state", state.name).put("reason", reason)
+                .put("positions_require_reconciliation", needsReconcile)
                 .put("blocker", lastBlocker ?: JSONObject.NULL)
         } catch (failure: Exception) {
             state = State.RECONCILE_REQUIRED
@@ -4722,7 +5466,7 @@ internal class NativeFuturesCampaignCoordinator(
         newStopPrice: String,
         clientAlgoId: String,
         reason: String = "UNSPECIFIED_STRUCTURAL_TRAIL"
-    ): JSONObject = synchronized(lock) {
+    ): JSONObject = synchronized(mutationLock) {
         val foreignOrderRiskOnly = state in setOf(State.RECONCILE_REQUIRED, State.POSITION_UNPROTECTED) &&
             clientAlgoId.startsWith("W2T_") &&
             externalStopManagementVerifiedAtMs>0L &&
@@ -4994,7 +5738,7 @@ internal class NativeFuturesCampaignCoordinator(
     private fun closePositionInternal(
         symbol:String,direction:Direction,quantity:String,clientOrderId:String,reason:String,
         partialReduction:Boolean,riskEmergencyVerified:Boolean
-    ): JSONObject = synchronized(lock) {
+    ): JSONObject = synchronized(mutationLock) {
         require(symbol in allowedSymbols)
         require(quantity.toBigDecimalOrNull()?.signum() == 1)
         require(clientOrderId.matches(Regex("[A-Za-z0-9_./:-]{1,36}")))
@@ -5203,20 +5947,20 @@ internal class NativeFuturesCampaignCoordinator(
                     return@synchronized JSONObject().put("ok",false).put("state",state.name)
                         .put("safe_rejection",true).put("mutation_attempted",false)
                         .put("blocker",blocker).put("symbol",symbol)
-                // TC2 ch.12 PDF 153-165: a triggered opposing Wise Man is
-                // an EXIT/REVERSAL even when the old campaign has a loss.
-                // Never turn an engineering profit-only overlay into a
-                // fabricated book veto. Retain all signed owner/quantity,
-                // H1/CONTRACT trigger, reduce-only and STOP safety checks.
-                // Bid/ask must still be sane before any exchange mutation;
-                // a MARK snapshot alone is not an executable quote.
+                // POLICY U is the active production user contract: a valid
+                // opposite signal is not permission to realize a losing campaign.
+                // The 0.35% reserve is an engineering cost approximation, not TC2.
+                // POLICY T is isolated to research and is never used here.
+                // Initial/trailing STOPs, structural exits, manual exits and
+                // emergency reductions do not pass through this discretionary guard.
                 val (bidNow,askNow)=adapterPreflight.bestBidAsk(symbol)
-                val quoteBlocker=williamsTc2OppositeExitQuoteBlocker(
-                    direction.name,markNow,bidNow,askNow)
-                if(quoteBlocker!=null)
+                val entryNow=liveForSymbol.single().first.optString("entryPrice").toDoubleOrNull() ?: Double.NaN
+                val policyBlocker=williamsTc2UserPolicyOppositeExitBlocker(
+                    direction.name,entryNow,markNow,bidNow,askNow)
+                if(policyBlocker!=null)
                     return@synchronized JSONObject().put("ok",false).put("state",state.name)
                         .put("safe_rejection",true).put("mutation_attempted",false)
-                        .put("blocker",quoteBlocker).put("symbol",symbol)
+                        .put("blocker",policyBlocker).put("symbol",symbol)
             }
             if(ntdBookExit) (bookNtdExitVerifier ?: error("NTD_FINAL_EXIT_VERIFIER_REQUIRED"))(
                 JSONObject(managedEntry!!.toString()),reason)
@@ -5649,7 +6393,7 @@ internal class NativeFuturesCampaignCoordinator(
 
     /** GET-only closure backfill. Its evidence never grants trade ownership or
      * authorizes an exchange mutation. Unknown history remains visible as unknown. */
-    fun refreshOperatorClosedTradeHistory() = synchronized(lock) {
+    fun refreshOperatorClosedTradeHistory() = synchronized(mutationLock) {
         val rows=operatorSupervisions()
         if((0 until rows.length()).none { rows.getJSONObject(it).optString("state")=="CLOSED_PENDING_EVIDENCE" })
             return@synchronized
@@ -5693,7 +6437,7 @@ internal class NativeFuturesCampaignCoordinator(
 
     fun recordOperatorSupervisionObservation(
         symbol:String, status:String, reason:String, closedBarAtMs:Long=0L, proposedStop:Double?=null
-    ) = synchronized(lock) {
+    ) = synchronized(mutationLock) {
         require(status in setOf("WAITING_FOR_FIRST_CLOSED_H1","WAITING_FOR_STRUCTURE",
             "STOP_PROPOSED","TRAILED","RECOVERED","BLOCKED"))
         val rows=operatorSupervisions()
@@ -5724,7 +6468,7 @@ internal class NativeFuturesCampaignCoordinator(
     fun enrollAutonomousRecoveredStopOnly(
         symbol:String, direction:String, observedQuantity:String,
         observedEntry:String, observedStop:String
-    ):JSONObject = synchronized(lock) {
+    ):JSONObject = synchronized(mutationLock) {
         require(symbol in allowedSymbols && direction in setOf("LONG","SHORT")) {
             "AUTONOMOUS_RECOVERY_SYMBOL_OR_DIRECTION_REJECTED"
         }
@@ -5837,7 +6581,7 @@ internal class NativeFuturesCampaignCoordinator(
     fun approveOperatorStopSupervision(
         symbol: String, quantity: String, entryPrice: String, stopPrice: String,
         confirmation: String
-    ): JSONObject = synchronized(lock) {
+    ): JSONObject = synchronized(mutationLock) {
         require(confirmation == "СОПРОВОЖДАТЬ ТОЛЬКО СТОП") {
             "Подтвердите режим сопровождения без новых входов и рыночных закрытий"
         }
@@ -5936,7 +6680,7 @@ internal class NativeFuturesCampaignCoordinator(
      */
     fun trailOperatorSupervisedStop(
         symbol:String, direction:Direction, proposedStop:String, newClientId:String
-    ):JSONObject = synchronized(lock) {
+    ):JSONObject = synchronized(mutationLock) {
         require(symbol in allowedSymbols && newClientId.startsWith("W2T_") &&
             newClientId.matches(Regex("[A-Za-z0-9_./:-]{1,36}")))
         val rows = operatorSupervisions()
@@ -6104,7 +6848,7 @@ internal class NativeFuturesCampaignCoordinator(
      * uncertain absence requires a later signed query and cancellation fence.
      * A confirmed new stop is always required before deleting the ORIGINAL stop.
      */
-    fun recoverOperatorSupervisedStop(symbol:String):JSONObject = synchronized(lock) {
+    fun recoverOperatorSupervisedStop(symbol:String):JSONObject = synchronized(mutationLock) {
         val rows=operatorSupervisions()
         val record=(0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
             .singleOrNull { it.optString("symbol")==symbol && it.optString("state")=="REPLACEMENT_UNRESOLVED" }
@@ -6284,7 +7028,7 @@ internal class NativeFuturesCampaignCoordinator(
             "pending_absent_since_ms")) record.remove(key)
     }
 
-    fun saveManagementState(symbol:String, clientId:String, state:JSONObject) = synchronized(lock) {
+    fun saveManagementState(symbol:String, clientId:String, state:JSONObject) = synchronized(mutationLock) {
         val all=intents()
         val owner=(0 until all.length()).mapNotNull { all.optJSONObject(it) }.singleOrNull {
             it.optString("client_id")==clientId && it.optString("symbol")==symbol && it.optString("intent_role","ENTRY")=="ENTRY"
@@ -6479,6 +7223,10 @@ internal class NativeFuturesCampaignCoordinator(
 
     private fun intents(): JSONArray {
         val raw = executionStore.readState(intentsKey) ?: "[]"
+        return intents(raw)
+    }
+
+    private fun intents(raw: String): JSONArray {
         return try {
             JSONArray(raw)
         } catch (failure: Exception) {
@@ -6488,12 +7236,11 @@ internal class NativeFuturesCampaignCoordinator(
         }
     }
 
-    private fun saveIntents(array: JSONArray) {
+    private fun saveIntents(array: JSONArray, durableSnapshot: String = array.toString()) {
         // Serialize once. This hot path runs inside signed reconciliation,
         // where the journal may hold hundreds of historical campaigns.
         // Re-encoding the entire JSONArray for the observer doubled allocation
         // pressure and could delay exchange-position/STOP supervision.
-        val durableSnapshot = array.toString()
         check(executionStore.writeState(intentsKey, durableSnapshot)) {
             "SQLite commit failed while persisting Futures execution intents; order mutation is blocked"
         }

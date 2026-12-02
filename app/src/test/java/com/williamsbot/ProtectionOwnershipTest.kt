@@ -12,10 +12,21 @@ class ProtectionOwnershipTest {
     @Test
     fun onlyExplicitBinanceOrderNotFoundResponsesAreClassifiedAsAbsent() {
         assertTrue(isDefinitiveBinanceOrderNotFound(
-            java.io.IOException("""Binance USD-M Futures HTTP 400: {"code":-2013,"msg":"Order does not exist."}""")
+            FuturesHttpException(400,-2013,"Order does not exist.","/fapi/v1/order")
         ))
         assertTrue(isDefinitiveBinanceOrderNotFound(
-            java.io.IOException("""Binance USD-M Futures HTTP 400: {"code":-2011,"msg":"Unknown order sent."}""")
+            FuturesHttpException(400,-2011,"Unknown order sent.","/fapi/v1/algoOrder")
+        ))
+        for (status in listOf(200, 418, 429, 500, 503)) {
+            assertFalse(isDefinitiveBinanceOrderNotFound(
+                FuturesHttpException(status,-2013,"Order does not exist.","/fapi/v1/order")
+            ))
+        }
+        assertFalse(isDefinitiveBinanceOrderNotFound(
+            FuturesHttpException(400,-2013,"Order does not exist.","/fapi/v1/time")
+        ))
+        assertFalse(isDefinitiveBinanceOrderNotFound(
+            java.io.IOException("""Binance USD-M Futures HTTP 400: {"code":-2013,"msg":"Order does not exist."}""")
         ))
         assertFalse(isDefinitiveBinanceOrderNotFound(
             java.io.IOException("timeout while querying order")

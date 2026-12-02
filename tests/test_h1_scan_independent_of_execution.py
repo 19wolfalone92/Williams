@@ -61,20 +61,30 @@ def test_next_day_hard_pause_is_utc_and_does_not_block_read_only_scan():
     assert 'UTC_00_00_AUTOMATIC_IF_EXCHANGE_CLOCK_VERIFIED' in RUNTIME
 
 
-def test_scan_uses_the_verified_h1_startup_cache_limit_and_does_not_force_180_bar_rest_reads():
-    # Startup verifies and persists 150 H1 closed bars. Requiring 180 on every
-    # scan misses a valid 150-bar cache and can stall all 10 charts when
-    # Demo REST returns an occasional empty success response.
-    scan_source = RUNTIME.split('private fun performCampaignScan()', 1)[1].split(
-        'val ranked = mutableListOf<BaseAnalysis>()', 1
-    )[0]
-    assert 'val candles = fetchCandles(symbol, "1h", 150)' in scan_source
-    # Optimized scanner may reuse the already verified closed 150-bar H1 series.
-    # On partial history, stale candles, or failed exchange-clock freshness,
-    # it must fall back to the original fresh read instead of accepting old data.
+def test_scan_uses_verified_warmup_and_bounded_recovery_not_arbitrary_rest_reads():
+    # The scanner now requires the existing canonical 500-closed-bar warm-up;
+    # 150 is only the compact UI projection. A current complete durable cache
+    # must return before any REST read, and only insufficient history can cause
+    # one bounded larger fetch. No extra per-symbol 180-bar request.
+    scanner = RUNTIME.split('private fun performCampaignScan()', 1)[1].split(
+        'private fun ', 1)[0]
+    readiness = (ROOT / 'app/src/main/java/com/williamsbot/WilliamsScannerH1Readiness.kt').read_text(encoding='utf-8')
+    math = (ROOT / 'app/src/main/java/com/williamsbot/IncrementalWilliamsMath.kt').read_text(encoding='utf-8')
+    fetch = RUNTIME.split('private fun fetchCandles(', 1)[1].split('private fun ', 1)[0]
+    assert 'val candles = loadScannerH1History(' in scanner
+    assert 'fetchCandles(symbol, "1h", WILLIAMS_ALLIGATOR_WARMUP_BARS, rawLimit)' in scanner
+    assert 'WILLIAMS_ALLIGATOR_WARMUP_BARS = 500' in math
+    assert 'fetch(WILLIAMS_ALLIGATOR_WARMUP_BARS + 2)' in readiness
+    assert 'if (!canonicalAlligatorWarmupReady(candles.size)) candles = fetch(1000)' in readiness
+    assert readiness.count('fetch(1000)') == 1
+    assert 'check(reason == null)' in readiness
+    assert 'candleSeriesCurrent(' in fetch
+    assert 'durable.continuous' in fetch
+    assert 'closed.size>=effectiveLimit' in fetch.replace(' ', '')
+    assert fetch.index('return closed') < fetch.index('val sourceLimit')
+    # Compact chart projection must not become the full scanner input.
     assert 'primary.size >= 150' in RUNTIME
     assert 'candleSeriesCurrent(primary, "1h", futuresMarketData.exchangeNowMs())' in RUNTIME
     assert 'primary.takeLast(150) else fetchCandles(primarySymbol, "1h", 150)' in RUNTIME
     assert 'primaryCandles = if (primary != null' in RUNTIME
-    # Position management correctly retains an independent 180-bar requirement.
-    assert 'val candles = fetchCandles(symbol, "1h", 180)' not in scan_source
+    assert 'val candles = fetchCandles(symbol, "1h", 180)' not in scanner

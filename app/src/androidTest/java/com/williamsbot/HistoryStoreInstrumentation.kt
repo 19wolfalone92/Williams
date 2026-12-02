@@ -10,7 +10,9 @@ import android.os.Bundle
  * never the operator's application database, credentials or exchange.
  */
 class HistoryStoreInstrumentation : Instrumentation() {
+    private var testArguments = Bundle()
     override fun onCreate(arguments: Bundle?) {
+        testArguments = arguments ?: Bundle()
         super.onCreate(arguments)
         start()
     }
@@ -18,7 +20,65 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if(testArguments.getString("r67_mode")=="causal_lifecycle_probe") {
+                val caseId=requireNotNull(testArguments.getString("case_id"))
+                check(caseId in setOf("R44-079","R44-119","R44-053","R44-125"))
+                val extendedDigests=if(caseId in setOf("R44-053","R44-125"))
+                    listOf("r65-synchronized-tape-24h.json","r63-original-history.json","original-mark1m-15-symbols.json","original-funding-15-symbols.json")
+                        .associateWith { requireNotNull(testArguments.getString("r70_"+it)) }
+                    else null
+                val observationMs=R71ObservationControl.parse(testArguments.getString("observation_ms"),extendedDigests!=null)
+                val replayStartMs=testArguments.getString("start_ms")?.toLongOrNull()
+                val clockHandshake=testArguments.getString("clock_handshake")=="true"
+                RuntimeNetworkQualification(this,caseId,true,observationMs,replayStartMs,clockHandshake,extendedDigests).run()
+                result.putString("stream","\nR67_CORE_CAMPAIGN_OBSERVED $caseId\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
+            if(testArguments.getString("r65_mode")=="admission_observation") {
+                val caseId=requireNotNull(testArguments.getString("case_id"))
+                check(caseId in setOf("R44-079","R44-119"))
+                RuntimeNetworkQualification(this,caseId).run()
+                result.putString("stream","\nR65_PENDING_ACK_CANCEL_OBSERVED $caseId\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
+            if (testArguments.getString("r63_mode") == "runtime") {
+                RuntimeNetworkQualification(this).run()
+                result.putString("stream", "\nR63_RUNTIME_NETWORK_OBSERVED\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
+            if (testArguments.getString("r62_mode") == "writer_recovery") {
+                val direction = NativeFuturesCampaignCoordinator.Direction.valueOf(
+                    requireNotNull(testArguments.getString("direction")))
+                val report = NativeReconciliationQualification(targetContext,direction).runWriter()
+                result.putString("stream", "\nR62_NATIVE_WRITER_PASS " + report.getString("direction") + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
+            if (testArguments.getString("r61_mode") == "native_reconciliation") {
+                val report = NativeReconciliationQualification(targetContext).run()
+                result.putString("stream", "\nR61_NATIVE_RECONCILIATION_PASS " + report.getJSONArray("cases").length() + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
+            if (testArguments.getString("r60_mode") == "historical_scanner") {
+                val report=NativeScannerQualification(targetContext).run()
+                result.putString("stream","\nR60_NATIVE_SCANNER_OBSERVED "+report.getString("case_id")+"\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
+            if (testArguments.containsKey("r58_mode")) {
+                val report = OutboxCrashQualification(targetContext, testArguments).run()
+                result.putString("stream", "\nR58_CRASH_RECOVERY_PASS\n" + report.toString() + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             exerciseHistory()
+            exerciseExecutionRevision()
+            exerciseRecursiveChartCheckpoint()
+            exerciseScannerHistoryRecovery()
             result.putString("history_result","HISTORY_SQLITE_PASS")
             result.putString("stream","\nHISTORY_SQLITE_PASS\n")
             finish(Activity.RESULT_OK,result)
@@ -26,6 +86,140 @@ class HistoryStoreInstrumentation : Instrumentation() {
             result.putString("stream","\nHISTORY_SQLITE_FAIL: "+failure.stackTraceToString()+"\n")
             finish(Activity.RESULT_CANCELED,result)
         }
+    }
+
+    /** Same durable store and readiness loader used by NativeEngine, with a bounded
+     * offline data source. This does not claim network or process-kill coverage. */
+    private fun exerciseScannerHistoryRecovery() {
+        val app = targetContext
+        val name = "williams_scanner_r55_instrumentation.db"
+        val symbol = "BTCUSDT"
+        val hour = 3_600_000L
+        val cutoff = 1001L * hour
+        fun candle(n: Long) = MarketHistoryStore.Candle(n*hour,100.0,101.0,99.0,100.0,1.0,(n+1)*hour-1)
+        fun rows(store: MarketHistoryStore): List<CandleN> {
+            val snapshot = store.loadRecentSnapshot(symbol,"1h",500)
+            check(snapshot.continuous)
+            return snapshot.candles.map { CandleN(it.openTime,it.open,it.high,it.low,it.close,it.volume) }
+        }
+        app.deleteDatabase(name)
+        try {
+            val reads = mutableListOf<Int>()
+            MarketHistoryStore(app,name).use { store ->
+                store.upsertBatch(symbol,"1h",(502L..1000L).map { candle(it) })
+                check(rows(store).size == 499)
+                val recovered = loadScannerH1History({ limit ->
+                    reads += limit
+                    if (limit == 1000) store.upsertBatch(symbol,"1h",listOf(candle(501)))
+                    rows(store)
+                }, { cutoff })
+                check(recovered.size == 500 && reads == listOf(502,1000))
+                check(store.count(symbol,"1h") == 500L)
+            }
+            MarketHistoryStore(app,name).use { reopened ->
+                val restarted = loadScannerH1History({ limit ->
+                    check(limit == 502)
+                    rows(reopened)
+                }, { cutoff })
+                check(restarted.size == 500)
+                check(scannerH1HistoryBlocker(restarted, cutoff+hour) == "H1_SNAPSHOT_STALE")
+            }
+        } finally { app.deleteDatabase(name) }
+    }
+
+    private fun exerciseExecutionRevision() {
+        val app = targetContext
+        val name = "williams_execution_revision_instrumentation.db"
+        val key = "futures_campaign_intents_v2"
+        app.deleteDatabase(name)
+        try {
+            // Actual v2 schema with an existing intent journal, then upgrade in place.
+            app.openOrCreateDatabase(name, 0, null).use { db ->
+                db.execSQL("CREATE TABLE runtime_state(state_key TEXT PRIMARY KEY NOT NULL,state_value TEXT NOT NULL,updated_at_ms INTEGER NOT NULL)")
+                db.execSQL("INSERT INTO runtime_state VALUES(?,?,?)", arrayOf<Any>(key,"[]",1L))
+                db.version = 2
+            }
+            FuturesExecutionStore(app,name).use { first ->
+                val base = first.readVersionedState(key)
+                check(base.value == "[]" && base.revision == 1L)
+                FuturesExecutionStore(app,name).use { second ->
+                    check(second.compareAndSwapState(key,base,"[]")?.revision == 2L)
+                    check(first.compareAndSwapState(key,base,"[]") == null)
+                    val current = first.readVersionedState(key)
+                    check(current.value == "[]" && current.revision == 2L)
+                    // Invalid intent projection must roll back both bytes and revision.
+                    check(first.compareAndSwapState(key,current,"not-json") == null)
+                    check(second.readVersionedState(key) == current)
+                    check(first.compareAndSwapState(key,current,"[]")?.revision == 3L)
+                }
+            }
+            FuturesExecutionStore(app,name).use { restarted ->
+                check(restarted.readVersionedState(key) == FuturesStateSnapshot("[]",3L))
+            }
+        } finally {
+            app.deleteDatabase(name)
+        }
+    }
+
+    private fun exerciseRecursiveChartCheckpoint() {
+        val app=targetContext
+        val name="williams_recursive_chart_instrumentation.db"
+        val symbol="BTCUSDT"
+        val frame="1h"
+        val h=3_600_000L
+        fun candle(n:Long,price:Double=100.0+n/10.0)=MarketHistoryStore.Candle(
+            n*h,price,price+1.0,price-1.0,price,5.0,(n+1)*h-1L)
+        fun med(snapshot:MarketHistoryStore.CandleSnapshot)=snapshot.candles.map {
+            ClosedMedianBar(it.openTime,(it.high+it.low)/2.0)
+        }
+        app.deleteDatabase(name)
+        try {
+            // Simulate v6-to-v7 migration on the existing history database.
+            MarketHistoryStore(app,name).use { store ->
+                store.upsertBatch(symbol,frame,(1L..500L).map { candle(it) })
+            }
+            SQLiteDatabase.openDatabase(app.getDatabasePath(name).path,null,
+                SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.execSQL("DROP TABLE recursive_chart_checkpoint")
+                db.version=6
+            }
+            val initial=MathStateProbe()
+            MarketHistoryStore(app,name).use { store ->
+                val snapshot=store.loadRecentSnapshot(symbol,frame,500)
+                val key="$symbol:$frame:seed=${snapshot.seedRevision}"
+                val state=IncrementalWilliamsMath()
+                initial.seed=state.update(key,med(snapshot))
+                initial.revision=snapshot.seedRevision
+                val payload=requireNotNull(state.checkpoint())
+                check(store.saveRecursiveChartCheckpoint(snapshot,payload))
+                store.upsertBatch(symbol,frame,listOf(candle(501)))
+                check(!store.saveRecursiveChartCheckpoint(snapshot,payload))
+            }
+            MarketHistoryStore(app,name).use { store ->
+                val snapshot=store.loadRecentSnapshot(symbol,frame,500)
+                check(snapshot.seedRevision==initial.revision)
+                val key="$symbol:$frame:seed=${snapshot.seedRevision}"
+                val bytes=checkNotNull(store.loadRecursiveChartCheckpoint(symbol,frame,
+                    snapshot.seedRevision,snapshot.revision,snapshot.candles.last().openTime))
+                val state=IncrementalWilliamsMath()
+                check(state.restore(key,bytes))
+                val full=store.loadRecentSnapshot(symbol,frame,501)
+                val expected=IncrementalWilliamsMath().update(key,med(full)).takeLast(500)
+                check(state.update(key,med(snapshot))==expected)
+                check(state.appendedPoints==1L)
+                check(store.saveRecursiveChartCheckpoint(snapshot,checkNotNull(state.checkpoint())))
+                store.upsertBatch(symbol,frame,listOf(candle(10,102.0)))
+                val corrected=store.loadRecentSnapshot(symbol,frame,500)
+                check(corrected.seedRevision==initial.revision+1L)
+                check(store.loadRecursiveChartCheckpoint(symbol,frame,corrected.seedRevision,
+                    corrected.revision,corrected.candles.last().openTime)==null)
+            }
+        } finally { app.deleteDatabase(name) }
+    }
+
+    private class MathStateProbe {
+        var seed:List<WilliamsMathPoint> = emptyList()
+        var revision:Long=0L
     }
 
     private fun exerciseHistory() {

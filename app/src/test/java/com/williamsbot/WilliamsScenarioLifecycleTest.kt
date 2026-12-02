@@ -81,4 +81,81 @@ class WilliamsScenarioLifecycleTest {
         assertNotNull(williamsScenarioOpposition("LONG",18*hour,listOf(source),emptyList(),100.0,21*hour))
         assertNull(williamsScenarioOpposition("LONG",18*hour,listOf(source.copy(profile="TC2_THREE_WISE_MEN")),emptyList(),100.0,21*hour))
     }
+
+    @Test fun restingTc2LevelLifecycleUsesObjectivePriceEvidenceAtAllAges() {
+        val now=1000*hour+1000L
+        for(side in listOf("LONG","SHORT")) for(age in listOf(1,5,20,25))
+            for(case in listOf("WAITING","INVALIDATED","TRIGGERED","AMBIGUOUS","GAP")) {
+                val signalAt=1000*hour-(age+1)*hour
+                val long=side=="LONG"
+                val trigger=if(long) 105.0 else 95.0
+                val stop=if(long) 95.0 else 105.0
+                val history=(0 until 60).map { i ->
+                    WilliamsWaveBar((940+i)*hour,100.0,101.0,99.0,100.0,1.0)
+                }.toMutableList()
+                val idx=history.indexOfFirst { it.t==signalAt+hour }
+                val time=history[idx].t
+                when(case) {
+                    "INVALIDATED" -> history[idx]=WilliamsWaveBar(time,100.0,if(long) 101.0 else 106.0,if(long) 94.0 else 99.0,100.0,1.0)
+                    "TRIGGERED" -> history[idx]=WilliamsWaveBar(time,100.0,if(long) 106.0 else 101.0,if(long) 99.0 else 94.0,100.0,1.0)
+                    "AMBIGUOUS" -> history[idx]=WilliamsWaveBar(time,100.0,106.0,94.0,100.0,1.0)
+                    "GAP" -> history.removeAt(idx)
+                }
+                val event=pendingTc2LevelEvent(side,signalAt,trigger,stop,100.0,history,now)
+                assertEquals("$side/$age/$case",if(case=="GAP") "UNVERIFIED" else case,event.state)
+                val expected=if(case=="INVALIDATED") "H1_PARENT_STRUCTURAL_INVALIDATION" else null
+                for(family in listOf("REVERSAL","SUPER_AO","FRACTAL")) {
+                    assertEquals(expected,pendingTc2CancelReason(event,family,side,trigger,100.0))
+                }
+                if(case=="WAITING") {
+                    assertEquals(if(long) "H1_FRACTAL_NOT_ABOVE_TEETH" else "H1_FRACTAL_NOT_BELOW_TEETH",
+                        pendingTc2CancelReason(event,"FRACTAL",side,trigger,if(long) 106.0 else 94.0))
+                    assertNull(pendingTc2CancelReason(event,"FRACTAL",side,trigger,Double.NaN))
+                }
+            }
+    }
+    @Test fun wm3PlannedStopIsNotUnfilledSignalInvalidation() {
+        val now=1000*hour+1000L
+        val at=995*hour
+        for(side in listOf("LONG","SHORT")) {
+            val long=side=="LONG"
+            val trigger=if(long) 105.0 else 95.0
+            val stop=if(long) 95.0 else 105.0
+            val family=if(long) "FRACTAL" else "SHORT_FRACTAL"
+            val history=(0 until 60).map { i ->
+                val t=(940+i)*hour
+                WilliamsWaveBar(t,100.0,if(!long && t==at+hour) 106.0 else 101.0,
+                    if(long && t==at+hour) 94.0 else 99.0,100.0,1.0)
+            }
+            val parent=WilliamsH1Parent("wm3",side,at,trigger,stop,Long.MAX_VALUE)
+            assertEquals("H1_PARENT_STRUCTURAL_INVALIDATION",williamsH1ParentInvalidation(parent,history,100.0,now))
+            assertNull(williamsH1ParentInvalidation(parent,history,100.0,now,protectiveBoundaryActive=false))
+            assertNotNull(williamsH1ParentInvalidation(parent.copy(invalidation=trigger),history,100.0,now,protectiveBoundaryActive=false))
+            val waiting=pendingTc2LevelEvent(side,at,trigger,stop,100.0,history,now,family)
+            assertEquals("WAITING",waiting.state)
+            assertNull(pendingTc2CancelReason(waiting,family,side,trigger,100.0))
+            assertEquals("INVALIDATED",pendingTc2LevelEvent(side,at,trigger,stop,100.0,history,now,"REVERSAL").state)
+            val both=history.map { if(it.t==at+hour) it.copy(h=106.0,l=94.0) else it }
+            assertEquals("AMBIGUOUS",pendingTc2LevelEvent(side,at,trigger,stop,100.0,both,now,family).state)
+            val triggered=history.map { if(it.t==at+2*hour) it.copy(h=if(long) 106.0 else 101.0,l=if(long) 99.0 else 94.0) else it }
+            assertEquals("TRIGGERED",pendingTc2LevelEvent(side,at,trigger,stop,100.0,triggered,now,family).state)
+            assertEquals("UNVERIFIED",pendingTc2LevelEvent(side,at,trigger,stop,100.0,history.filter { it.t!=at+hour },now,family).state)
+        }
+    }
+    @Test fun zeroExpiryMeansCausalValidityCanSurviveTwentyFiveBars() {
+        val signalClosed=2*hour
+        val scopeStarted=hour
+        val bars=(0 until 25).map { i ->
+            WilliamsWaveBar(signalClosed+i*hour,100.0,101.0,99.0,100.0,1.0)
+        }
+        val waiting=evaluateWilliamsLevelEvent("LONG",105.0,signalClosed,scopeStarted,
+            100.0,bars,27*hour,0L,hour,95.0)
+        assertEquals("WAITING",waiting.state)
+        val triggered=bars.dropLast(1)+WilliamsWaveBar(26*hour,100.0,106.0,99.0,105.0,1.0)
+        val event=evaluateWilliamsLevelEvent("LONG",105.0,signalClosed,scopeStarted,
+            100.0,triggered,27*hour,0L,hour,95.0)
+        assertEquals("TRIGGERED",event.state)
+        assertEquals(27*hour,event.knownAt)
+    }
+
 }

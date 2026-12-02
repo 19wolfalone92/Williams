@@ -75,7 +75,8 @@ internal fun williamsPendingM15Invalidation(entry:WilliamsM15Entry,bars:List<Wil
 }
 
 internal fun williamsH1ParentInvalidation(
-    parent:WilliamsH1Parent, bars:List<WilliamsWaveBar>, mark:Double, now:Long
+    parent:WilliamsH1Parent, bars:List<WilliamsWaveBar>, mark:Double, now:Long,
+    protectiveBoundaryActive:Boolean=true
 ):String? {
     if(parent.signalId.isBlank() || parent.direction !in setOf("LONG","SHORT") || parent.signalAt<=0 ||
         !parent.trigger.isFinite() || !parent.invalidation.isFinite() || parent.trigger<=0 || parent.invalidation<=0 ||
@@ -85,10 +86,13 @@ internal fun williamsH1ParentInvalidation(
     if(now>=parent.expiresAt) return "H1_PARENT_EXPIRED"
     if(!mark.isFinite() || mark<=0) return "M15_MARK_UNAVAILABLE"
     val long=parent.direction=="LONG"
-    if((if(long) mark<=parent.invalidation else mark>=parent.invalidation) ||
+    // TC2 ch.11 p.139: a confirmed WM3 signal lives until hit or replacement.
+    // Its planned position STOP is not a permanent pre-fill invalidation.
+    // Other source families and legacy M15 keep their existing contract.
+    if(protectiveBoundaryActive && ((if(long) mark<=parent.invalidation else mark>=parent.invalidation) ||
         bars.filter { it.t>=parent.knownAt }.any {
             if(long) it.l<=parent.invalidation else it.h>=parent.invalidation
-        }) return "H1_PARENT_STRUCTURAL_INVALIDATION"
+        })) return "H1_PARENT_STRUCTURAL_INVALIDATION"
     return null
 }
 

@@ -17,8 +17,8 @@ if (keystorePropertiesFile.exists()) {
 
 val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
 // TC2 adaptive 3/4/5 closed-H1-bar STOP management; monotonic debug
-// version preserves in-place upgrades from 4.64.51 on Demo phones.
-val resolvedVersionCode = maxOf(46452, ciRunNumber ?: 46452)
+// version preserves in-place upgrades from 4.64.57 on Demo phones.
+val resolvedVersionCode = maxOf(46472, ciRunNumber ?: 46472)
 val sourceRevision = System.getenv("GITHUB_SHA")
     ?.takeIf { Regex("[0-9a-f]{40}").matches(it) } ?: "LOCAL_UNSTAMPED"
 val cockpitPreview = providers.gradleProperty("williamsCockpitPreview").orNull == "true"
@@ -46,7 +46,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = resolvedVersionCode
-        versionName = "4.64.52"
+        versionName = "4.64.72"
         buildConfigField("String", "SOURCE_REVISION", "\"$sourceRevision\"")
     }
 
@@ -105,6 +105,10 @@ android {
         }
     }
 
+    // One deterministic exchange fixture; no test transport in the app APK.
+    sourceSets.getByName("test").java.srcDir("src/testShared/java")
+    sourceSets.getByName("androidTest").java.srcDir("src/testShared/java")
+
     if (cockpitPreview) {
         sourceSets.getByName("debug").res.srcDir("src/cockpitPreview/res")
     }
@@ -150,6 +154,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.security:security-crypto:1.1.0")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    androidTestImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")

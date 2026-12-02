@@ -15,8 +15,8 @@ import org.json.JSONObject
  * existing Keystore-backed EncryptedSharedPreferences store. Every order intent is
  * committed to SQLite before the corresponding Binance mutation is attempted.
  */
-internal class FuturesExecutionStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, DATABASE_VERSION), FuturesCampaignStateStore {
+internal class FuturesExecutionStore(context: Context, databaseName: String = DATABASE_NAME) :
+    SQLiteOpenHelper(context.applicationContext, databaseName, null, DATABASE_VERSION), FuturesCampaignStateStore {
 
     @Synchronized
     fun healthSnapshot(): JSONObject = runCatching {
@@ -120,7 +120,8 @@ internal class FuturesExecutionStore(context: Context) :
             CREATE TABLE IF NOT EXISTS runtime_state (
                 state_key TEXT PRIMARY KEY NOT NULL,
                 state_value TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                state_revision INTEGER NOT NULL DEFAULT 1
             )
             """.trimIndent()
         )
@@ -131,6 +132,15 @@ internal class FuturesExecutionStore(context: Context) :
         // The key/value journal schema is forward-compatible; upgrades must never
         // discard persisted orders, campaigns, or unresolved execution state.
         onCreate(db)
+        if (oldVersion < 3) {
+            val hasRevision = db.rawQuery("PRAGMA table_info(runtime_state)", null).use { cursor ->
+                val name = cursor.getColumnIndexOrThrow("name")
+                var found = false
+                while (cursor.moveToNext()) if (cursor.getString(name) == "state_revision") found = true
+                found
+            }
+            if (!hasRevision) db.execSQL("ALTER TABLE runtime_state ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 1")
+        }
         ensureIntentShadowSchema(db)
         // The app's explicit migrateLegacyState() call performs the first shadow
         // projection after this schema upgrade. Do not parse or rewrite financial
@@ -220,27 +230,69 @@ internal class FuturesExecutionStore(context: Context) :
             )
         )
 
+    /** One transaction for the displayed Model B financial measurements. */
+    @Synchronized
+    fun writeDailyRiskMetrics(lossFraction: String, pnl: String, externalFlows: String): Boolean =
+        writeStates(mapOf(
+            "futures_daily_loss_pct" to lossFraction,
+            "futures_daily_pnl_usdt" to pnl,
+            "futures_daily_capital_flow_usdt" to externalFlows
+        ))
+
+    private fun readVersionedState(db: SQLiteDatabase, key: String): FuturesStateSnapshot =
+        db.query("runtime_state", arrayOf("state_value", "state_revision"), "state_key = ?",
+            arrayOf(key), null, null, null).use { cursor ->
+            if (cursor.moveToFirst()) FuturesStateSnapshot(cursor.getString(0), cursor.getLong(1))
+            else FuturesStateSnapshot(null, 0L)
+        }
+
+    @Synchronized
+    override fun readVersionedState(key: String): FuturesStateSnapshot =
+        readVersionedState(readableDatabase, key)
+
+    // Called only within an existing SQLite write transaction. Revision advances
+    // even for identical bytes: a write-restore (ABA) cannot reuse an old permit.
+    private fun commitState(db: SQLiteDatabase, key: String, value: String, revision: Long): FuturesStateSnapshot {
+        val next = Math.addExact(revision, 1L)
+        val row = ContentValues().apply {
+            put("state_key", key)
+            put("state_value", value)
+            put("updated_at_ms", System.currentTimeMillis())
+            put("state_revision", next)
+        }
+        check(db.insertWithOnConflict("runtime_state", null, row, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
+            "SQLite write failed for $key"
+        }
+        if (key == KEY_CAMPAIGN_INTENTS) replaceIntentShadow(db, value)
+        return FuturesStateSnapshot(value, next)
+    }
+
+    @Synchronized
+    override fun compareAndSwapState(key: String, expected: FuturesStateSnapshot, value: String): FuturesStateSnapshot? {
+        return try {
+            val db = writableDatabase
+            var committed: FuturesStateSnapshot? = null
+            db.transaction {
+                val current = readVersionedState(db, key)
+                // Revision is the concurrency token; value equality additionally
+                // detects an unexpected out-of-band rewrite of the same revision.
+                if (expected.revision != null && current == expected) {
+                    committed = commitState(db, key, value, checkNotNull(current.revision))
+                }
+            }
+            committed
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun writeStates(values: Map<String, String>): Boolean {
         return try {
             val db = writableDatabase
             db.transaction {
                 values.forEach { (key, value) ->
-                    val row = ContentValues().apply {
-                        put("state_key", key)
-                        put("state_value", value)
-                        put("updated_at_ms", System.currentTimeMillis())
-                    }
-                    check(
-                        db.insertWithOnConflict(
-                            "runtime_state",
-                            null,
-                            row,
-                            SQLiteDatabase.CONFLICT_REPLACE
-                        ) != -1L
-                    ) { "SQLite write failed for $key" }
-                }
-                values[KEY_CAMPAIGN_INTENTS]?.let { rawJson ->
-                    replaceIntentShadow(db, rawJson)
+                    val current = readVersionedState(db, key)
+                    commitState(db, key, value, checkNotNull(current.revision))
                 }
             }
             true
@@ -251,7 +303,7 @@ internal class FuturesExecutionStore(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "williams_futures_execution.sqlite"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 3
         private const val KEY_POSITIONS = "positions_json"
         private const val KEY_PENDING_ENTRIES = "pending_entries_json"
         private const val KEY_CAMPAIGN_INTENTS = "futures_campaign_intents_v2"
