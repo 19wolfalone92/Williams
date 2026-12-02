@@ -69,9 +69,12 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             // 15s alignment and 1s clock-continuity checks unchanged.
             val release=File(app.filesDir,"r68-clock-release.json")
             check(!release.exists()) { "R68_STALE_CLOCK_RELEASE" }
-            File(app.filesDir,"r68-clock-ready.json").writeText(JSONObject()
+            val ready=File(app.filesDir,"r68-clock-ready.json")
+            val preparing=File(app.filesDir,"r68-clock-ready.json.tmp")
+            preparing.writeText(JSONObject()
                 .put("schema","R68_PRE_RUNTIME_CLOCK_V1").put("pid",Process.myPid())
                 .put("case_id",replayCase).put("target_epoch_ms",epoch).toString())
+            check(preparing.renameTo(ready)) { "R68_CLOCK_READY_ATOMIC_PUBLICATION" }
             val deadline=SystemClock.elapsedRealtime()+90_000L
             while(!release.isFile && SystemClock.elapsedRealtime()<deadline) Thread.sleep(50L)
             check(release.isFile) { "R68_HOST_CLOCK_RELEASE_TIMEOUT" }

@@ -483,7 +483,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/r63_runtime_history.py build/causal-lifecycle/input --h6-extension research/r64/h6-extension
-          python3 tools/android_causal_lifecycle.py --apk causal-apk/app-debug.apk --test-apk causal-test-apk/app-debug-androidTest.apk --history build/causal-lifecycle/input/r63-original-history.json --output build/causal-lifecycle/evidence --offset-minutes ${{ matrix.offset }} --observation-seconds 900
+          # R44-079 completed its negative observation in 5498; retain that raw evidence.
+          # Re-run only the R44-119 window interrupted by partial clock-release publication.
+          python3 tools/android_causal_lifecycle.py --apk causal-apk/app-debug.apk --test-apk causal-test-apk/app-debug-androidTest.apk --history build/causal-lifecycle/input/r63-original-history.json --output build/causal-lifecycle/evidence --offset-minutes ${{ matrix.offset }} --case-ids R44-119 --observation-seconds 900
       - name: Preserve all causal evidence including failed assertions
         if: always()
         uses: actions/upload-artifact@v7

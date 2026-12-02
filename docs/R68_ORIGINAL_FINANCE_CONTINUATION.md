@@ -63,6 +63,16 @@ first crosses about 524 minutes after its ACK; the other three accepted levels
 do not cross in the remaining original tape. Do not repeat these observations
 as successful lifecycle evidence.
 
+Build5498 additionally exposed a protocol race in R44-119: the Android
+constructor observed a newly created but still empty clock-release file and
+failed at JSON parsing before runtime startup. The host now writes a temporary
+release file and renames it after completion; Android publishes its readiness
+marker the same way. PID/case/epoch identity, 15-second alignment, one-second
+continuity and fail-closed behavior are unchanged. Regression tests exercise
+destination creation, half-written bytes and interrupted preparation. The
+existing workflow repeats only the R44-119 window that was interrupted;
+completed R44-079 negative evidence is retained, not relabeled as success.
+
 The completed two-year diagnostic replay (Actions 46709190096) remains negative:
 U net -1770.9197894554663 USDT, T net -1780.5552746092108 USDT, on 5000 research
 capital. It is not final C-U/C-T or Android qualification. Full automatic LONG

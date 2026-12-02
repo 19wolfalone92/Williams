@@ -49,6 +49,14 @@ def load_tape():
     return raw, json.loads(raw)
 
 
+def publish_clock_release(marker):
+    # A consumer waiting for isFile() must never see a partially written JSON.
+    # Both files are in the same app-private directory and owned by run-as.
+    shell("run-as", PACKAGE, "sh", "-c", "'cat > files/r68-clock-release.json.tmp'",
+          data=json.dumps(marker).encode())
+    shell("run-as", PACKAGE, "mv", "files/r68-clock-release.json.tmp", "files/r68-clock-release.json")
+
+
 def synchronize_pre_runtime_clock(case, start, process):
     """Set UTC only after the correct fresh test process has parsed its tape.
 
@@ -74,8 +82,7 @@ def synchronize_pre_runtime_clock(case, start, process):
     actual = int(shell("date", "+%s").stdout.strip()) * 1000
     if not start <= actual <= start + 5000:
         raise RuntimeError("Historical Android clock was not set")
-    shell("run-as", PACKAGE, "sh", "-c", "'cat > files/r68-clock-release.json'",
-          data=json.dumps(marker).encode())
+    publish_clock_release(marker)
     return {"marker": marker, "android_clock_before_ms": actual,
             "scope": "Clock handoff before production runtime startup; no clock changes during replay"}
 
@@ -88,6 +95,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--observation-seconds", type=int, default=900)
     parser.add_argument("--offset-minutes", type=int, nargs="+", default=[0, 515])
+    parser.add_argument("--case-ids", nargs="+", choices=["R44-079", "R44-119"], default=["R44-079", "R44-119"])
     args = parser.parse_args()
     # This destructive test setup is restricted to the disposable Actions job.
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("WILLIAMS_DISPOSABLE_EMULATOR") != "true":
@@ -116,6 +124,8 @@ def main():
     try:
         for offset in args.offset_minutes:
             for case, source in tape["cases"].items():
+                if case not in args.case_ids:
+                    continue
                 start = source["observed_at_ms"] + offset * 60_000
                 if start + (args.observation_seconds + 240) * 1000 >= source["end_exclusive_ms"]:
                     raise ValueError("Observation exceeds original source interval")
