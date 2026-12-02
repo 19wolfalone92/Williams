@@ -40,16 +40,27 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false, private val extendedDigests:Map<String,String>?=null) {
     private val app = instrumentation.targetContext
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
     private val listen = "R63_LOCAL_LISTEN"
+    private fun sha(raw:ByteArray)=MessageDigest.getInstance("SHA-256").digest(raw).joinToString(""){"%02x".format(it.toInt() and 255)}
+    private val tapeSha=extendedDigests?.getValue("r65-synchronized-tape-24h.json") ?: "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e"
+    private val markSha=extendedDigests?.getValue("original-mark1m-15-symbols.json") ?: R68OriginalFinancialTape.MARK_SHA
+    private val fundingSha=extendedDigests?.getValue("original-funding-15-symbols.json") ?: R68OriginalFinancialTape.FUNDING_SHA
+    init {
+        if(extendedDigests!=null) {
+            require(lifecycle && clockHandshake && replayCase in setOf("R44-053","R44-125"))
+            require(extendedDigests.size==4 && extendedDigests.values.all{it.matches(Regex("[0-9a-f]{64}"))})
+            require(observationMs==if(replayCase=="R44-053")7_200_000L else 11_400_000L)
+            require(sha(File(app.filesDir,"r63-original-history.json").readBytes())==extendedDigests.getValue("r63-original-history.json"))
+        } else require(replayCase !in setOf("R44-053","R44-125"))
+    }
     private val tape = replayCase?.let { id ->
         val file=File(app.filesDir,if(lifecycle) "r65-synchronized-tape-24h.json" else "r65-replay-observations.json")
         val raw=file.readBytes()
-        if(lifecycle) check(MessageDigest.getInstance("SHA-256").digest(raw).joinToString(""){"%02x".format(it.toInt() and 255)}==
-            "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e") { "R67 source tape mismatch" }
+        if(lifecycle) check(sha(raw)==tapeSha) { "R67 source tape mismatch" }
         R65CausalMarketTape(JSONObject(String(raw,Charsets.UTF_8)).getJSONObject("cases").getJSONObject(id))
     }
     init {
@@ -57,9 +68,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         require(replayStartMs==null || (lifecycle && replayStartMs in checkNotNull(tape).epoch until tape.endExclusive))
     }
     private val epoch = replayStartMs ?: tape?.epoch ?: 1732726830000L
-    private val financialTape=if(!lifecycle)null else R68OriginalFinancialTape.original(
+    private val financialTape=if(!lifecycle)null else R68OriginalFinancialTape.checked(
         File(app.filesDir,"original-mark1m-15-symbols.json").readBytes(),
-        File(app.filesDir,"original-funding-15-symbols.json").readBytes())
+        File(app.filesDir,"original-funding-15-symbols.json").readBytes(),markSha,fundingSha)
     init {
         if(clockHandshake) {
             check(lifecycle && Build.HARDWARE in setOf("ranchu","goldfish"))
@@ -98,6 +109,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         return target
     }
     @Volatile private var modelNow=epoch
+    private var lastModelElapsed=0L
     private fun now() = if(lifecycle) modelNow else elapsedNow()
     private val symbols = BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.toList()
     // Exercise mixed V3 shape: canTrade present, collateral mode absent.
@@ -148,6 +160,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         val replay=session ?: return
         replay.advanceTo(elapsedNow())
         modelNow=replay.nowMs
+        lastModelElapsed=SystemClock.elapsedRealtime()-elapsedStart
         flushPrivate()
     }
     private fun flushPrivate() {
@@ -226,8 +239,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     }
 
     private fun report(status:String) {
-        val requestSnapshot=synchronized(lock) { JSONArray(journal.map { JSONObject(it.toString()) }) }
-        reportFile.writeText(JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
+        val raw=synchronized(lock) {
+        val requestSnapshot=JSONArray(journal.map { JSONObject(it.toString()) })
+        JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
             .put("pid",Process.myPid()).put("version",BuildConfig.VERSION_NAME)
             .put("scope",if(lifecycle) "R67 causal Android transport qualification; OBSERVED is not full campaign PASS" else if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual autonomous conditional entry, signed ACK/query/cancel in one observed M5 interval; no fills or full campaign proof")
             .put("case_id",replayCase ?: JSONObject.NULL)
@@ -244,7 +258,15 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             .put("modeled_exchange_events",pendingPeer?.let { model -> JSONArray(model.events().map { e ->
                 JSONObject().put("seq",e.seq).put("type",e.type).put("symbol",e.symbol).put("client_id",e.clientId)
                     .put("at",e.timeMs).put("order_id",e.orderId)
-            }) } ?: JSONArray()).toString())
+            }) } ?: JSONArray())
+            .put("r70_source_digests",extendedDigests?.let{JSONObject(it)} ?: JSONObject.NULL)
+            .put("r70_model_elapsed_ms",lastModelElapsed)
+            .put("r70_committed_boundaries",JSONArray(session?.committedBoundaries().orEmpty()))
+            .put("r70_committed_funding",JSONArray(session?.committedFundingTimes().orEmpty())).toString()
+        }
+        val tmp=File(reportFile.parentFile,reportFile.name+".tmp")
+        tmp.writeText(raw)
+        check(tmp.renameTo(reportFile)) { "R70_ATOMIC_REPORT" }
     }
 
     fun run() {
@@ -446,7 +468,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                                     else checkNotNull(tape).markRows(s!!,now())
                                 val visible=original.filter{it.getLong(0) in start..end}
                                 row.put("original_interval",p["interval"]).put("source_sha256",
-                                    if(p["interval"]=="1m")R68OriginalFinancialTape.MARK_SHA else "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e")
+                                    if(p["interval"]=="1m")markSha else tapeSha)
                                 reply(r,JSONArray(if(p.containsKey("startTime"))visible.take(limit) else visible.takeLast(limit)))
                             }
                         }
@@ -653,7 +675,8 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 // Read-only observation of the normal service. Never invoke a
                 // writer, scanner refresh, manual close or pause before proof.
                 val deadline=SystemClock.elapsedRealtime()+observationMs
-                val expectedDirection=if(replayCase=="R44-079")"LONG" else "SHORT"
+                val expectedDirection=if(replayCase in setOf("R44-079","R44-125"))"LONG" else "SHORT"
+                var lastProgressReport=0L
                 val protected=linkedMapOf<String,JSONObject>()
                 val closedScan=mutableMapOf<String,Long>()
                 var verified:JSONObject?=null
@@ -755,7 +778,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart).put("intents",intents)
                         .put("positions",JSONArray(positions.map{JSONObject(it)})).put("orders",JSONArray(orders.map{JSONObject(it)})))
                     if(verified!=null)break
-                    report("IN_PROGRESS")
+                    val reportAt=SystemClock.elapsedRealtime()
+                    if(extendedDigests==null || reportAt-lastProgressReport>=30_000L) {
+                        report("IN_PROGRESS");lastProgressReport=reportAt
+                    }
                     Thread.sleep(1000L)
                 } while(SystemClock.elapsedRealtime()<deadline)
                 snapshots.put(JSONObject().put("stage","r67_bounded_probe_result").put("proof",verified ?: JSONObject.NULL)

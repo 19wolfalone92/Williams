@@ -16,6 +16,61 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "com.williamsbot.debug"
+# Test-selection metadata only; runtime sees the original market inputs.
+EXTENDED_CASES = {"R44-053": (1732734330000, 1732748400000, 7200),
+                  "R44-125": (1732248330000, 1732262400000, 11400)}
+EXTENDED_MANIFEST_SHA = "378e591c07a53dccf8773cad76cf6a9996468221a4139bbe570cd158dbbd6e08"
+SHORT_SOURCE_SHA = {"r65-synchronized-tape-24h.json": "05dd6a9ce112c062ca802b305e47492691af6c75e978c346e21fed6207959e25",
+                    "r63-original-history.json": "e19f7a17a15110751ebfa311f8d082798e1b6b3b080d67a2536e1f358b5fb062"}
+INPUT_NAMES = ("r65-synchronized-tape-24h.json", "r63-original-history.json",
+               "original-mark1m-15-symbols.json", "original-funding-15-symbols.json")
+SYMBOLS = set("BTC ETH BNB SOL XRP DOGE ADA LINK AVAX LTC SUI NEAR DOT TRX BCH".split())
+SYMBOLS = {s + "USDT" for s in SYMBOLS}
+
+
+def load_extended_input(directory, case):
+    receipt = json.loads((directory / "r70-input-receipt.json").read_bytes())
+    start, end, seconds = EXTENDED_CASES[case]
+    if (receipt.get("schema") != "R70_EXTENDED_INPUT_V1" or receipt.get("case_id") != case
+            or (receipt.get("start_ms"), receipt.get("end_exclusive_ms"), receipt.get("observation_seconds")) != (start, end, seconds)
+            or receipt.get("speed") != 1 or receipt.get("manifest_sha256") != EXTENDED_MANIFEST_SHA
+            or receipt.get("m1_m5_matches") != 720 or set(receipt.get("files", {})) != set(INPUT_NAMES)):
+        raise ValueError("Invalid extended source receipt")
+    inputs = {n: (directory / n).read_bytes() for n in INPUT_NAMES}
+    digests = {n: hashlib.sha256(data).hexdigest() for n, data in inputs.items()}
+    if digests != receipt["files"]:
+        raise ValueError("Extended input digest mismatch")
+    if case == "R44-053" and any(digests[n] != sha for n, sha in (SHORT_SOURCE_SHA | FINANCIAL_INPUTS).items()):
+        raise ValueError("Pinned SHORT input mismatch")
+    tape = json.loads(inputs[INPUT_NAMES[0]])
+    if tape.get("schema") != "R70_EXTENDED_CAUSAL_V1" or set(tape["cases"]) != {case}:
+        raise ValueError("Extended tape case mismatch")
+    row = tape["cases"][case]
+    if row["observed_at_ms"] != start or row["end_exclusive_ms"] != end or set(row["symbols"]) != SYMBOLS:
+        raise ValueError("Extended tape coverage mismatch")
+    history = json.loads(inputs[INPUT_NAMES[1]])
+    for s in SYMBOLS:
+        for frame, count in {"1h":840, "6h":140,"4h":200,"1d":200,"5m":1000,"15m":300}.items():
+            rows = history[s+":"+frame]
+            if len(rows) < count or any(r[6] >= row["cutoff_ms"] for r in rows):
+                raise ValueError("Insufficient or future history")
+    return inputs, tape, receipt
+
+
+def validate_extended_trace(proof, receipt, financial_inputs):
+    # The committed sequence must be complete, not merely a final clock value.
+    start = receipt["start_ms"]
+    now = proof.get("model_now_ms", 0)
+    if (proof.get("case_id") != receipt["case_id"] or proof.get("historical_clock_start_ms") != start
+            or not start <= now < receipt["end_exclusive_ms"] or proof.get("r70_source_digests") != receipt["files"]):
+        return False
+    boundaries = list(range((start//300000+1)*300000, now+1, 300000))
+    funding = json.loads(financial_inputs["original-funding-15-symbols.json"])
+    settlements = sorted({r["fundingTime"] for req in funding["requests"] for r in req["result"] if start <= r["fundingTime"] <= now})
+    return (proof.get("r70_committed_boundaries") == boundaries
+            and proof.get("r70_committed_funding") == settlements
+            and abs(now-proof.get("android_wall_start_ms",0)-proof.get("r70_model_elapsed_ms",-1_000_000)) <= 15000)
+
 TAPE_SHA = "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e"
 FINANCIAL_INPUTS = {
     "original-mark1m-15-symbols.json": "93abdf6006b7c1e2c8d1418f854df6da0c210fea08114e1e5a73c38435589451",
@@ -91,11 +146,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--test-apk", type=Path, required=True)
-    parser.add_argument("--history", type=Path, required=True)
+    parser.add_argument("--history", type=Path)
+    parser.add_argument("--extended-input", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--observation-seconds", type=int, default=900)
     parser.add_argument("--offset-minutes", type=int, nargs="+", default=[0, 515])
-    parser.add_argument("--case-ids", nargs="+", choices=["R44-079", "R44-119"], default=["R44-079", "R44-119"])
+    parser.add_argument("--case-ids", nargs="+", choices=["R44-079", "R44-119", *EXTENDED_CASES], default=["R44-079", "R44-119"])
     args = parser.parse_args()
     # This destructive test setup is restricted to the disposable Actions job.
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("WILLIAMS_DISPOSABLE_EMULATOR") != "true":
@@ -104,12 +160,24 @@ def main():
         raise RuntimeError("Physical devices are prohibited")
     if shell("getprop", "ro.hardware").stdout.strip() not in (b"ranchu", b"goldfish"):
         raise RuntimeError("Unexpected emulator hardware")
-    raw, tape = load_tape()
-    financial_inputs = load_financial_inputs()
-    if not 60 <= args.observation_seconds <= 1800 or any(x < 0 for x in args.offset_minutes):
-        raise ValueError("Invalid bounded observation window")
+    extended = None
+    if args.extended_input is not None:
+        if len(args.case_ids) != 1 or args.case_ids[0] not in EXTENDED_CASES or args.offset_minutes != [0] or args.history is not None:
+            raise ValueError("Extended qualification requires a single exact source window, offset zero")
+        inputs, tape, extended = load_extended_input(args.extended_input, args.case_ids[0])
+        raw, history = (inputs[n] for n in INPUT_NAMES[:2])
+        financial_inputs = {n: inputs[n] for n in FINANCIAL_INPUTS}
+        if args.observation_seconds != extended["observation_seconds"]:
+            raise ValueError("Extended observation duration mismatch")
+    else:
+        if args.history is None or any(c in EXTENDED_CASES for c in args.case_ids) or not 60 <= args.observation_seconds <= 1800:
+            raise ValueError("Invalid legacy observation window")
+        raw, tape = load_tape()
+        financial_inputs = load_financial_inputs()
+        history = args.history.read_bytes()
+    if any(x < 0 for x in args.offset_minutes):
+        raise ValueError("Invalid bounded observation offset")
     args.output.mkdir(parents=True, exist_ok=True)
-    history = args.history.read_bytes()
     adb("root")
     adb("wait-for-device")
     if shell("id", "-u").stdout.strip() != b"0":
@@ -131,7 +199,7 @@ def main():
                     raise ValueError("Observation exceeds original source interval")
                 tag = f"{case}-offset{offset}"
                 item = {"case_id": case, "offset_minutes": offset, "start_ms": start,
-                        "tape_sha256": TAPE_SHA, "status": "FAILED"}
+                        "tape_sha256": hashlib.sha256(raw).hexdigest(), "status": "FAILED"}
                 results.append(item)
                 try:
                     shell("am", "force-stop", PACKAGE)
@@ -146,6 +214,9 @@ def main():
                                "-e", "clock_handshake", "true",
                                "-e", "observation_ms", str(args.observation_seconds * 1000),
                                f"{PACKAGE}.test/com.williamsbot.HistoryStoreInstrumentation"]
+                    if extended:
+                        for n, digest in extended["files"].items():
+                            command[-1:-1] = ["-e", "r70_" + n, digest]
                     began = time.monotonic()
                     with (args.output / f"{tag}.log").open("wb") as log:
                         proc = subprocess.Popen(["adb", *command], stdout=log, stderr=subprocess.STDOUT)
@@ -165,6 +236,9 @@ def main():
                     proof = json.loads(result.stdout)
                     observed = (proc.returncode == 0 and result.returncode == 0 and proof.get("status") == "OBSERVED"
                                 and f"R67_CORE_CAMPAIGN_OBSERVED {case}" in log)
+                    if extended:
+                        item["extended_trace_complete"] = validate_extended_trace(proof, extended, financial_inputs)
+                        observed = observed and item["extended_trace_complete"]
                     item["status"] = "OBSERVED" if observed else "FAILED"
                     item["scope"] = "Core Android lifecycle; not full Demo, fault, funding, liquidity or EQ qualification"
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

@@ -22,6 +22,8 @@ internal class R67CausalReplaySession(
     private val settlements=funding.filter{it.timeMs>=startMs && it.timeMs<endExclusiveMs}
         .groupBy{it.timeMs}.toSortedMap().entries.toList()
     private var nextSettlement=0
+    private val boundaries=mutableListOf<Long>()
+    private val fundingTimes=mutableListOf<Long>()
     private val frames=mutableListOf<Map<String,Any>>()
     init { require(startMs>0 && startMs<endExclusiveMs) }
 
@@ -39,12 +41,14 @@ internal class R67CausalReplaySession(
                     else peer.settleFunding(settlement.value,settlement.key,observedSeq)
                 frames.addAll(batch.frames);observedSeq=batch.lastSequence
                 nowMs=settlement.key;nextSettlement++
-                if(atBoundary)nextBoundary+=300_000L
+                fundingTimes.add(settlement.key)
+                if(atBoundary){ boundaries.add(nextBoundary);nextBoundary+=300_000L }
                 continue
             }
             if(nextBoundary>targetMs)break
             peer.advance(batchAt(nextBoundary),nextBoundary)
             nowMs=nextBoundary
+            boundaries.add(nextBoundary)
             nextBoundary+=300_000L
             capture()
         }
@@ -71,4 +75,6 @@ internal class R67CausalReplaySession(
     }
     @Synchronized fun privateFrames()=frames.toList()
     @Synchronized fun queuedCount()=sent
+    @Synchronized fun committedBoundaries()=boundaries.toList()
+    @Synchronized fun committedFundingTimes()=fundingTimes.toList()
 }

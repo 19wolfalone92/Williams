@@ -28,6 +28,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   # Each commit validates its exact source tree; never cancel a different commit's APK build.
@@ -430,14 +431,18 @@ jobs:
         run: adb emu kill || true
 
   causal-lifecycle:
-    name: Causal Android lifecycle (offset ${{ matrix.offset }} min)
+    name: Causal Android lifecycle (${{ matrix.case_id }})
     needs: build-apk
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 260
     strategy:
       fail-fast: false
       matrix:
-        offset: [0, 515]
+        include:
+          - case_id: R44-125
+            observation_seconds: 11400
+          - case_id: R44-053
+            observation_seconds: 7200
     env:
       WILLIAMS_DISPOSABLE_EMULATOR: 'true'
     steps:
@@ -454,6 +459,20 @@ jobs:
         with:
           name: williams-history-instrumentation-${{ github.run_number }}
           path: causal-test-apk
+      - name: Verify extended original source before emulator provisioning
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          mkdir -p build/causal-lifecycle/input data/original
+          for symbol in BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT DOGEUSDT ADAUSDT LINKUSDT AVAXUSDT LTCUSDT SUIUSDT NEARUSDT DOTUSDT TRXUSDT BCHUSDT; do
+            target="data/original/portfolio-archives-${symbol}"
+            mkdir -p "$target"
+            gh run download 45633468011 --repo "$GITHUB_REPOSITORY" --name "portfolio-archives-${symbol}" --dir "$target"
+          done
+          python3 tools/r70_extended_fixture.py --data-root data --output build/causal-lifecycle/input --case ${{ matrix.case_id }} --download-public
+          if [ -d data/r70-public ]; then cp -a data/r70-public build/causal-lifecycle/; fi
       - name: Enable disposable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -479,18 +498,16 @@ jobs:
           adb shell settings put global animator_duration_scale 0
           adb shell wm dismiss-keyguard
       - name: Real causal runtime, immutable tape, historical Android UTC, no injected signal
-        timeout-minutes: 38
+        timeout-minutes: 205
         run: |
           set -euo pipefail
-          python3 tools/r63_runtime_history.py build/causal-lifecycle/input --h6-extension research/r64/h6-extension
-          # R44-079 completed its negative observation in 5498; retain that raw evidence.
-          # Re-run only the R44-119 window interrupted by partial clock-release publication.
-          python3 tools/android_causal_lifecycle.py --apk causal-apk/app-debug.apk --test-apk causal-test-apk/app-debug-androidTest.apk --history build/causal-lifecycle/input/r63-original-history.json --output build/causal-lifecycle/evidence --offset-minutes ${{ matrix.offset }} --case-ids R44-119 --observation-seconds 900
+          # Prior R44-079/119 evidence is retained. The strict lifecycle assertion remains mandatory.
+          python3 tools/android_causal_lifecycle.py --apk causal-apk/app-debug.apk --test-apk causal-test-apk/app-debug-androidTest.apk --extended-input build/causal-lifecycle/input --output build/causal-lifecycle/evidence --offset-minutes 0 --case-ids ${{ matrix.case_id }} --observation-seconds ${{ matrix.observation_seconds }}
       - name: Preserve all causal evidence including failed assertions
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: williams-causal-lifecycle-offset-${{ matrix.offset }}-${{ github.run_number }}
+          name: williams-causal-lifecycle-${{ matrix.case_id }}-${{ github.run_number }}
           path: build/causal-lifecycle/
           if-no-files-found: error
           retention-days: 14

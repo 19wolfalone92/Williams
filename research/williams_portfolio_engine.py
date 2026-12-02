@@ -1418,8 +1418,8 @@ class PortfolioSimulator:
             self._close_campaign(symbol, campaign, raw, index, timestamp_ms,
                                  "EMERGENCY_BREAKER", "KILL_SWITCH_NEXT_OBSERVED_OPEN_ASSUMPTION")
 
-    def _record_equity(self, index: int, timestamp_ms: int):
-        equity = self._equity(index, "mark_close")
+    def _observe_daily_risk(self, equity: float, timestamp_ms: int, *, opening: bool = False) -> float:
+        """Latch Model B from an already observable equity snapshot."""
         model_b = calculate_daily_risk_model_b(
             Decimal(str(self.daily_start_equity)), Decimal(str(equity)), Decimal("0")
         )
@@ -1432,7 +1432,8 @@ class PortfolioSimulator:
             self.daily_3pct_days.add(self.current_day)
             self._risk_event(timestamp_ms, self.daily_block_reason,
                              baseline=self.daily_start_equity, equity=equity, loss_pct=loss_pct)
-            self._cancel_pending_exposure(timestamp_ms, self.daily_block_reason)
+            if not opening:
+                self._cancel_pending_exposure(timestamp_ms, self.daily_block_reason)
         if model_b["emergency_breaker_tripped"] and not self.emergency_latched:
             self.emergency_latched = True
             self.emergency_latched_at_ms = timestamp_ms
@@ -1445,7 +1446,20 @@ class PortfolioSimulator:
             # observed bar open, never an earlier price in this closed bar.
             # No liquidity, partial-fill, transport or signed-flat proof is
             # implied by a simulated market exit.
-            self._cancel_pending_exposure(timestamp_ms, "EMERGENCY_BREAKER_NEW_EXPOSURE_PAUSED")
+            if not opening:
+                self._cancel_pending_exposure(timestamp_ms, "EMERGENCY_BREAKER_NEW_EXPOSURE_PAUSED")
+        # At an observed opening, new admissions are blocked immediately.
+        # A resting order may already have crossed before a cancellation ACK.
+        # Retain it through the existing M5 fill model; cancel any remainder
+        # at the close. This is a conservative exposure assumption, not
+        # evidence of actual cancel/fill chronology or a live protection rule.
+        if not opening and self._entry_block_reason():
+            self._cancel_pending_exposure(timestamp_ms, self._entry_block_reason())
+        return loss_pct
+
+    def _record_equity(self, index: int, timestamp_ms: int):
+        equity = self._equity(index, "mark_close")
+        loss_pct = self._observe_daily_risk(equity, timestamp_ms)
         self.peak_equity = max(self.peak_equity, equity)
         drawdown = (equity / self.peak_equity - 1.0) if self.peak_equity > 0 else 0.0
         self.max_drawdown = min(self.max_drawdown, drawdown)
@@ -1507,6 +1521,9 @@ class PortfolioSimulator:
             self._new_day(index, timestamp_ms)
             self._apply_funding(index, timestamp_ms)
             self._execute_emergency_exits(index, timestamp_ms)
+            # Opening Mark Price and posted funding are observable now.
+            # Newly latched emergency exits still use the next observed open.
+            self._observe_daily_risk(self._equity(index, "mark_open"), timestamp_ms, opening=True)
             self._execute_reversal_admissions(index, timestamp_ms)
             # Live process() manages confirmed protection before scanner admission.
             for symbol in self.symbols:
@@ -1514,6 +1531,9 @@ class PortfolioSimulator:
                     current_signals = self.signals_by_index[symbol].get(index, [])
                     self._refresh_opposition_watchers(symbol, current_signals, timestamp_ms)
                     self._trail(symbol, index, timestamp_ms)
+                    if current_signals:
+                        # An opening exit can change wallet/equity before admission.
+                        self._observe_daily_risk(self._equity(index, "mark_open"), timestamp_ms, opening=True)
                     self._handle_signals(symbol, current_signals, index, timestamp_ms)
                 else:
                     self._trail(symbol, index, timestamp_ms)

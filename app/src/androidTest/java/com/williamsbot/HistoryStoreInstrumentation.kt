@@ -22,11 +22,15 @@ class HistoryStoreInstrumentation : Instrumentation() {
         try {
             if(testArguments.getString("r67_mode")=="causal_lifecycle_probe") {
                 val caseId=requireNotNull(testArguments.getString("case_id"))
-                check(caseId in setOf("R44-079","R44-119"))
+                check(caseId in setOf("R44-079","R44-119","R44-053","R44-125"))
+                val extendedDigests=if(caseId in setOf("R44-053","R44-125"))
+                    listOf("r65-synchronized-tape-24h.json","r63-original-history.json","original-mark1m-15-symbols.json","original-funding-15-symbols.json")
+                        .associateWith { requireNotNull(testArguments.getString("r70_"+it)) }
+                    else null
                 val observationMs=testArguments.getString("observation_ms")?.toLongOrNull() ?: 180_000L
                 val replayStartMs=testArguments.getString("start_ms")?.toLongOrNull()
                 val clockHandshake=testArguments.getString("clock_handshake")=="true"
-                RuntimeNetworkQualification(this,caseId,true,observationMs,replayStartMs,clockHandshake).run()
+                RuntimeNetworkQualification(this,caseId,true,observationMs,replayStartMs,clockHandshake,extendedDigests).run()
                 result.putString("stream","\nR67_CORE_CAMPAIGN_OBSERVED $caseId\n")
                 finish(Activity.RESULT_OK,result)
                 return

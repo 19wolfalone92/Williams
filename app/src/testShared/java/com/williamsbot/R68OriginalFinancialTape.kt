@@ -59,10 +59,13 @@ internal class R68OriginalFinancialTape private constructor(mark:JSONObject,fund
     companion object {
         const val MARK_SHA="93abdf6006b7c1e2c8d1418f854df6da0c210fea08114e1e5a73c38435589451"
         const val FUNDING_SHA="f46ddea60bdc3e31fd749ccd15e132b0be924e5815dd28865b29e1a3bae78750"
-        fun original(mark:ByteArray,funding:ByteArray):R68OriginalFinancialTape {
+        fun original(mark:ByteArray,funding:ByteArray):R68OriginalFinancialTape = checked(mark,funding,MARK_SHA,FUNDING_SHA)
+        // Extended test inputs are verified against original archives by the host builder.
+        fun checked(mark:ByteArray,funding:ByteArray,markSha:String,fundingSha:String):R68OriginalFinancialTape {
+            require(listOf(markSha,fundingSha).all { it.matches(Regex("[0-9a-f]{64}")) })
             fun hash(raw:ByteArray)=MessageDigest.getInstance("SHA-256").digest(raw)
                 .joinToString(""){"%02x".format(it.toInt() and 255)}
-            require(hash(mark)==MARK_SHA && hash(funding)==FUNDING_SHA) { "R68_ORIGINAL_FINANCIAL_DIGEST" }
+            require(hash(mark)==markSha && hash(funding)==fundingSha) { "R68_ORIGINAL_FINANCIAL_DIGEST" }
             return R68OriginalFinancialTape(JSONObject(String(mark,Charsets.UTF_8)),JSONObject(String(funding,Charsets.UTF_8)))
         }
     }

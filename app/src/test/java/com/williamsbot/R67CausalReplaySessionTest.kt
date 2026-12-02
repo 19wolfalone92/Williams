@@ -99,5 +99,23 @@ class R67CausalReplaySessionTest {
         val state=peer.account(t);val events=session.privateFrames()
         check(runCatching{session.advanceTo(t+300000)}.isFailure)
         check(session.nowMs==t && peer.account(t)==state && session.privateFrames()==events)
+        check(session.committedBoundaries()==listOf(t) && session.committedFundingTimes().isEmpty())
+    }
+    @Test fun extendedDelayedPulseCommitsEveryBoundaryAndFundingExactlyOnce() {
+        val rule=R65CausalExchangeLedger.Rules(d("0.01"),d("0.001"),d("0.001"),d("1000"),d("5"))
+        val ledger=R65CausalExchangeLedger(d("10000"),d("0.0004"),symbols.associateWith{rule})
+        for(s in symbols)ledger.seedQuote(s,R65CausalExchangeLedger.Quote(d("100"),d("100"),t-1))
+        val end=t+144*300000L+1
+        val peer=R65PendingExchange(ledger,symbols,t-1,end,true)
+        val funding=listOf(t+300000L,t+300001L,t+120*300000L).flatMap{stamp->symbols.map{R65CausalExchangeLedger.Funding(it,stamp,d("0.001"),d("100"))}}
+        val reads=mutableListOf<Long>()
+        val session=R67CausalReplaySession(peer,t-1,end,{at->reads.add(at);symbols.sorted().map{bar(it,at-300000,"100","100","100","100")}},funding)
+        session.advanceTo(t+72*300000L)
+        session.advanceTo(t+144*300000L)
+        session.advanceTo(t+144*300000L)
+        val expected=(0..144).map{t+it*300000L}
+        check(reads==expected && session.committedBoundaries()==expected)
+        check(session.committedFundingTimes()==listOf(t+300000L,t+300001L,t+120*300000L))
+        check(session.nowMs==expected.last() && ledger.fundingPayments().isEmpty())
     }
 }
