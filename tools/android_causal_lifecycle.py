@@ -71,6 +71,58 @@ def validate_extended_trace(proof, receipt, financial_inputs):
             and proof.get("r70_committed_funding") == settlements
             and abs(now-proof.get("android_wall_start_ms",0)-proof.get("r70_model_elapsed_ms",-1_000_000)) <= 15000)
 
+
+def observation_contract(proof, requested_seconds):
+    """Separately validate duration, sequence and early lifecycle termination.
+
+    This is test evidence validation, not a production clock or order timeout.
+    No tolerance is used to waive the monotonic duration or required boundary.
+    The existing device clock alignment/continuity tolerances are preserved.
+    """
+    duration = requested_seconds * 1000
+    start = proof.get("observation_start_monotonic_ms")
+    end = proof.get("observation_end_monotonic_ms")
+    market_start = proof.get("observation_start_market_ms")
+    market_end = proof.get("observation_end_market_ms")
+    reason = proof.get("termination_reason")
+    result = {"requested_observation_ms": duration,
+              "effective_observation_ms": proof.get("effective_observation_ms"),
+              "start_monotonic_ms": start, "end_monotonic_ms": end,
+              "start_market_ms": market_start, "end_market_ms": market_end,
+              "expected_terminal_market_ms": proof.get("expected_terminal_market_ms"),
+              "termination_reason": reason, "first_failure": proof.get("first_failure"),
+              "cleanup_result": proof.get("cleanup_result"),
+              "full_horizon": False, "valid_early_terminal": False, "valid": False}
+    if (proof.get("requested_observation_ms") != duration
+            or proof.get("effective_observation_ms") != duration
+            or not all(type(v) is int for v in (start, end, market_start, market_end))
+            or not 0 <= start <= end or not 0 < market_start <= market_end
+            or proof.get("expected_terminal_market_ms") != market_start + duration
+            or abs((end-start)-(market_end-market_start)) > 1000):
+        return result
+    actual = [b for b in proof.get("r70_committed_boundaries", []) if market_start < b <= market_end]
+    expected = list(range((market_start//300000+1)*300000, market_start+duration+1, 300000))
+    observed_expected = list(range((market_start//300000+1)*300000, market_end+1, 300000))
+    result.update(processed_m5_boundaries=actual, expected_m5_boundaries=expected,
+                  actual_duration_ms=end-start, actual_market_duration_ms=market_end-market_start,
+                  funding_events=[t for t in proof.get("r70_committed_funding", []) if market_start<=t<=market_end])
+    if (actual != observed_expected or proof.get("request_count") != len(proof.get("requests", []))
+            or proof.get("snapshot_count") != len(proof.get("snapshots", []))):
+        return result
+    full = end-start >= duration and market_end >= market_start+duration and all(b in actual for b in expected)
+    bounded = [x for x in proof.get("snapshots", []) if x.get("stage") == "r67_bounded_probe_result"]
+    completed = (len(bounded) == 1 and bounded[0].get("core_campaign_observed") is True
+                 and isinstance(bounded[0].get("proof"), dict)
+                 and bool(bounded[0]["proof"].get("campaign_id")))
+    early = (reason == "CORE_CAMPAIGN_OBSERVED" and completed and proof.get("status") == "OBSERVED"
+             and proof.get("first_failure") is None and proof.get("cleanup_result") == "COMPLETE")
+    exhausted = (full and reason == "FULL_HORIZON_NO_CAMPAIGN" and len(bounded) == 1
+                 and bounded[0].get("core_campaign_observed") is False
+                 and bounded[0].get("proof") is None and proof.get("status") == "FAIL")
+    result.update(full_horizon=full, valid_early_terminal=early,
+                  valid=(early or exhausted))
+    return result
+
 TAPE_SHA = "755ef9f827c22e87effa8ed52e30d284662cf93a635352dc4612b458e96a933e"
 FINANCIAL_INPUTS = {
     "original-mark1m-15-symbols.json": "93abdf6006b7c1e2c8d1418f854df6da0c210fea08114e1e5a73c38435589451",
@@ -199,6 +251,7 @@ def main():
                     raise ValueError("Observation exceeds original source interval")
                 tag = f"{case}-offset{offset}"
                 item = {"case_id": case, "offset_minutes": offset, "start_ms": start,
+                        "requested_observation_seconds": args.observation_seconds,
                         "tape_sha256": hashlib.sha256(raw).hexdigest(), "status": "FAILED"}
                 results.append(item)
                 try:
@@ -217,6 +270,7 @@ def main():
                     if extended:
                         for n, digest in extended["files"].items():
                             command[-1:-1] = ["-e", "r70_" + n, digest]
+                    item["instrumentation_observation_ms"] = args.observation_seconds * 1000
                     began = time.monotonic()
                     with (args.output / f"{tag}.log").open("wb") as log:
                         proc = subprocess.Popen(["adb", *command], stdout=log, stderr=subprocess.STDOUT)
@@ -230,25 +284,59 @@ def main():
                                 proc.wait(timeout=10)
                     item["elapsed_seconds"] = time.monotonic() - began
                     item["return_code"] = proc.returncode
-                    result = shell("run-as", PACKAGE, "cat", f"files/r67-{case}.json", check=False)
+                    result = shell("run-as", PACKAGE, "cat", f"files/r67-{case}.json", check=False, timeout=180)
                     (args.output / f"{tag}.json").write_bytes(result.stdout)
                     log = (args.output / f"{tag}.log").read_text(errors="replace")
+                    item["instrumentation_success_marker"] = f"R67_CORE_CAMPAIGN_OBSERVED {case}" in log
+                    if "HISTORY_SQLITE_FAIL:" in log:
+                        item["instrumentation_failure"] = log.split("HISTORY_SQLITE_FAIL:", 1)[1].splitlines()[0].strip()
                     proof = json.loads(result.stdout)
                     observed = (proc.returncode == 0 and result.returncode == 0 and proof.get("status") == "OBSERVED"
                                 and f"R67_CORE_CAMPAIGN_OBSERVED {case}" in log)
                     if extended:
-                        item["extended_trace_complete"] = validate_extended_trace(proof, extended, financial_inputs)
+                        item["extended_prefix_complete"] = validate_extended_trace(proof, extended, financial_inputs)
+                        item["observation_contract"] = observation_contract(proof, args.observation_seconds)
+                        item["extended_trace_complete"] = (item["extended_prefix_complete"]
+                            and item["observation_contract"]["valid"])
                         observed = observed and item["extended_trace_complete"]
                     item["status"] = "OBSERVED" if observed else "FAILED"
                     item["scope"] = "Core Android lifecycle; not full Demo, fault, funding, liquidity or EQ qualification"
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     item["error"] = f"{type(error).__name__}: {error}"
-                    result = shell("run-as", PACKAGE, "cat", f"files/r67-{case}.json", check=False)
+                    item["termination_reason"] = "TECHNICAL_TIMEOUT" if isinstance(error, subprocess.TimeoutExpired) else "TECHNICAL_FAILURE"
+                    result = shell("run-as", PACKAGE, "cat", f"files/r67-{case}.json", check=False, timeout=180)
                     (args.output / f"{tag}-failure.json").write_bytes(result.stdout)
                 finally:
-                    (args.output / f"{tag}-logcat.txt").write_bytes(adb("logcat", "-d", "-t", "2000", check=False).stdout)
-                    shell("am", "force-stop", PACKAGE, check=False)
-                    shell("pm", "clear", PACKAGE, check=False)
+                    cleanup_errors = []
+                    def cleanup(name, action):
+                        try:
+                            result = action()
+                            if result.returncode != 0:
+                                cleanup_errors.append({"stage": name, "return_code": result.returncode})
+                            return result
+                        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                            cleanup_errors.append({"stage": name, "error": f"{type(error).__name__}: {error}"})
+                            return None
+                    capture = cleanup("logcat", lambda: adb("logcat", "-d", "-t", "2000", check=False))
+                    if capture is not None:
+                        (args.output / f"{tag}-logcat.txt").write_bytes(capture.stdout)
+                    stopped = cleanup("force_stop", lambda: shell("am", "force-stop", PACKAGE, check=False))
+                    # Even a killed instrumentation may leave intact incremental
+                    # evidence. Preserve it before clearing the disposable app.
+                    suffixes = ("progress.json", "requests.jsonl", "snapshots.jsonl")
+                    if item["status"] == "OBSERVED":
+                        # Complete final JSON already contains both lossless arrays.
+                        suffixes = ("progress.json",)
+                    for suffix in suffixes:
+                        recovered = cleanup("capture_" + suffix, lambda: shell("run-as", PACKAGE, "cat", f"files/r67-{case}.json.{suffix}", check=False, timeout=180))
+                        if recovered is not None and recovered.returncode == 0:
+                            (args.output / f"{tag}.{suffix}").write_bytes(recovered.stdout)
+                    cleared = cleanup("clear", lambda: shell("pm", "clear", PACKAGE, check=False))
+                    item["host_cleanup"] = {"force_stop_return_code": None if stopped is None else stopped.returncode,
+                                             "clear_return_code": None if cleared is None else cleared.returncode,
+                                             "errors": cleanup_errors}
+                    if cleanup_errors:
+                        item["status"] = "FAILED"
                     (args.output / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
     finally:
         shell("date", "-s", f"@{int(time.time())}", check=False)

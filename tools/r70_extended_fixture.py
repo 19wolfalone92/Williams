@@ -92,15 +92,38 @@ def aggregate(rows, duration, step):
     return out
 
 
-def merge_rows(*sources):
+CANDLE_FIELDS = ('openTime','open','high','low','close','volume','closeTime','quoteVolume','numberOfTrades','takerBuyBaseVolume','takerBuyQuoteVolume','ignore')
+
+
+def compare_rows(a,b):
+    """All 11 meaningful fields must agree exactly; retain ignored field too."""
+    require(len(a)==len(b)==12, 'Invalid overlap candle schema')
+    return [{'field':field,'a':str(x),'b':str(y),'text_equal':str(x)==str(y),
+             'decimal_equal':D(str(x))==D(str(y)) if i<11 else None, 'meaningful':i<11}
+            for i,(field,x,y) in enumerate(zip(CANDLE_FIELDS,a,b))]
+
+
+def merge_rows(*sources, names=None, conflict_path=None, context=None):
     merged = {}
-    for rows in sources:
+    provenance = {}
+    names = names or [f'source-{i}' for i in range(len(sources))]
+    require(len(names)==len(sources),'Invalid source identities')
+    conflicts=[]
+    for name,rows in zip(names,sources):
         for r in rows:
             old = merged.get(r[0])
             if old is not None:
-                require([D(str(x)) for x in old[:11]] == [D(str(x)) for x in r[:11]], f'Original source overlap differs at {r[0]}')
+                comparisons=compare_rows(old,r)
+                if not all(c['decimal_equal'] for c in comparisons if c['meaningful']):
+                    conflicts.append({'openTime':r[0],'a_source':provenance[r[0]],'b_source':name,'a_row':old,'b_row':r,'fields':comparisons})
             else:
                 merged[r[0]] = r
+                provenance[r[0]]=name
+    if conflicts:
+        if conflict_path is not None:
+            conflict_path.parent.mkdir(parents=True,exist_ok=True)
+            conflict_path.write_bytes(encoded({'status':'FAIL','context':context,'conflicts':conflicts})+b'\n')
+        raise ValueError(f'Original source overlap differs at {conflicts[0]["openTime"]}; {len(conflicts)} exact conflicts')
     return [merged[t] for t in sorted(merged)]
 
 
@@ -130,16 +153,23 @@ def fetch_public(url, path, expected=None):
     return verified_bytes(path,actual),actual
 
 
-def raw_prefix(symbol, cutoff, h1, m5, october=None):
+def raw_prefix(symbol, cutoff, h1, m5, october=None, conflict_path=None, october_receipt=None):
     files = {f:json.loads((ROOT/'research/r54/data'/f'{symbol}-{f}.json').read_text())['rows'] for f in ('1h','4h','1d')}
     extensions = []
+    extension_path=None
     for path in sorted((ROOT/'research/r64/h6-extension').glob('batch-*.json')):
         item = json.loads(path.read_text())['symbols'].get(symbol)
         if item:
             require(not extensions, 'Duplicate H6 extension')
             extensions = item['rows']
+            extension_path=path
     require(bool(extensions), 'Missing original H6 extension')
-    joined = merge_rows(files['1h'],extensions,october or [],h1)
+    saved=ROOT/'research/r54/data'/f'{symbol}-1h.json'
+    joined = merge_rows(files['1h'],extensions,october or [],h1,
+                        names=[str(saved.relative_to(ROOT)),str(extension_path.relative_to(ROOT)), 'official October H1 ZIP','verified November H1 ZIP'],
+                        conflict_path=conflict_path,
+                        context={'symbol':symbol,'interval':'1h','type':'USD-M Contract Price','r54_sha256':digest(saved.read_bytes()),
+                                 'h6_extension_sha256':digest(extension_path.read_bytes()),'october':october_receipt})
     before = [r for r in joined if r[6] < cutoff]
     require(len(before)>=840 and [r[0] for r in before]==list(range(before[0][0],before[-1][0]+H1,H1)), 'Insufficient or noncontiguous H1/H6 prehistory')
     h6 = aggregate(before,H6,H1)
@@ -180,6 +210,7 @@ def build(data, out, case, *, allow_download=False):
         c,m,h=bars(c,M5),bars(m,M5),bars(h,H1)
         receipts.extend({'symbol':s,'kind':r['kind'],'frame':r['frame'],'sha256':r['sha256'],'path':r['path']} for r in (cr,mr,hr))
         oct_rows=None
+        oct_receipt=None
         if case=='R44-125':
             pinned=json.loads((ROOT/'research/r70/october-warmup-sha256.json').read_text())[s]
             relative=f'monthly/klines/{s}/1h/{s}-1h-2024-10.zip'; path=data/'r70-public'/relative
@@ -189,8 +220,10 @@ def build(data, out, case, *, allow_download=False):
                 raw,sha=fetch_public(BASE+relative,path,pinned)
             else:
                 raw,sha=verified_bytes(path,pinned),pinned
-            oct_rows=bars(raw,H1);receipts.append({'symbol':s,'kind':'October H1 warmup','sha256':sha,'path':relative})
-        frames=raw_prefix(s,cutoff,h,c,oct_rows)
+            oct_rows=bars(raw,H1)
+            oct_receipt={'symbol':s,'kind':'October H1 warmup','sha256':sha,'path':relative,'url':BASE+relative,'bytes':len(raw)}
+            receipts.append(oct_receipt)
+        frames=raw_prefix(s,cutoff,h,c,oct_rows,out/f'{s}-source-conflict.json',oct_receipt)
         history.update({f'{s}:{f}':v for f,v in frames.items()})
         values={}
         for kind,step,rs,r in [('klines',M5,c,cr),('markPriceKlines',M5,m,mr),('closed_h1',H1,h,hr)]:

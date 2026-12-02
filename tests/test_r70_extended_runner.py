@@ -57,3 +57,74 @@ def test_manifest_change_fails_before_emulator(tmp_path):
     (tmp_path/'r70-input-receipt.json').write_text(json.dumps({'schema':'R70_EXTENDED_INPUT_V1','case_id':'R44-053','start_ms':start,'end_exclusive_ms':end,'observation_seconds':seconds,'speed':1,'manifest_sha256':'invalid','m1_m5_matches':720,'files':dict.fromkeys(runner.INPUT_NAMES,'fake')}))
     with pytest.raises(ValueError,match='receipt'):
         runner.load_extended_input(tmp_path,'R44-053')
+
+
+def duration_proof(seconds=7200, actual=None, completed=False):
+    start=1732734330000
+    elapsed=(actual if actual is not None else seconds)*1000
+    duration=seconds*1000
+    snapshots=[{'stage':'r67_bounded_probe_result','core_campaign_observed':completed,
+                'proof':{'campaign_id':'test'} if completed else None}]
+    return {'requested_observation_ms':duration,'effective_observation_ms':duration,
+            'observation_start_monotonic_ms':1234,'observation_end_monotonic_ms':1234+elapsed,
+            'observation_start_market_ms':start,'observation_end_market_ms':start+elapsed,
+            'expected_terminal_market_ms':start+duration,
+            'r70_committed_boundaries':list(range((start//300000+1)*300000,start+elapsed+1,300000)),
+            'r70_committed_funding':[],'request_count':0,'snapshot_count':1,'requests':[],
+            'snapshots':snapshots,'status':'OBSERVED' if completed else 'FAIL',
+            'termination_reason':'CORE_CAMPAIGN_OBSERVED' if completed else 'FULL_HORIZON_NO_CAMPAIGN',
+            'first_failure':None if completed else 'R67_CORE_CAMPAIGN_NOT_OBSERVED','cleanup_result':'COMPLETE'}
+
+
+@pytest.mark.parametrize('seconds',[900,1800,7200,11400,86400])
+def test_exact_observation_horizon(seconds):
+    p=duration_proof(seconds)
+    r=runner.observation_contract(p,seconds)
+    assert r['valid'] and r['full_horizon'] and not r['valid_early_terminal']
+    assert len(r['processed_m5_boundaries'])==seconds//300
+
+
+def test_r70_prefix_is_not_complete_horizon():
+    p=duration_proof(actual=927)
+    p['termination_reason']='TECHNICAL_FAILURE'
+    r=runner.observation_contract(p,7200)
+    assert len(r['processed_m5_boundaries'])==3
+    assert len(r['expected_m5_boundaries'])==24
+    assert not r['valid'] and not r['full_horizon']
+
+
+@pytest.mark.parametrize('change', ['clamp','missing','clock','boundary','count','early','cleanup','failure','no_proof'])
+def test_reject_invalid_duration_contract(change):
+    p=duration_proof()
+    if change=='clamp': p['effective_observation_ms']=900000
+    elif change=='missing': p.pop('observation_start_monotonic_ms')
+    elif change=='clock': p['observation_end_market_ms']-=2000
+    elif change=='boundary':p['r70_committed_boundaries'].pop()
+    elif change=='count':p['request_count']=1
+    else:
+        p=duration_proof(actual=927,completed=True)
+        if change=='early':p['status']='FAIL'
+        elif change=='cleanup':p['cleanup_result']='FAILED'
+        elif change=='failure':p['first_failure']='OOM'
+        elif change=='no_proof':p['snapshots'][0]['proof']=None
+    assert not runner.observation_contract(p,7200)['valid']
+
+
+def test_strict_early_terminal_is_distinct_from_full_horizon():
+    p=duration_proof(actual=927,completed=True)
+    r=runner.observation_contract(p,7200)
+    assert r['valid'] and r['valid_early_terminal'] and not r['full_horizon']
+
+
+def test_exact_decimal_overlap_and_field_receipt(tmp_path):
+    a=[1730145600000,'69605.80','69691.10','69389.00','69500.00','5536.706',1730149199999,'384850459.03950',77957,'2912.252','202434171.18060','0']
+    b=list(a);b[1]='69605.800';b[7]='384850459.0395'
+    assert fixture.merge_rows([a],[b])==[a]
+    b[5]='5536.707'
+    path=tmp_path/'conflict.json'
+    with pytest.raises(ValueError,match='1730145600000'):
+        fixture.merge_rows([a],[b],names=['api','archive'],conflict_path=path,context={'symbol':'BTCUSDT'})
+    obj=json.loads(path.read_text());row=obj['conflicts'][0]
+    assert row['a_source']=='api' and row['b_source']=='archive'
+    assert [f['field'] for f in row['fields'] if f['meaningful'] and not f['decimal_equal']]==['volume']
+    assert row['a_row']==a and row['b_row']==b

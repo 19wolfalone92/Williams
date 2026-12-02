@@ -430,6 +430,23 @@ jobs:
         if: always()
         run: adb emu kill || true
 
+  causal-long-source-diagnostic:
+    name: Exact BTCUSDT October source comparison (diagnostic only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Preserve exact original archive and field-by-field conflict
+        run: python3 tools/r71_long_source_diagnostic.py --output build/r71-long-source --download-public
+      - name: Upload source diagnostic, not source acceptance
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: williams-r71-long-source-${{ github.run_number }}
+          path: build/r71-long-source/
+          if-no-files-found: error
+          retention-days: 30
+
   causal-lifecycle:
     name: Causal Android lifecycle (${{ matrix.case_id }})
     needs: build-apk
@@ -471,8 +488,11 @@ jobs:
             mkdir -p "$target"
             gh run download 45633468011 --repo "$GITHUB_REPOSITORY" --name "portfolio-archives-${symbol}" --dir "$target"
           done
-          python3 tools/r70_extended_fixture.py --data-root data --output build/causal-lifecycle/input --case ${{ matrix.case_id }} --download-public
+          # Preserve the exact downloaded original, even if an overlap fails.
+          status=0
+          python3 tools/r70_extended_fixture.py --data-root data --output build/causal-lifecycle/input --case ${{ matrix.case_id }} --download-public || status=$?
           if [ -d data/r70-public ]; then cp -a data/r70-public build/causal-lifecycle/; fi
+          exit "$status"
       - name: Enable disposable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

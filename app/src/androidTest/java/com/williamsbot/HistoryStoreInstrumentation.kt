@@ -27,7 +27,7 @@ class HistoryStoreInstrumentation : Instrumentation() {
                     listOf("r65-synchronized-tape-24h.json","r63-original-history.json","original-mark1m-15-symbols.json","original-funding-15-symbols.json")
                         .associateWith { requireNotNull(testArguments.getString("r70_"+it)) }
                     else null
-                val observationMs=testArguments.getString("observation_ms")?.toLongOrNull() ?: 180_000L
+                val observationMs=R71ObservationControl.parse(testArguments.getString("observation_ms"),extendedDigests!=null)
                 val replayStartMs=testArguments.getString("start_ms")?.toLongOrNull()
                 val clockHandshake=testArguments.getString("clock_handshake")=="true"
                 RuntimeNetworkQualification(this,caseId,true,observationMs,replayStartMs,clockHandshake,extendedDigests).run()

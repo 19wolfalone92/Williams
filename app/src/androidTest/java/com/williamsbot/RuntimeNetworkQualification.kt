@@ -25,7 +25,6 @@ import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
@@ -117,8 +116,6 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val peer = CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG)
     private val lock = Any()
     private val modeledLeverage = mutableMapOf<String,Int>()
-    private val journal = CopyOnWriteArrayList<JSONObject>()
-    private val snapshots = JSONArray()
     private val forbidden = AtomicInteger()
     private val deniedMutations = AtomicInteger()
     private val unsupported = AtomicInteger()
@@ -128,6 +125,42 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val connects = ConcurrentHashMap<String,AtomicInteger>()
     private val frames = JSONObject(File(app.filesDir,"r63-original-history.json").readText())
     private val reportFile = File(app.filesDir,if(lifecycle) "r67-$replayCase.json" else if(replayCase==null) "r63-runtime.json" else "r65-$replayCase.json")
+    private val journal = R71EvidenceSpool(File(reportFile.path+".requests.jsonl"))
+    private val snapshotSpool = R71EvidenceSpool(File(reportFile.path+".snapshots.jsonl"))
+    // Request rows are mutable until the interceptor returns. Buffer only the
+    // current request and its nested private events, preserving original order.
+    private var inFlightJournal: MutableList<JSONObject>? = null
+    private fun recordRequest(row:JSONObject) {
+        val active=inFlightJournal
+        if(active!=null) active.add(row) else journal.append(row.toString(),row.optString("path"))
+    }
+    private fun beginRequest(row:JSONObject) {
+        check(inFlightJournal==null)
+        inFlightJournal=mutableListOf(row)
+    }
+    private fun endRequest() {
+        val rows=checkNotNull(inFlightJournal)
+        inFlightJournal=null
+        rows.forEach { journal.append(it.toString(),it.optString("path")) }
+    }
+    private fun recordSnapshot(row:JSONObject) = snapshotSpool.append(row.toString())
+    private fun <T> readRequests(path:String, watermark:Long=journal.count, block:(Sequence<JSONObject>)->T):T =
+        journal.readIndexed(path,watermark) { lines -> block(lines.map { JSONObject(it) }) }
+    private var observationStartElapsed:Long?=null
+    private var observationStartMarket:Long?=null
+    private var observationEndElapsed:Long?=null
+    private var observationEndMarket:Long?=null
+    private var terminationReason="PRE_OBSERVATION"
+    private var firstFailure:String?=null
+    private var cleanupResult="NOT_STARTED"
+    private fun finishObservation(reason:String) = synchronized(lock) {
+        if(observationStartElapsed!=null && observationEndElapsed==null) {
+            observationEndElapsed=SystemClock.elapsedRealtime()
+            observationEndMarket=now()
+        }
+        terminationReason=reason
+    }
+
     private val prices = symbols.associateWith { s ->
         val a = frames.getJSONArray("$s:1h")
         a.getJSONArray(a.length()-1).getString(4)
@@ -167,7 +200,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         session?.flush { frame ->
             val socket=connected["private"] ?: return@flush false
             val accepted=socket.send(JSONObject(frame).toString())
-            if(accepted) journal.add(JSONObject().put("method","WS_ENQUEUED").put("path","/private/ws")
+            if(accepted) recordRequest(JSONObject().put("method","WS_ENQUEUED").put("path","/private/ws")
                 .put("at",now()).put("event",JSONObject(frame)).put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart))
             accepted
         }
@@ -239,9 +272,11 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     }
 
     private fun report(status:String) {
-        val raw=synchronized(lock) {
-        val requestSnapshot=JSONArray(journal.map { JSONObject(it.toString()) })
-        JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
+        synchronized(lock) {
+        check(inFlightJournal==null)
+        val progress=status=="IN_PROGRESS"
+        val reportTarget=if(progress) File(reportFile.path+".progress.json") else reportFile
+        val raw=JSONObject().put("status",status).put("api",Build.VERSION.SDK_INT)
             .put("pid",Process.myPid()).put("version",BuildConfig.VERSION_NAME)
             .put("scope",if(lifecycle) "R67 causal Android transport qualification; OBSERVED is not full campaign PASS" else if(tape==null) "Actual foreground service, worker, TLS WebSocket and signed REST; mutations denied; not automatic campaign qualification" else "R65 actual autonomous conditional entry, signed ACK/query/cancel in one observed M5 interval; no fills or full campaign proof")
             .put("case_id",replayCase ?: JSONObject.NULL)
@@ -250,7 +285,15 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             .put("private_events_generated",session?.privateFrames()?.size ?: 0)
             .put("historical_clock_start_ms",epoch).put("source_tape_epoch_ms",tape?.epoch ?: epoch).put("android_wall_start_ms",wallStart)
             .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart)
-            .put("snapshots",snapshots).put("requests",requestSnapshot)
+            .put("request_count",journal.count).put("snapshot_count",snapshotSpool.count)
+            .put("requested_observation_ms",observationMs).put("effective_observation_ms",observationMs)
+            .put("observation_start_monotonic_ms",observationStartElapsed ?: JSONObject.NULL)
+            .put("observation_end_monotonic_ms",observationEndElapsed ?: JSONObject.NULL)
+            .put("observation_start_market_ms",observationStartMarket ?: JSONObject.NULL)
+            .put("observation_end_market_ms",observationEndMarket ?: JSONObject.NULL)
+            .put("expected_terminal_market_ms",observationStartMarket?.plus(observationMs) ?: JSONObject.NULL)
+            .put("termination_reason",terminationReason).put("first_failure",firstFailure ?: JSONObject.NULL)
+            .put("cleanup_result",cleanupResult)
             .put("connections",JSONObject(connects.mapValues { it.value.get() }))
             .put("forbidden",forbidden.get()).put("denied_mutations",deniedMutations.get())
             .put("unsupported_public_reads",unsupported.get())
@@ -263,10 +306,19 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             .put("r70_model_elapsed_ms",lastModelElapsed)
             .put("r70_committed_boundaries",JSONArray(session?.committedBoundaries().orEmpty()))
             .put("r70_committed_funding",JSONArray(session?.committedFundingTimes().orEmpty())).toString()
+        val tmp=File(reportTarget.parentFile,reportTarget.name+".tmp")
+        // Progress metadata is small. Final report streams the exact original
+        // arrays from disk, avoiding quadratic snapshots and giant strings.
+        tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
+            if(progress) writer.write(raw) else {
+                writer.write(raw.dropLast(1))
+                writer.write(",\"snapshots\":");snapshotSpool.writeArray(writer)
+                writer.write(",\"requests\":");journal.writeArray(writer)
+                writer.write("}")
+            }
         }
-        val tmp=File(reportFile.parentFile,reportFile.name+".tmp")
-        tmp.writeText(raw)
-        check(tmp.renameTo(reportFile)) { "R70_ATOMIC_REPORT" }
+        check(tmp.renameTo(reportTarget)) { "R71_ATOMIC_REPORT" }
+        }
     }
 
     fun run() {
@@ -302,7 +354,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     forbidden.incrementAndGet()
                     return MockResponse().setResponseCode(403)
                 }
-                journal.add(JSONObject().put("method","WS_UPGRADE").put("path",path).put("at",now()))
+                synchronized(lock) { recordRequest(JSONObject().put("method","WS_UPGRADE").put("path",path).put("at",now())) }
                 return MockResponse().withWebSocketUpgrade(streamListener(stream))
             }
         }
@@ -331,7 +383,8 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     val row=JSONObject().put("method",r.method).put("path",path).put("at",now())
                         .put("symbol",p["symbol"] ?: JSONObject.NULL)
                         .put("interval",p["interval"] ?: JSONObject.NULL)
-                    journal.add(row)
+                    beginRequest(row)
+                    try {
                     if(r.url.host!="demo-fapi.binance.com" || r.url.scheme!="https") {
                         forbidden.incrementAndGet()
                         return@synchronized reply(r,JSONObject().put("msg","host denied"),403)
@@ -501,6 +554,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         }
                         else -> { unsupported.incrementAndGet();row.put("unsupported",true);reply(r,JSONObject().put("msg","no original fixture for route"),400) }
                     }
+                    } finally { endRequest() }
                 }
             }.build()
 
@@ -523,7 +577,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 .put("history_last_error",status.opt("history_last_error"))
                 .put("running",bg.running).put("worker_alive",bg.workerAlive).put("generation",bg.generation)
                 .put("worker_heartbeat",bg.lastWorkerLoopElapsedMs)
-            snapshots.put(row)
+            recordSnapshot(row)
             report("IN_PROGRESS")
             return row
         }
@@ -572,10 +626,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             File(app.filesDir,"r63-services-active.txt").writeText(systemServices)
             check(RuntimeServiceState.active && systemServices.contains("TradingForegroundService") &&
                 systemServices.contains("isForeground=true")){"Foreground service not observed by Android: "+RuntimeServiceState.lastError}
-            snapshots.put(JSONObject().put("stage","android_service_started").put("active",true).put("system_services",systemServices))
+            recordSnapshot(JSONObject().put("stage","android_service_started").put("active",true).put("system_services",systemServices))
             report("IN_PROGRESS")
             val start=command("/api/v1/control/start")
-            snapshots.put(JSONObject().put("stage","operator_start").put("result",start))
+            recordSnapshot(JSONObject().put("stage","operator_start").put("result",start))
             report("IN_PROGRESS")
             check(start.optBoolean("started")){start.toString()}
             instrumentation.runOnMainSync { activity.finish() }
@@ -622,11 +676,12 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     Thread.sleep(1000L)
                 } while(SystemClock.elapsedRealtime()<deadline)
                 val observed=StandaloneRuntime.cockpitSnapshot(app,true,tape.symbol,false)
-                snapshots.put(JSONObject().put("stage","r65_autonomous_scan_observed")
+                recordSnapshot(JSONObject().put("stage","r65_autonomous_scan_observed")
                     .put("new_scan_completed",complete).put("symbol",tape.symbol)
                     .put("scanner",observed.getJSONObject("scanner"))
                     .put("decision_traces",observed.getJSONObject("status").optJSONObject("decision_traces")))
                 report("IN_PROGRESS")
+                if(!complete) terminationReason="INITIAL_SCAN_OR_ACK_NOT_OBSERVED"
                 check(complete){"Autonomous post-resume scan and accepted pending entry were not observed"}
             }
             if(!lifecycle) check(command("/api/v1/control/pause").optBoolean("paused"))
@@ -666,7 +721,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         d.optString("signal_type")!="OPERATOR_FORCED_DIRECTION" &&
                         d.optString("quantity").toBigDecimal().compareTo(a["quantity"].toString().toBigDecimal())==0)
                 }
-                snapshots.put(JSONObject().put("stage","r65_durable_acknowledgement").put("intents",durable)
+                recordSnapshot(JSONObject().put("stage","r65_durable_acknowledgement").put("intents",durable)
                     .put("exchange_orders",JSONArray(accepted.map { JSONObject(it) })))
                 report("IN_PROGRESS")
             }
@@ -674,7 +729,15 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 val model=checkNotNull(pendingPeer)
                 // Read-only observation of the normal service. Never invoke a
                 // writer, scanner refresh, manual close or pause before proof.
-                val deadline=SystemClock.elapsedRealtime()+observationMs
+                pulse()
+                synchronized(lock) {
+                    refreshLifecycle()
+                    observationStartElapsed=SystemClock.elapsedRealtime()
+                    observationStartMarket=now()
+                    terminationReason="OBSERVING"
+                    check(checkNotNull(observationStartMarket)+observationMs < checkNotNull(tape).endExclusive) { "R71_OBSERVATION_OUTSIDE_SOURCE" }
+                }
+                val deadline=R71ObservationControl.deadline(checkNotNull(observationStartElapsed),observationMs)
                 val expectedDirection=if(replayCase in setOf("R44-079","R44-125"))"LONG" else "SHORT"
                 var lastProgressReport=0L
                 val protected=linkedMapOf<String,JSONObject>()
@@ -709,9 +772,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     // evidence, under the same lock as market updates.
                     val observation=synchronized(lock) {
                         val stamp=now()
-                        Triple(model.all(),model.positions(stamp),journal.toList())
+                        Triple(model.all(),model.positions(stamp),journal.count)
                     }
-                    val orders=observation.first;val positions=observation.second;val requests=observation.third
+                    val orders=observation.first;val positions=observation.second;val watermark=observation.third
                     val owners=objects(intents).filter{it.optString("intent_role","ENTRY")=="ENTRY" &&
                         it.optString("direction")==expectedDirection && it.optString("signal_id").isNotBlank() &&
                         it.optString("signal_type")!="OPERATOR_FORCED_DIRECTION"}
@@ -719,19 +782,19 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         val id=owner.optString("client_id");val symbol=owner.optString("symbol")
                         val entry=orders.singleOrNull{it["clientAlgoId"]==id && it["symbol"]==symbol && it["workingType"]=="CONTRACT_PRICE"} ?: continue
                         val child=entry["actualOrderId"].toString().takeIf{it.toLongOrNull()?.let{v->v>0}==true} ?: continue
-                        val post=requests.singleOrNull{it.optBoolean("signature_verified") && it.optString("method")=="POST" &&
-                            it.optJSONObject("order_response")?.optString("clientAlgoId")==id} ?: continue
-                        if(post.optJSONObject("order_response")?.optString("algoStatus")!="NEW")continue
                         if(!processedFill(child,symbol))continue
+                        val post=readRequests("/fapi/v1/algoOrder",watermark) { rows -> rows.singleOrNull{it.optBoolean("signature_verified") && it.optString("method")=="POST" &&
+                            it.optJSONObject("order_response")?.optString("clientAlgoId")==id} } ?: continue
+                        if(post.optJSONObject("order_response")?.optString("algoStatus")!="NEW")continue
                         val stopId=owner.optString("protection_client_id")
-                        val proof=requests.firstOrNull{r->
+                        val proof=readRequests("/fapi/v1/algoOrder",watermark) { rows -> rows.firstOrNull{r->
                             val q=r.optJSONObject("order_response")
                             r.optBoolean("signature_verified") && r.optString("method")=="GET" &&
                                 q!=null && q.optString("clientAlgoId")==stopId && q.optString("symbol")==symbol &&
                                 q.optString("algoStatus")=="NEW" && q.optString("workingType")=="MARK_PRICE" &&
                                 (q.optBoolean("closePosition")||q.optBoolean("reduceOnly")) &&
                                 q.optString("side")== (if(expectedDirection=="LONG")"SELL" else "BUY")
-                        }
+                        } }
                         if(owner.optString("campaign_status")=="OPEN_PROTECTED" && owner.optString("protection_status")=="PROTECTED" &&
                             owner.optBoolean("strategy_ownership_verified") && owner.optLong("first_signed_stop_observed_at_ms")>0 &&
                             proof!=null && positions.any{it["symbol"]==symbol && decimal(it["positionAmt"])?.signum()== (if(expectedDirection=="LONG")1 else -1)}) {
@@ -756,11 +819,14 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         val history=objects(JSONArray(StandaloneRuntime.request(app,"GET","/api/v1/trades")))
                             .singleOrNull{it.optString("id")=="FUTURES:$id" && it.optString("status")=="CLOSED"} ?: continue
                         if(!history.optBoolean("pnl_complete") || !exact8(history.opt("net_pnl_usdt"),net))continue
-                        val signedTrades=requests.filter{it.optBoolean("signature_verified") && it.optString("path")=="/fapi/v1/userTrades"}
-                            .flatMap{r->r.optJSONArray("projection_response")?.let(::objects).orEmpty()}
-                        if(!fills.all{f->signedTrades.any{r->r.optString("symbol")==symbol && r.optString("id")==f["id"].toString() && r.optString("orderId")==f["orderId"].toString()}})continue
-                        val signedFlat=requests.any{r->r.optBoolean("signature_verified") && r.optString("path")=="/fapi/v3/positionRisk" &&
-                            r.optLong("at")>=closedAt && r.optJSONArray("projection_response")?.let{a->objects(a).none{it.optString("symbol")==symbol}}==true}
+                        val requiredFillIds=fills.map { it["id"].toString() to it["orderId"].toString() }.toMutableSet()
+                        readRequests("/fapi/v1/userTrades",watermark) { rows -> rows.filter{it.optBoolean("signature_verified") && it.optString("path")=="/fapi/v1/userTrades"}
+                            .flatMap{r->r.optJSONArray("projection_response")?.let(::objects).orEmpty().asSequence()}
+                            .takeWhile { requiredFillIds.isNotEmpty() }.forEach { r -> if(r.optString("symbol")==symbol)
+                                requiredFillIds.remove(r.optString("id") to r.optString("orderId")) } }
+                        if(requiredFillIds.isNotEmpty())continue
+                        val signedFlat=readRequests("/fapi/v3/positionRisk",watermark) { rows -> rows.any{r->r.optBoolean("signature_verified") && r.optString("path")=="/fapi/v3/positionRisk" &&
+                            r.optLong("at")>=closedAt && r.optJSONArray("projection_response")?.let{a->objects(a).none{it.optString("symbol")==symbol}}==true} }
                         if(!signedFlat)continue
                         val wallet=BigDecimal("10000")+income.sumOf{decimal(it["income"])!!}
                         if(decimal(account["totalWalletBalance"])?.compareTo(wallet)!=0)continue
@@ -774,7 +840,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             .put("scope","bounded core lifecycle; funding, partial fills, STOP25/15 and full acceptance not proven")
                         break
                     }
-                    snapshots.put(JSONObject().put("stage","r67_lifecycle_observation").put("model_ms",at)
+                    recordSnapshot(JSONObject().put("stage","r67_lifecycle_observation").put("model_ms",at)
                         .put("elapsed_ms",SystemClock.elapsedRealtime()-elapsedStart).put("intents",intents)
                         .put("positions",JSONArray(positions.map{JSONObject(it)})).put("orders",JSONArray(orders.map{JSONObject(it)})))
                     if(verified!=null)break
@@ -784,9 +850,12 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     }
                     Thread.sleep(1000L)
                 } while(SystemClock.elapsedRealtime()<deadline)
-                snapshots.put(JSONObject().put("stage","r67_bounded_probe_result").put("proof",verified ?: JSONObject.NULL)
+                pulse()
+                finishObservation(if(verified==null) "FULL_HORIZON_NO_CAMPAIGN" else "CORE_CAMPAIGN_OBSERVED")
+                if(verified==null) check(R71ObservationControl.horizonReached(checkNotNull(observationStartElapsed),checkNotNull(observationEndElapsed),observationMs))
+                recordSnapshot(JSONObject().put("stage","r67_bounded_probe_result").put("proof",verified ?: JSONObject.NULL)
                     .put("core_campaign_observed",verified!=null))
-                report(if(verified==null)"PARTIAL" else "CORE_CAMPAIGN_OBSERVED")
+                report("IN_PROGRESS")
                 check(verified!=null){"R67_CORE_CAMPAIGN_NOT_OBSERVED; see causal observations"}
                 // Only after verified closure and next scan can operator cleanup
                 // begin; cleanup is not part of the proof above.
@@ -796,7 +865,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val final=observe("before_shutdown")
             check(final.optBoolean("worker_alive"))
             val stop=command("/api/v1/control/shutdown")
-            snapshots.put(JSONObject().put("stage","shutdown").put("result",stop))
+            recordSnapshot(JSONObject().put("stage","shutdown").put("result",stop))
             check(stop.optBoolean("stopped")){stop.toString()}
             runtimeStopped = true
             if(tape!=null && !lifecycle) {
@@ -808,28 +877,30 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     val id=a["clientAlgoId"]
                     val d=(0 until closed.length()).map { closed.getJSONObject(it) }.single { it.optString("client_id")==id }
                     check(d.optString("campaign_status")=="CLOSED_OR_STOPPED" && d.optString("order_status") in setOf("CANCELED","CANCELLED"))
-                    val exact=journal.filter { it.optBoolean("signature_verified") &&
+                    val exact=readRequests("/fapi/v1/algoOrder") { rows -> rows.filter { it.optBoolean("signature_verified") &&
                         it.optJSONObject("order_response")?.optString("clientAlgoId")==id &&
-                        it.optJSONObject("order_response")?.optString("algoId")==a["algoId"].toString() }
+                        it.optJSONObject("order_response")?.optString("algoId")==a["algoId"].toString() }.toList() }
                     check(exact.count { it.optString("method")=="POST" }==1)
                     val canceled=exact.indexOfFirst { it.optString("method")=="DELETE" && it.optJSONObject("order_response")?.optString("algoStatus")=="CANCELED" }
                     check(canceled>0 && exact.take(canceled).any { it.optString("method")=="GET" && it.optJSONObject("order_response")?.optString("algoStatus")=="NEW" })
                     check(exact.drop(canceled+1).any { it.optString("method")=="GET" && it.optJSONObject("order_response")?.optString("algoStatus")=="CANCELED" })
                 }
-                snapshots.put(JSONObject().put("stage","r65_terminal_cancel_verified").put("intents",closed)
+                recordSnapshot(JSONObject().put("stage","r65_terminal_cancel_verified").put("intents",closed)
                     .put("exchange_orders",JSONArray(model.all().map { JSONObject(it) })).put("fills",0))
             }
             app.stopService(Intent(app,TradingForegroundService::class.java))
         } catch(t:Throwable) {
             primaryFailure = t
-            snapshots.put(JSONObject().put("stage","failure").put("type",t.javaClass.simpleName).put("detail",t.message))
+            firstFailure=t.javaClass.simpleName+": "+(t.message ?: "")
+            if(terminationReason !in setOf("FULL_HORIZON_NO_CAMPAIGN","CORE_CAMPAIGN_OBSERVED","INITIAL_SCAN_OR_ACK_NOT_OBSERVED"))finishObservation("TECHNICAL_FAILURE")
+            recordSnapshot(JSONObject().put("stage","failure").put("type",t.javaClass.simpleName).put("detail",t.message))
             throw t
         } finally {
             val cleanupFailures = mutableListOf<Throwable>()
             fun cleanup(stage:String, action:()->Unit) {
                 try { action() } catch(t:Throwable) {
                     cleanupFailures.add(t)
-                    snapshots.put(JSONObject().put("stage","cleanup_failure").put("operation",stage)
+                    recordSnapshot(JSONObject().put("stage","cleanup_failure").put("operation",stage)
                         .put("type",t.javaClass.simpleName).put("detail",t.message))
                 }
             }
@@ -853,6 +924,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             cleanup("client_executor") { client.dispatcher.executorService.shutdown() }
             cleanup("peer_pool") { peer.client.connectionPool.evictAll() }
             cleanup("peer_executor") { peer.client.dispatcher.executorService.shutdown() }
+            cleanupResult=if(cleanupFailures.isEmpty()) "COMPLETE" else "FAILED"
             cleanup("report") { report(if(primaryFailure == null && cleanupFailures.isEmpty()) "OBSERVED" else "FAIL") }
             val failure = primaryFailure ?: cleanupFailures.firstOrNull()
             if (failure != null) {
