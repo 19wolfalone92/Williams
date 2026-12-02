@@ -251,8 +251,11 @@ internal class R65PendingExchange(
                     "ps" to "BOTH","mt" to "isolated")
             }
             val reason=if(events.any{it.type=="FUNDING_FEE"})"FUNDING_FEE" else "ORDER"
+            val settlementIds=events.filter{it.type=="FUNDING_FEE"}.map{it.clientId}.toSet()
+            val balanceChange=ledger.fundingPayments().filter{"funding:${it.id}" in settlementIds}
+                .sumOf{it.amount}.toPlainString()
             frames.add(frame("ACCOUNT_UPDATE",now,"a",linkedMapOf("m" to reason,
-                "B" to listOf(linkedMapOf("a" to "USDT","wb" to balance,"bc" to "0")),"P" to positionUpdates)))
+                "B" to listOf(linkedMapOf("a" to "USDT","wb" to balance,"bc" to balanceChange)),"P" to positionUpdates)))
         }
         return PrivateBatch(events.lastOrNull()?.seq ?: sequence,frames)
     }

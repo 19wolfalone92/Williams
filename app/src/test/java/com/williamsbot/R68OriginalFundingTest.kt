@@ -90,6 +90,8 @@ class R68OriginalFundingTest {
         session.advanceTo(t+300001)
         check(m.fundingPayments().single().amount.compareTo(d("-0.02472048"))==0)
         check(m.account().wallet.compareTo(before-d("0.02472048"))==0)
+        val fundingUpdate=JSONObject(session.privateFrames().last()).getJSONObject("a")
+        check(fundingUpdate.getJSONArray("B").getJSONObject(0).getString("bc").toBigDecimal().compareTo(d("-0.02472048"))==0)
         val stop=R65CausalExchangeLedger.Request("stop","A",R65CausalExchangeLedger.Side.SELL,
             R65CausalExchangeLedger.Basis.MARK_PRICE,d("98"),null,true)
         check(runCatching{m.submit(stop,t+300000)}.isFailure)
