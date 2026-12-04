@@ -4,6 +4,7 @@ from functools import wraps
 from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from decimal import Decimal, localcontext
 
 
 def _db_locked(method):
@@ -15,7 +16,7 @@ def _db_locked(method):
 
 
 class Database:
-    SCHEMA_VERSION = 7
+    SCHEMA_VERSION = 8
 
     def __init__(self, path=None):
         path = path or os.getenv('WILLIAMS_DB_PATH') or 'data/trader.sqlite3'
@@ -259,6 +260,62 @@ class Database:
             commission_asset TEXT,
             raw_json TEXT
         );
+        CREATE TABLE IF NOT EXISTS entry_financial_trades(
+            account_id TEXT NOT NULL, symbol TEXT NOT NULL, trade_id TEXT NOT NULL,
+            campaign_id TEXT NOT NULL, client_id TEXT NOT NULL, order_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL, PRIMARY KEY(account_id,symbol,trade_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entry_financial_owner
+            ON entry_financial_trades(campaign_id,client_id);
+        CREATE TABLE IF NOT EXISTS entry_financial_state(
+            campaign_id TEXT NOT NULL, client_id TEXT NOT NULL, account_id TEXT NOT NULL,
+            receipt_json TEXT NOT NULL, reason TEXT NOT NULL, proof_json TEXT NOT NULL,
+            PRIMARY KEY(campaign_id,client_id)
+        );
+        CREATE TABLE IF NOT EXISTS account_income_postings(
+            account_id TEXT NOT NULL, income_type TEXT NOT NULL, tran_id TEXT NOT NULL,
+            event_ms INTEGER NOT NULL, payload_json TEXT NOT NULL,
+            PRIMARY KEY(account_id,income_type,tran_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_account_income_time ON account_income_postings(account_id,event_ms);
+        CREATE TABLE IF NOT EXISTS account_income_windows(
+            account_id TEXT NOT NULL, start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,reason TEXT NOT NULL,
+            PRIMARY KEY(account_id,start_ms)
+        );
+        CREATE TABLE IF NOT EXISTS account_wallet_reconciliation(
+            account_id TEXT NOT NULL, day_start_ms INTEGER NOT NULL,
+            end_ms INTEGER NOT NULL, proof_json TEXT NOT NULL, reason TEXT NOT NULL,
+            PRIMARY KEY(account_id,day_start_ms)
+        );
+        CREATE TABLE IF NOT EXISTS account_wallet_reconciliation_events(
+            account_id TEXT NOT NULL,day_start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,
+            proof_json TEXT NOT NULL,reason TEXT NOT NULL,
+            PRIMARY KEY(account_id,day_start_ms,end_ms,proof_json,reason)
+        );
+        CREATE TABLE IF NOT EXISTS account_income_anomalies(
+            account_id TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,reason TEXT NOT NULL,raw_json TEXT NOT NULL,
+            PRIMARY KEY(account_id,start_ms,end_ms,reason,raw_json)
+        );
+        CREATE TABLE IF NOT EXISTS exit_financial_state(
+            campaign_id TEXT NOT NULL, client_id TEXT NOT NULL, account_id TEXT NOT NULL,
+            receipt_json TEXT NOT NULL, reason TEXT NOT NULL, proof_json TEXT NOT NULL,
+            applied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(campaign_id,client_id)
+        );
+        CREATE TABLE IF NOT EXISTS retired_entry_orders(
+            campaign_id TEXT NOT NULL, client_id TEXT NOT NULL, account_id TEXT NOT NULL,
+            symbol TEXT NOT NULL, side TEXT NOT NULL, receipt_json TEXT NOT NULL,
+            PRIMARY KEY(campaign_id,client_id), UNIQUE(symbol,client_id)
+        );
+        CREATE TABLE IF NOT EXISTS retired_financial_rechecks(
+            kind TEXT NOT NULL, campaign_id TEXT NOT NULL, client_id TEXT NOT NULL,
+            account_id TEXT NOT NULL, symbol TEXT NOT NULL, retired_at_ms INTEGER NOT NULL,
+            next_due_ms INTEGER NOT NULL, monitor_until_ms INTEGER NOT NULL,
+            lease_token TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL DEFAULT '', last_checked_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(kind,campaign_id,client_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_retired_financial_due
+            ON retired_financial_rechecks(next_due_ms,lease_until_ms);
         CREATE TABLE IF NOT EXISTS campaign_events(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             campaign_id TEXT NOT NULL,
@@ -401,6 +458,9 @@ class Database:
         import hashlib
         if not self._transaction_active:
             raise RuntimeError("OUTBOX_RECOVERY_REQUIRES_TRANSACTION")
+        if (self.state_get("entry_fill_audit:"+campaign.symbol) is not None or
+                self.state_get("entry_fill_conflict:"+campaign.symbol) is not None):
+            return None
         rows=self.conn.execute(
             "SELECT * FROM execution_intents WHERE client_order_id=? AND symbol=? "
             "AND purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON')",
@@ -1301,6 +1361,640 @@ class Database:
         ).fetchone()
         return float(row["risk"] or 0.0)
 
+    @staticmethod
+    def _bounded_quote_decimal(value, *, positive=False):
+        """Finite decimal domain shared with the Android equity boundary.
+
+        Reject out-of-domain values before arithmetic. In particular a finite
+        context must never round an arbitrarily precise signed equity UP into
+        authorization. SQLite REAL amounts are evaluated as represented.
+        """
+        v = Decimal(str(value))
+        if not v.is_finite() or v < 0 or (positive and v == 0):
+            raise ValueError("unverified quote amount")
+        t = v.as_tuple()
+        if len(t.digits) > 128 or not -128 <= t.exponent <= 128:
+            raise ValueError("quote precision outside bounded domain")
+        return v
+
+    def record_entry_fill_observation(self, campaign, client_id, order, *, account_id=None):
+        """Durable cumulative observation, not an individual trade/financial receipt.
+
+        Preserve contradictory responses before raising. A seen positive fill
+        fences new commitments until its owned position and risk are finalized.
+        No exchange I/O, no release, no inferred fee or execution identity.
+        """
+        terminal = {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
+        key = "entry_fill_audit:" + campaign.symbol
+        fields = {k: str(order.get(k, "")) for k in
+                  ("symbol", "side", "clientOrderId", "orderId", "actualOrderId", "status")}
+        fields["status"] = fields["status"].upper()
+        if fields["status"] == "CANCELLED":
+            fields["status"] = "CANCELED"
+        fields["executedQty"] = str(order.get("executedQty", order.get("cumQty", "")))
+        fields["avgPrice"] = str(order.get("avgPrice", "0"))
+        reason = ""
+        qty = avg = None
+        def spelling(value):
+            if value == 0:
+                return "0"
+            raw = format(value, 'f')
+            return raw.rstrip('0').rstrip('.') if '.' in raw else raw
+        try:
+            qty = self._bounded_quote_decimal(fields["executedQty"])
+            avg = self._bounded_quote_decimal(fields["avgPrice"])
+            fields["executedQty"] = spelling(qty)
+            fields["avgPrice"] = spelling(avg)
+            if (fields["status"] in {"FILLED", "PARTIALLY_FILLED"} and qty == 0
+                    or qty > 0 and fields["status"] not in (terminal - {"REJECTED"}) | {"PARTIALLY_FILLED"}):
+                raise ValueError("inconsistent cumulative execution status")
+        except (ValueError, ArithmeticError, TypeError):
+            reason = "ENTRY_FILL_QUANTITY_OR_PRICE_UNPROVEN"
+        if (fields["symbol"] != campaign.symbol or fields["side"] != campaign.side
+                or fields["clientOrderId"] != client_id or not fields["orderId"]):
+            reason = "ENTRY_FILL_IDENTITY_UNPROVEN"
+        with self.transaction():
+            retired = self.conn.execute("SELECT * FROM retired_entry_orders WHERE campaign_id=? AND client_id=?",
+                (campaign.campaign_id,client_id)).fetchone()
+            if (not reason and retired is not None and account_id is not None
+                    and retired["account_id"]==account_id and retired["symbol"]==campaign.symbol
+                    and retired["side"]==campaign.side and retired["receipt_json"]==json.dumps(fields,sort_keys=True)
+                    and self.state_get("entry_client_order_id:"+campaign.symbol)!=client_id):
+                # An exact authenticated replay is not a new obligation and
+                # must neither re-open the old owner nor clear any live fence.
+                return fields
+            owner = self.get_campaign(campaign.campaign_id)
+            if (owner is None or owner["symbol"] != campaign.symbol or owner["side"] != campaign.side
+                    or owner["state"] in {"CLOSED","FLAT"}
+                    or self.state_get("entry_client_order_id:" + campaign.symbol) != client_id):
+                reason = "ENTRY_FILL_OWNER_CHANGED"
+            latch = self.state_get(key)
+            if latch is not None and latch != client_id:
+                reason = "ENTRY_FILL_OTHER_OBLIGATION_UNRESOLVED"
+            previous = self.conn.execute(
+                "SELECT reason,payload_json FROM campaign_events WHERE campaign_id=? "
+                "AND event='ENTRY_FILL_OBSERVATION' AND order_id=? ORDER BY id",
+                (campaign.campaign_id, client_id)).fetchall()
+            known_positive=False
+            for row in previous:
+                # Preserve the primary malformed-receipt or identity diagnosis.
+                if reason:
+                    break
+                if row["reason"]:
+                    reason = "ENTRY_FILL_PRIOR_CONFLICT_UNRESOLVED"
+                    break
+                try:
+                    old = json.loads(row["payload_json"])
+                    old_qty = self._bounded_quote_decimal(old["executedQty"])
+                    old_avg = self._bounded_quote_decimal(old["avgPrice"])
+                    known_positive = known_positive or old_qty > 0
+                    if (qty is None or avg is None or qty < old_qty or fields["orderId"] != old["orderId"]
+                            or fields["actualOrderId"] != old["actualOrderId"]
+                            or (old["status"] in terminal and (qty != old_qty or fields["status"] != old["status"]))
+                            or (qty == old_qty and old_avg > 0 and avg != old_avg)):
+                        reason = "ENTRY_FILL_CUMULATIVE_CONFLICT"
+                        break
+                except (ValueError, KeyError, TypeError, ArithmeticError):
+                    reason = "ENTRY_FILL_HISTORY_UNPROVEN"
+                    break
+            unresolved=bool(reason or (qty is not None and qty > 0) or known_positive)
+            if unresolved or fields["status"] in terminal:
+                payload = json.dumps(fields, sort_keys=True)
+                if not any(r["reason"] == reason and r["payload_json"] == payload for r in previous):
+                    self.log_campaign_event(campaign.campaign_id, "ENTRY_FILL_OBSERVATION",
+                                            order_id=client_id, reason=reason, payload=fields)
+                if unresolved and latch is None:
+                    self.state_set(key, client_id)
+                if reason:
+                    # A second conflicting obligation cannot be erased when
+                    # the first owner's valid finalization consumes its latch.
+                    self.state_set("entry_fill_conflict:"+campaign.symbol,"RECONCILIATION_REQUIRED")
+        if reason:
+            raise RuntimeError(reason)
+        return fields
+
+    def archive_retired_entry(self,campaign,client_id,receipt,account_id):
+        """Only called in the same writer transaction as the pointer release."""
+        if not self._transaction_active or not account_id:
+            raise RuntimeError("ENTRY_RETIREMENT_TRANSACTION_OR_ACCOUNT_UNPROVEN")
+        if (receipt.get("symbol")!=campaign.symbol or receipt.get("side")!=campaign.side or
+                receipt.get("clientOrderId")!=client_id or
+                receipt.get("status") not in {"FILLED","CANCELED","EXPIRED","EXPIRED_IN_MATCH","REJECTED"}):
+            raise RuntimeError("ENTRY_RETIREMENT_RECEIPT_UNPROVEN")
+        self.conn.execute("INSERT INTO retired_entry_orders VALUES(?,?,?,?,?,?)",
+            (campaign.campaign_id,client_id,account_id,campaign.symbol,campaign.side,json.dumps(receipt,sort_keys=True)))
+        self._schedule_retired_financial_recheck("ENTRY",campaign.campaign_id,client_id,account_id,campaign.symbol)
+
+    def record_entry_financial_page(self,campaign,client_id,receipt,account_id,rows):
+        """Immutable individual trade IDs, repeatable signed-page certification.
+
+        Store valid obligations and conflicting raw observations before raising.
+        A page cannot clear a conflict latch. No balance or position mutation.
+        """
+        from futures_entry_financial import evaluate_trade_page, PERMANENT_CONFLICTS
+        dump=lambda x:json.dumps(x,sort_keys=True,separators=(",",":"),default=str)
+        order_id=receipt.get("actualOrderId") or receipt.get("orderId")
+        raw=dump(rows)
+        reason=""
+        proof={}
+        with self.transaction():
+            owner=self.get_campaign(campaign.campaign_id)
+            current=self.conn.execute("SELECT * FROM entry_financial_state WHERE campaign_id=? AND client_id=?",
+                (campaign.campaign_id,client_id)).fetchone()
+            # Bind to the persisted, protected-stage marker, not caller tags.
+            marker=json.loads(owner["tags_json"] or "{}").get("entry_fill_finalize",{}) if owner else {}
+            prior_rows=self.conn.execute("SELECT * FROM entry_financial_trades WHERE campaign_id=? AND client_id=?",
+                (campaign.campaign_id,client_id)).fetchall()
+            accepted,page_reason,totals=evaluate_trade_page(campaign.symbol,campaign.side,order_id,
+                receipt.get("executedQty"),rows,[json.loads(row["payload_json"]) for row in prior_rows])
+            reason=page_reason
+            if (not account_id or not owner or owner["symbol"]!=campaign.symbol or owner["side"]!=campaign.side
+                    or marker.get("client_id")!=client_id or marker.get("receipt")!=receipt
+                    or self.state_get("entry_client_order_id:"+campaign.symbol)!=client_id
+                    or self.state_get("entry_fill_audit:"+campaign.symbol)!=client_id
+                    or (current is not None and (current["account_id"]!=account_id or current["receipt_json"]!=dump(receipt)))
+                    or any(row["account_id"]!=account_id for row in prior_rows)):
+                reason="ENTRY_TRADE_ACCOUNT_OR_OWNER_CHANGED"
+            else:
+                for item in accepted:
+                    old=self.conn.execute("SELECT * FROM entry_financial_trades WHERE account_id=? AND symbol=? AND trade_id=?",
+                        (account_id,campaign.symbol,item["id"])).fetchone()
+                    if old is not None:
+                        if (old["campaign_id"]!=campaign.campaign_id or old["client_id"]!=client_id or
+                                old["payload_json"]!=dump(item)):
+                            reason="ENTRY_TRADE_ID_CONFLICT"
+                        continue
+                    self.conn.execute("INSERT INTO entry_financial_trades VALUES(?,?,?,?,?,?,?)",
+                        (account_id,campaign.symbol,item["id"],campaign.campaign_id,client_id,item["orderId"],dump(item)))
+            # Conflicts stay latched across a later clean-looking response.
+            if self.state_get("entry_fill_conflict:"+campaign.symbol) is not None and not reason:
+                reason="ENTRY_FILL_PRIOR_CONFLICT_UNRESOLVED"
+            if reason in PERMANENT_CONFLICTS:
+                self.state_set("entry_fill_conflict:"+campaign.symbol,"RECONCILIATION_REQUIRED")
+            proof={"schema":"ENTRY_TRADE_PAGE_V1","account_id":account_id,"receipt":receipt,"totals":totals,
+                   "trades":accepted}
+            # Keep raw contradictory and partial evidence; deduplicate exact retries.
+            payload={"account_id":account_id,"receipt":receipt,"rows":json.loads(raw),"proof":proof}
+            payload_text=json.dumps(payload,sort_keys=True)
+            if not self.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='ENTRY_TRADE_PAGE' "
+                    "AND order_id=? AND reason=? AND payload_json=? LIMIT 1",
+                    (campaign.campaign_id,client_id,reason,payload_text)).fetchone():
+                self.log_campaign_event(campaign.campaign_id,"ENTRY_TRADE_PAGE",order_id=client_id,reason=reason,payload=payload)
+            if current is None or (current["account_id"]==account_id and current["receipt_json"]==dump(receipt)):
+                self.conn.execute("INSERT INTO entry_financial_state VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(campaign_id,client_id) DO UPDATE SET reason=excluded.reason,proof_json=excluded.proof_json",
+                    (campaign.campaign_id,client_id,account_id,dump(receipt),reason,dump(proof)))
+        if reason:
+            raise RuntimeError(reason)
+        return proof
+
+    def require_entry_financial_page(self,campaign,client_id,proof):
+        if not self._transaction_active:
+            raise RuntimeError("ENTRY_TRADE_TRANSACTION_REQUIRED")
+        row=self.conn.execute("SELECT reason,proof_json FROM entry_financial_state WHERE campaign_id=? AND client_id=?",
+            (campaign.campaign_id,client_id)).fetchone()
+        if (row is None or row["reason"] or json.loads(row["proof_json"])!=proof or
+                self.state_get("entry_fill_conflict:"+campaign.symbol) is not None):
+            raise RuntimeError("ENTRY_TRADE_PAGE_CHANGED")
+        rows=self.conn.execute("SELECT payload_json,account_id,symbol,order_id FROM entry_financial_trades "
+            "WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,client_id)).fetchall()
+        from futures_entry_financial import canonical_id
+        expected_order=canonical_id(proof["receipt"].get("actualOrderId") or proof["receipt"].get("orderId"),positive=True)
+        if (any(r["account_id"]!=proof["account_id"] or r["symbol"]!=campaign.symbol or r["order_id"]!=expected_order for r in rows)
+                or sorted((json.loads(r["payload_json"]) for r in rows),key=lambda r:int(r["id"]))!=proof["trades"]):
+            raise RuntimeError("ENTRY_TRADE_PAGE_CHANGED")
+
+    def record_account_income_window(self,account_id,start_ms,end_ms,rows):
+        """Retain exact signed account postings; no conversion or campaign attribution.
+
+        Only previously observed rows inside this same requested window must be
+        present. A late new transaction may extend the immutable ledger; a changed
+        transaction ID can never be repaired by a later clean-looking response.
+        """
+        from futures_entry_financial import canonical_id, canonical_decimal
+        from daily_risk_accounting import CAPITAL_FLOW_TYPES, TRADING_INCOME_TYPES
+        import re
+        if not isinstance(account_id,str) or not re.fullmatch(r"[a-f0-9]{64}",account_id) or not (0<=start_ms<=end_ms):
+            raise RuntimeError("ACCOUNT_INCOME_SCOPE_UNPROVEN")
+        dump=lambda x:json.dumps(x,sort_keys=True,separators=(",",":"),default=str)
+        reasons=set();accepted={}
+        if not isinstance(rows,list):
+            reasons.add("ACCOUNT_INCOME_ROW_UNPROVEN");rows_for_validation=[]
+        else: rows_for_validation=rows
+        for row in rows_for_validation:
+            try:
+                kind=row["incomeType"];asset=row["asset"]
+                if not isinstance(kind,str) or not re.fullmatch(r"[A-Z0-9_]{1,80}",kind) or not isinstance(asset,str) or not re.fullmatch(r"[A-Z0-9]{1,20}",asset): raise ValueError()
+                stamp=int(canonical_id(row["time"],positive=True));tid=canonical_id(row["tranId"])
+                if not start_ms<=stamp<=end_ms: raise ValueError()
+                symbol=row.get("symbol", "");trade_id=row.get("tradeId", "")
+                if not isinstance(symbol,str) or (symbol and not re.fullmatch(r"[A-Z0-9]{1,30}",symbol)): raise ValueError()
+                item={"incomeType":kind,"asset":asset,"income":canonical_decimal(row["income"],signed=True),"time":stamp,
+                    "tranId":tid,"symbol":symbol,"tradeId":canonical_id(trade_id) if trade_id not in ("",None) else ""}
+                key=(kind,tid);old=accepted.setdefault(key,item)
+                if old!=item: reasons.add("ACCOUNT_INCOME_ID_CONFLICT")
+                if asset!="USDT": reasons.add("ACCOUNT_INCOME_ASSET_UNVALUED")
+                if kind not in CAPITAL_FLOW_TYPES|TRADING_INCOME_TYPES: reasons.add("ACCOUNT_INCOME_TYPE_UNPROVEN")
+            except (KeyError,ValueError,TypeError,ArithmeticError): reasons.add("ACCOUNT_INCOME_ROW_UNPROVEN")
+        permanent={"ACCOUNT_INCOME_ID_CONFLICT","ACCOUNT_INCOME_ROW_UNPROVEN","ACCOUNT_INCOME_TYPE_UNPROVEN","ACCOUNT_INCOME_ASSET_UNVALUED"}
+        with self.transaction():
+            prior=self.conn.execute("SELECT income_type,tran_id,payload_json FROM account_income_postings WHERE account_id=? AND event_ms BETWEEN ? AND ?",(account_id,start_ms,end_ms)).fetchall()
+            if any((row["income_type"],row["tran_id"]) not in accepted for row in prior): reasons.add("ACCOUNT_INCOME_PAGE_INCOMPLETE")
+            for (kind,tid),item in accepted.items():
+                old=self.conn.execute("SELECT payload_json FROM account_income_postings WHERE account_id=? AND income_type=? AND tran_id=?",(account_id,kind,tid)).fetchone()
+                if old is not None:
+                    if old[0]!=dump(item):reasons.add("ACCOUNT_INCOME_ID_CONFLICT")
+                else:self.conn.execute("INSERT INTO account_income_postings VALUES(?,?,?,?,?)",(account_id,kind,tid,item["time"],dump(item)))
+            current=self.conn.execute("SELECT * FROM account_income_windows WHERE account_id=? AND start_ms=?",(account_id,start_ms)).fetchone()
+            if current is not None:
+                if current["reason"] in permanent:reasons.add(current["reason"])
+                if end_ms<current["end_ms"]:reasons.add("ACCOUNT_INCOME_WINDOW_REGRESSED")
+            reason=next((x for x in ("ACCOUNT_INCOME_ID_CONFLICT","ACCOUNT_INCOME_ROW_UNPROVEN","ACCOUNT_INCOME_TYPE_UNPROVEN","ACCOUNT_INCOME_ASSET_UNVALUED","ACCOUNT_INCOME_WINDOW_REGRESSED","ACCOUNT_INCOME_PAGE_INCOMPLETE") if x in reasons),"")
+            if reason:
+                raw=dump(rows)
+                self.conn.execute("INSERT OR IGNORE INTO account_income_anomalies VALUES(?,?,?,?,?)",(account_id,start_ms,end_ms,reason,raw))
+            self.conn.execute("INSERT INTO account_income_windows VALUES(?,?,?,?) ON CONFLICT(account_id,start_ms) DO UPDATE SET end_ms=MAX(end_ms,excluded.end_ms),reason=excluded.reason",(account_id,start_ms,end_ms,reason))
+        if reason:raise RuntimeError(reason)
+
+    def bind_signed_financial_identity(self, credential_id, alias_digest):
+        """Bind one DB to an observed exchange account without relabeling history.
+
+        A legacy namespace may be enrolled only by its original credential.
+        A new credential may use that same namespace after a matching signed
+        alias is observed. No arbitrary merge or key-hash fallback.
+        """
+        import re
+        if not all(isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v) for v in (credential_id,alias_digest)):
+            raise RuntimeError("FINANCIAL_ACCOUNT_IDENTITY_UNPROVEN")
+        key="financial_account_binding_v1"
+        conflict="financial_account_binding_conflict"
+        reason=""
+        with self.transaction():
+            binding_raw=self.state_get(key)
+            ids=set()
+            for table in ("entry_financial_state","entry_financial_trades","exit_financial_state",
+                          "retired_entry_orders","account_income_postings","account_income_windows",
+                          "account_wallet_reconciliation"):
+                ids.update(row[0] for row in self.conn.execute(f"SELECT DISTINCT account_id FROM {table}"))
+            try:
+                for row in self.conn.execute("SELECT value FROM bot_state WHERE key GLOB 'futures_daily_risk_model_b_snapshot:*'"):
+                    old_id=json.loads(row[0])["account_fingerprint"]
+                    if not isinstance(old_id,str) or not re.fullmatch(r"[a-f0-9]{64}",old_id):raise ValueError()
+                    ids.add(old_id)
+                binding=json.loads(binding_raw) if binding_raw is not None else None
+                if binding is None and binding_raw is not None:raise ValueError()
+                if binding is None:
+                    legacy_activity=(self.conn.execute("SELECT 1 FROM campaigns LIMIT 1").fetchone() is not None
+                        or self.conn.execute("SELECT 1 FROM trades LIMIT 1").fetchone() is not None)
+                    if ids-{credential_id} or (legacy_activity and not ids):reason="FINANCIAL_ACCOUNT_LEGACY_ENROLLMENT_UNPROVEN"
+                    else:binding={"schema":1,"alias_digest":alias_digest,"ledger_account_id":credential_id,
+                                  "first_credential_id":credential_id,"last_credential_id":credential_id}
+                else:
+                    if (not isinstance(binding,dict) or binding.get("schema")!=1
+                            or not all(isinstance(binding.get(k),str) and re.fullmatch(r"[a-f0-9]{64}",binding[k])
+                                       for k in ("alias_digest","ledger_account_id","first_credential_id","last_credential_id"))
+                            or binding["first_credential_id"]!=binding["ledger_account_id"]):raise ValueError()
+                    if binding["alias_digest"]!=alias_digest:reason="FINANCIAL_ACCOUNT_ALIAS_CHANGED"
+                    elif ids-{binding["ledger_account_id"]}:reason="FINANCIAL_ACCOUNT_LEDGER_NAMESPACE_CONFLICT"
+                    else:binding["last_credential_id"]=credential_id
+            except (KeyError,ValueError,TypeError):
+                reason="FINANCIAL_ACCOUNT_BINDING_CORRUPT"
+            if reason:
+                if self.state_get(conflict)!=reason:
+                    self.log_event("ERROR","financial_account_binding_conflict",reason,
+                        {"credential_id":credential_id,"alias_digest":alias_digest})
+                self.state_set(conflict,reason)
+            else:
+                encoded=json.dumps(binding,sort_keys=True,separators=(",",":"))
+                if encoded!=binding_raw or self.state_get(conflict) is not None:
+                    self.log_event("INFO","financial_account_binding_verified","SIGNED_ALIAS_BINDING",binding)
+                self.state_set(key,encoded)
+                self.state_delete(conflict)
+        if reason:raise RuntimeError(reason)
+        return binding["ledger_account_id"]
+
+    @_db_locked
+    def known_financial_observation_identity(self,credential_id):
+        """Local hint for cumulative evidence only; never authorizes release."""
+        if self.state_get("financial_account_binding_conflict") is not None:return None
+        try:
+            b=json.loads(self.state_get("financial_account_binding_v1") or "null")
+            import re
+            if (isinstance(b,dict) and b.get("schema")==1 and b.get("last_credential_id")==credential_id
+                    and isinstance(b.get("ledger_account_id"),str) and re.fullmatch(r"[a-f0-9]{64}",b["ledger_account_id"])):
+                return b["ledger_account_id"]
+        except (ValueError,KeyError,TypeError,AttributeError):pass
+        return None
+
+    def record_account_wallet_reconciliation(self, account_id, day_start_ms, end_ms, account):
+        """Reconcile a fresh wallet observation to the *unchanged* daily anchor.
+
+        The first reconstructed anchor is derived from the same observation,
+        not an independent balance proof. Later observations must agree with
+        the durable exact income ledger. Never rebase an anchor or fabricate
+        a compensating posting. No external I/O inside this transaction.
+        """
+        import re
+        from daily_risk_accounting import UTC_DAY_MS, model_b_snapshot_is_valid
+        from futures_entry_financial import canonical_decimal
+        if (not isinstance(account_id,str) or not re.fullmatch(r"[a-f0-9]{64}",account_id)
+                or type(day_start_ms) is not int or type(end_ms) is not int
+                or day_start_ms < 0 or day_start_ms % UTC_DAY_MS
+                or not day_start_ms <= end_ms < day_start_ms + UTC_DAY_MS):
+            raise RuntimeError("ACCOUNT_WALLET_SCOPE_UNPROVEN")
+        dump=lambda obj:json.dumps(obj,sort_keys=True,separators=(",",":"),default=str)
+        proof={"schema":"WILLIAMS_ACCOUNT_WALLET_RECONCILIATION_V1",
+               "account_id":account_id,"day_start_ms":day_start_ms,"end_ms":end_ms}
+        reason=""
+        with self.transaction():
+            current=self.conn.execute("SELECT * FROM account_wallet_reconciliation WHERE account_id=? AND day_start_ms=?",
+                (account_id,day_start_ms)).fetchone()
+            try:
+                snapshot=json.loads(self.state_get(f"futures_daily_risk_model_b_snapshot:{day_start_ms}") or "null")
+                if not model_b_snapshot_is_valid(snapshot,day_start_ms=day_start_ms,account_identity=account_id):
+                    raise ValueError("ACCOUNT_WALLET_ANCHOR_UNPROVEN")
+                window=self.conn.execute("SELECT * FROM account_income_windows WHERE account_id=? AND start_ms=?",
+                    (account_id,day_start_ms)).fetchone()
+                if window is None or window["reason"] or window["end_ms"]!=end_ms:
+                    raise ValueError("ACCOUNT_WALLET_INCOME_WINDOW_UNPROVEN")
+                if not isinstance(account,dict) or account.get("multiAssetsMargin") is not False:
+                    raise ValueError("ACCOUNT_WALLET_MODE_UNPROVEN")
+                with localcontext() as ctx:
+                    ctx.prec=1000
+                    wallet=Decimal(canonical_decimal(account["totalWalletBalance"]))
+                    upnl=Decimal(canonical_decimal(account["totalUnrealizedProfit"],signed=True))
+                    equity=Decimal(canonical_decimal(account["totalMarginBalance"]))
+                    anchor=Decimal(canonical_decimal(snapshot["wallet_balance_at_midnight_usdt"]))
+                    rows=self.conn.execute("SELECT payload_json FROM account_income_postings WHERE account_id=? AND event_ms BETWEEN ? AND ?",
+                        (account_id,day_start_ms,end_ms)).fetchall()
+                    income=Decimal(0)
+                    for row in rows:
+                        item=json.loads(row[0])
+                        if item["asset"]!="USDT":raise ValueError("ACCOUNT_WALLET_UNVALUED_ASSET")
+                        income+=Decimal(canonical_decimal(item["income"],signed=True))
+                    expected=anchor+income
+                    residual=wallet-expected
+                    anchor_end=int(snapshot["observed_window_end_ms"])
+                    proof.update(wallet_usdt=str(wallet),unrealized_usdt=str(upnl),equity_usdt=str(equity),
+                        anchor_wallet_usdt=str(anchor),anchor_observation_end_ms=anchor_end,
+                        income_usdt=str(income),income_rows=len(rows),expected_wallet_usdt=str(expected),
+                        residual_usdt=str(residual),evidence="DERIVED_BASELINE" if end_ms==anchor_end else "ANCHORED_WINDOW")
+                    if end_ms<anchor_end:reason="ACCOUNT_WALLET_WINDOW_BEFORE_ANCHOR"
+                    elif wallet+upnl!=equity:reason="ACCOUNT_WALLET_EQUITY_MISMATCH"
+                    elif residual!=0:reason="ACCOUNT_WALLET_POSTINGS_MISMATCH"
+            except (KeyError,ValueError,TypeError,ArithmeticError) as exc:
+                message=str(exc)
+                reason=message if message.startswith("ACCOUNT_WALLET_") else "ACCOUNT_WALLET_OBSERVATION_UNPROVEN"
+            # Never let an older read overwrite a newer reconciliation. A
+            # same-time contradictory observation must require a newer proof.
+            if current is not None and end_ms<current["end_ms"]:
+                reason="ACCOUNT_WALLET_WINDOW_REGRESSED"
+                self.conn.execute("INSERT OR IGNORE INTO account_wallet_reconciliation_events VALUES(?,?,?,?,?)",
+                    (account_id,day_start_ms,end_ms,dump(proof),reason))
+                return reason
+            if (current is not None and end_ms==current["end_ms"] and current["proof_json"]!=dump(proof)):
+                reason="ACCOUNT_WALLET_SAME_WINDOW_CONFLICT"
+            if current is not None and end_ms==current["end_ms"] and current["reason"]:
+                reason=reason or current["reason"]
+            self.conn.execute("INSERT INTO account_wallet_reconciliation VALUES(?,?,?,?,?) "
+                "ON CONFLICT(account_id,day_start_ms) DO UPDATE SET end_ms=excluded.end_ms,proof_json=excluded.proof_json,reason=excluded.reason",
+                (account_id,day_start_ms,end_ms,dump(proof),reason))
+            self.conn.execute("INSERT OR IGNORE INTO account_wallet_reconciliation_events VALUES(?,?,?,?,?)",
+                (account_id,day_start_ms,end_ms,dump(proof),reason))
+        return reason
+
+    def record_exit_financial_page(self, campaign, order, account_id, rows):
+        """Immutable terminal exit trade observations, sharing the entry ID namespace."""
+        from futures_entry_financial import canonical_exit_receipt, evaluate_trade_page, PERMANENT_CONFLICTS
+        dump=lambda x: json.dumps(x,sort_keys=True,separators=(",",":"),default=str)
+        cid=str(order.get("clientOrderId", ""))
+        side="SELL" if campaign.side=="BUY" else "BUY"
+        receipt={"symbol":order.get("symbol"),"side":order.get("side"),"clientOrderId":cid,
+                 "orderId":str(order.get("orderId", "")),"status":str(order.get("status", "")).upper()}
+        try:
+            receipt=canonical_exit_receipt(order)
+        except (KeyError,ValueError,TypeError,ArithmeticError):
+            receipt["actualOrderId"]=str(order.get("actualOrderId") or order.get("orderId"))
+            receipt["executedQty"]=str(order.get("executedQty"))
+        with self.transaction():
+            owner=self.get_campaign(campaign.campaign_id)
+            owned=self.conn.execute("SELECT * FROM campaign_orders WHERE client_order_id=? ORDER BY id DESC LIMIT 1",(cid,)).fetchone()
+            old=self.conn.execute("SELECT * FROM exit_financial_state WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,cid)).fetchone()
+            prior=self.conn.execute("SELECT * FROM entry_financial_trades WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,cid)).fetchall()
+            accounts={x[0] for x in self.conn.execute("SELECT DISTINCT account_id FROM entry_financial_state WHERE campaign_id=?",(campaign.campaign_id,))}
+            valid=(bool(account_id and cid and owner and owned) and owner["symbol"]==campaign.symbol and owner["side"]==campaign.side
+                and owned["campaign_id"]==campaign.campaign_id and owned["symbol"]==campaign.symbol and owned["side"]==side
+                and owned["purpose"] in {"PROTECTION","CAMPAIGN_TRAIL","CAMPAIGN_EXIT"}
+                and (not owned["order_id"] or str(owned["order_id"])==receipt["orderId"])
+                and receipt["symbol"]==campaign.symbol and receipt["side"]==side
+                and receipt["status"] in {"FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH"}
+                and (not accounts or accounts=={account_id}) and (old is None or old["account_id"]==account_id))
+            accepted,reason,totals=evaluate_trade_page(campaign.symbol,side,receipt["actualOrderId"],receipt["executedQty"],rows,
+                [json.loads(x["payload_json"]) for x in prior])
+            if not valid or any(x["account_id"]!=account_id for x in prior):
+                reason="ENTRY_TRADE_ACCOUNT_OR_OWNER_CHANGED"
+            else:
+                for item in accepted:
+                    stored=self.conn.execute("SELECT * FROM entry_financial_trades WHERE account_id=? AND symbol=? AND trade_id=?",(account_id,campaign.symbol,item["id"])).fetchone()
+                    if stored is not None:
+                        if stored["campaign_id"]!=campaign.campaign_id or stored["client_id"]!=cid or stored["payload_json"]!=dump(item):
+                            reason="ENTRY_TRADE_ID_CONFLICT"
+                        continue
+                    self.conn.execute("INSERT INTO entry_financial_trades VALUES(?,?,?,?,?,?,?)",(account_id,campaign.symbol,item["id"],campaign.campaign_id,cid,item["orderId"],dump(item)))
+                if old is not None and old["receipt_json"]!=dump(receipt):
+                    reason="EXIT_TRADE_TERMINAL_RECEIPT_CHANGED"
+            permanent=PERMANENT_CONFLICTS | {"EXIT_TRADE_TERMINAL_RECEIPT_CHANGED","EXIT_TRADE_PRIOR_CONFLICT"}
+            if old is not None and old["reason"] in permanent: reason=old["reason"]
+            if reason in permanent:
+                self.state_set("exit_financial_conflict:"+campaign.symbol,"RECONCILIATION_REQUIRED")
+            elif self.state_get("exit_financial_conflict:"+campaign.symbol) is not None:
+                reason=reason or "EXIT_TRADE_PRIOR_CONFLICT"
+            proof={"schema":"EXIT_TRADE_PAGE_V1","account_id":account_id,"receipt":receipt,"totals":totals,"trades":accepted}
+            payload={"receipt":receipt,"account_id":account_id,"rows":rows,"proof":proof}
+            if not self.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='EXIT_TRADE_PAGE' AND order_id=? AND reason=? AND payload_json=? LIMIT 1",(campaign.campaign_id,cid,reason,json.dumps(payload,sort_keys=True,default=str))).fetchone():
+                self.log_campaign_event(campaign.campaign_id,"EXIT_TRADE_PAGE",order_id=cid,reason=reason,payload=payload)
+            if old is None:
+                self.conn.execute("INSERT INTO exit_financial_state VALUES(?,?,?,?,?,?,0)",(campaign.campaign_id,cid,account_id,dump(receipt),reason,dump(proof)))
+            elif not old["applied"]:
+                self.conn.execute("UPDATE exit_financial_state SET reason=?,proof_json=? WHERE campaign_id=? AND client_id=?",(reason,dump(proof),campaign.campaign_id,cid))
+            else:
+                # An applied receipt may be re-read after a truncated page.
+                # Only the exact original proof can clear a retryable block.
+                if not reason and old["proof_json"]!=dump(proof):
+                    reason="EXIT_TRADE_TERMINAL_RECEIPT_CHANGED"
+                    self.state_set("exit_financial_conflict:"+campaign.symbol,"RECONCILIATION_REQUIRED")
+                    self.log_campaign_event(campaign.campaign_id,"EXIT_TRADE_APPLIED_PROOF_CONFLICT",order_id=cid,reason=reason,payload=payload)
+                self.conn.execute("UPDATE exit_financial_state SET reason=? WHERE campaign_id=? AND client_id=?",(reason,campaign.campaign_id,cid))
+        if reason: raise RuntimeError(reason)
+        return proof
+
+    def consume_exit_financial_page(self,campaign,proof):
+        """The financial posting and campaign/risk journal share one transaction."""
+        if not self._transaction_active: raise RuntimeError("EXIT_TRADE_TRANSACTION_REQUIRED")
+        cid=proof["receipt"]["clientOrderId"]
+        row=self.conn.execute("SELECT * FROM exit_financial_state WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,cid)).fetchone()
+        stored=self.conn.execute("SELECT * FROM entry_financial_trades WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,cid)).fetchall()
+        if (row is None or row["reason"] or row["applied"] or json.loads(row["proof_json"])!=proof
+                or self.state_get("exit_financial_conflict:"+campaign.symbol) is not None
+                or any(x["account_id"]!=proof["account_id"] or x["order_id"]!=proof["receipt"]["actualOrderId"] or x["symbol"]!=campaign.symbol for x in stored)
+                or sorted((json.loads(x["payload_json"]) for x in stored),key=lambda x:int(x["id"]))!=proof["trades"]):
+            raise RuntimeError("EXIT_TRADE_PAGE_CHANGED_OR_APPLIED")
+        self.conn.execute("UPDATE exit_financial_state SET applied=1 WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,cid))
+        self._schedule_retired_financial_recheck("EXIT",campaign.campaign_id,cid,proof["account_id"],campaign.symbol)
+
+    def _schedule_retired_financial_recheck(self,kind,campaign_id,client_id,account_id,symbol):
+        """Enroll new retirements atomically. No retrospective proof is inferred.
+
+        60 s initial/normal interval, 24 h observation window, 180 s lease.
+        An unresolved observation survives the window and is never expired.
+        These are bounded diagnostic scheduling choices, not trading limits.
+        """
+        import time
+        if not self._transaction_active or kind not in {"ENTRY","EXIT"}:
+            raise RuntimeError("RETIRED_RECHECK_TRANSACTION_REQUIRED")
+        now=int(time.time()*1000)
+        self.conn.execute("INSERT INTO retired_financial_rechecks(kind,campaign_id,client_id,account_id,symbol,retired_at_ms,next_due_ms,monitor_until_ms) VALUES(?,?,?,?,?,?,?,?)",
+            (kind,campaign_id,client_id,account_id,symbol,now,now+60000,now+86400000))
+
+    def claim_retired_financial_recheck(self,now_ms):
+        """One read-only job; persist the admission fence BEFORE any GET."""
+        import uuid
+        if type(now_ms) is not int or now_ms<=0:raise ValueError("retired recheck time")
+        with self.transaction():
+            # At most one outstanding leased observer per database. A crash
+            # leaves its fence until a subsequent observer completes the job.
+            if self.conn.execute("SELECT 1 FROM retired_financial_rechecks WHERE lease_until_ms>? LIMIT 1",(now_ms,)).fetchone():return None
+            row=self.conn.execute("SELECT * FROM retired_financial_rechecks WHERE next_due_ms<=? AND lease_until_ms<=? "
+                "AND (reason!='' OR monitor_until_ms>=?) ORDER BY (reason!='') DESC,next_due_ms,kind,campaign_id,client_id LIMIT 1",
+                (now_ms,now_ms,now_ms)).fetchone()
+            if row is None:return None
+            token=uuid.uuid4().hex
+            self.conn.execute("UPDATE retired_financial_rechecks SET lease_token=?,lease_until_ms=?,reason=? WHERE kind=? AND campaign_id=? AND client_id=?",
+                (token,now_ms+180000,"RECHECK_IN_PROGRESS",row["kind"],row["campaign_id"],row["client_id"]))
+            return {**dict(row),"lease_token":token,"lease_until_ms":now_ms+180000,"claimed_at_ms":now_ms}
+
+    def finish_retired_financial_recheck(self,claim,now_ms,reason):
+        """CAS on lease identity; old completions cannot release a newer fence."""
+        if type(now_ms) is not int or now_ms<=0 or not isinstance(reason,str):raise ValueError("retired recheck completion")
+        with self.transaction():
+            row=self.conn.execute("SELECT * FROM retired_financial_rechecks WHERE kind=? AND campaign_id=? AND client_id=?",
+                (claim["kind"],claim["campaign_id"],claim["client_id"])).fetchone()
+            if row is None or row["lease_token"]!=claim["lease_token"] or not row["lease_token"] or not claim["claimed_at_ms"]<=now_ms<row["lease_until_ms"]:
+                return False
+            if reason or claim.get("reason") not in ("",None):
+                self.log_campaign_event(row["campaign_id"],"RETIRED_FINANCIAL_RECHECK",order_id=row["client_id"],
+                    reason=reason,payload={"kind":row["kind"],"checked_at_ms":now_ms,"previous_reason":claim.get("reason")})
+            self.conn.execute("UPDATE retired_financial_rechecks SET lease_token='',lease_until_ms=0,reason=?,next_due_ms=?,last_checked_ms=? "
+                "WHERE kind=? AND campaign_id=? AND client_id=?",
+                (reason,now_ms+(300000 if reason else 60000),now_ms,row["kind"],row["campaign_id"],row["client_id"]))
+            return True
+
+    def compare_retired_entry_receipt(self,campaign,client_id,account_id,order):
+        """Read-only financial recheck; never take over an active entry latch."""
+        from futures_entry_financial import canonical_decimal
+        reason="";fields={}
+        try:
+            fields={k:str(order.get(k,"")) for k in ("symbol","side","clientOrderId","orderId","actualOrderId","status")}
+            fields["status"]=fields["status"].upper().replace("CANCELLED","CANCELED")
+            fields["executedQty"]=canonical_decimal(order.get("executedQty",order.get("cumQty")))
+            fields["avgPrice"]=canonical_decimal(order.get("avgPrice","0"))
+        except (ValueError,TypeError,ArithmeticError,AttributeError):reason="RETIRED_ENTRY_RECEIPT_UNPROVEN"
+        with self.transaction():
+            archived=self.conn.execute("SELECT * FROM retired_entry_orders WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,client_id)).fetchone()
+            if archived is None or archived["account_id"]!=account_id or archived["symbol"]!=campaign.symbol or archived["side"]!=campaign.side:
+                reason="RETIRED_ENTRY_ACCOUNT_OR_OWNER_CHANGED"
+            elif not reason and json.loads(archived["receipt_json"])!=fields:
+                reason="RETIRED_ENTRY_TERMINAL_RECEIPT_CHANGED"
+            if reason:
+                self.state_set("entry_fill_conflict:"+campaign.symbol,"RECONCILIATION_REQUIRED")
+                self.log_campaign_event(campaign.campaign_id,"RETIRED_ENTRY_RECEIPT_CONFLICT",order_id=client_id,reason=reason,payload={"order":order,"observed":fields})
+        if reason:raise RuntimeError(reason)
+        return fields
+
+    def verify_retired_entry_trade_page(self,campaign,client_id,account_id,receipt,rows):
+        """Compare a complete signed page with the frozen posted proof.
+
+        Conflicting raw evidence is retained; no historical PnL or risk is
+        adjusted, and no active entry pointer is consumed by this observer.
+        """
+        from futures_entry_financial import evaluate_trade_page,PERMANENT_CONFLICTS
+        reason="";proof=None
+        with self.transaction():
+            archived=self.conn.execute("SELECT * FROM retired_entry_orders WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,client_id)).fetchone()
+            state=self.conn.execute("SELECT * FROM entry_financial_state WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,client_id)).fetchone()
+            stored=self.conn.execute("SELECT * FROM entry_financial_trades WHERE campaign_id=? AND client_id=?",(campaign.campaign_id,client_id)).fetchall()
+            if (archived is None or archived["account_id"]!=account_id or json.loads(archived["receipt_json"])!=receipt
+                    or state is None or state["account_id"]!=account_id or state["reason"]
+                    or any(row["account_id"]!=account_id for row in stored)):
+                reason="RETIRED_ENTRY_FINANCIAL_OWNER_UNPROVEN"
+            else:
+                accepted,reason,totals=evaluate_trade_page(campaign.symbol,campaign.side,receipt.get("actualOrderId") or receipt.get("orderId"),
+                    receipt.get("executedQty"),rows,[json.loads(row["payload_json"]) for row in stored])
+                proof={"schema":"ENTRY_TRADE_PAGE_V1","account_id":account_id,"receipt":receipt,"totals":totals,"trades":accepted}
+                if not reason and json.loads(state["proof_json"])!=proof:reason="RETIRED_ENTRY_FINANCIAL_PROOF_CHANGED"
+            if reason:
+                if reason in PERMANENT_CONFLICTS or reason.startswith("RETIRED_ENTRY_"):
+                    self.state_set("entry_fill_conflict:"+campaign.symbol,"RECONCILIATION_REQUIRED")
+                self.log_campaign_event(campaign.campaign_id,"RETIRED_ENTRY_TRADE_RECHECK",order_id=client_id,reason=reason,payload={"rows":rows,"proof":proof})
+        if reason:raise RuntimeError(reason)
+        return proof
+
+    def require_entry_retirement_without_fill(self,campaign,client_id,receipt):
+        """The signed terminal-zero observation and pointer must still agree.
+
+        Called in the same writer transaction as the release, never before it.
+        An intervening observation of a positive fill wins over cancellation.
+        """
+        if (not self._transaction_active or
+                self.state_get("entry_client_order_id:"+campaign.symbol)!=client_id or
+                self.state_get("entry_fill_audit:"+campaign.symbol) is not None or
+                self.state_get("entry_fill_conflict:"+campaign.symbol) is not None or
+                receipt.get("status") not in {"CANCELED","EXPIRED","EXPIRED_IN_MATCH","REJECTED"} or
+                receipt.get("executedQty")!="0"):
+            raise RuntimeError("ENTRY_RETIREMENT_WITHOUT_FILL_UNPROVEN")
+        row=self.conn.execute("SELECT reason,payload_json FROM campaign_events WHERE campaign_id=? "
+            "AND event='ENTRY_FILL_OBSERVATION' AND order_id=? ORDER BY id DESC LIMIT 1",
+            (campaign.campaign_id,client_id)).fetchone()
+        if row is None or row["reason"] or row["payload_json"]!=json.dumps(receipt,sort_keys=True):
+            raise RuntimeError("ENTRY_RETIREMENT_WITHOUT_FILL_UNPROVEN")
+
+    def _require_resolved_risk_ledger(self):
+        """Called under BEGIN IMMEDIATE; uncertainty is not available risk."""
+        if not self._transaction_active:
+            raise RuntimeError("QUOTE_RISK_LEDGER_TRANSACTION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM bot_state WHERE key GLOB 'entry_fill_audit:*' "
+                             "OR key GLOB 'entry_fill_conflict:*' OR key GLOB 'exit_client_order_id:*' "
+                             "OR key GLOB 'exit_financial_conflict:*' LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM retired_financial_rechecks WHERE reason!='' LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.state_get("financial_account_binding_conflict") is not None:
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM account_income_windows WHERE reason!='' LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM account_wallet_reconciliation WHERE reason!='' LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM exit_financial_state WHERE applied=0 OR reason!='' LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM bot_state WHERE key LIKE 'position_state:%' "
+                             "AND UPPER(value)='RECONCILE_REQUIRED' LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+        if self.conn.execute("SELECT 1 FROM campaigns WHERE state NOT IN ('CLOSED','FLAT') "
+                             "AND (state='RECONCILE_REQUIRED' OR reconciliation_state IS NULL "
+                             "OR reconciliation_state!='CLEAN') LIMIT 1").fetchone():
+            raise RuntimeError("QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED")
+
+    def _quote_risk_rows_exact(self):
+        """Decimal view of represented SQLite REAL amounts, not exchange precision."""
+        rows = self.open_campaigns()
+        for row in rows:
+            try:
+                opened = self._bounded_quote_decimal(row['open_risk_quote'])
+                pending = self._bounded_quote_decimal(row['pending_risk_quote'])
+            except (ArithmeticError, ValueError, TypeError) as exc:
+                raise RuntimeError("PORTFOLIO_RISK_LEDGER_UNPROVEN") from exc
+            yield row, opened, pending
+
     def require_campaign_quote_risk(self, *, campaign_id, reservation_id, expected_pending_quote,
                                     equity_quote, portfolio_limit_pct, campaign_limit_pct,
                                     entry_limit_pct, intent_id=None):
@@ -1310,13 +2004,9 @@ class Database:
         transaction does not perform exchange I/O or release a reservation.
         It includes the proposed reservation exactly once, even on a retry.
         """
-        from decimal import Decimal
         def number(value, *, positive=False):
             try:
-                result = Decimal(str(value))
-                if not result.is_finite() or result < 0 or (positive and result == 0):
-                    raise ValueError()
-                return result
+                return self._bounded_quote_decimal(value, positive=positive)
             except Exception as exc:
                 raise RuntimeError("QUOTE_RISK_LEDGER_UNPROVEN") from exc
         equity = number(equity_quote, positive=True)
@@ -1326,12 +2016,12 @@ class Database:
         if portfolio_limit > Decimal("0.006") or campaign_limit > Decimal("0.006") or entry_limit > Decimal("0.0025"):
             raise RuntimeError("QUOTE_RISK_LEDGER_LIMIT_UNPROVEN")
         expected = number(expected_pending_quote, positive=True)
-        with self.transaction():
+        with self.transaction(), localcontext() as ctx:
+            ctx.prec = 1000  # exact sum/product of finite binary64 representations
+            self._require_resolved_risk_ledger()
             total = Decimal(0)
             target = None
-            for row in self.open_campaigns():
-                opened = number(row["open_risk_quote"])
-                pending = number(row["pending_risk_quote"])
+            for row, opened, pending in self._quote_risk_rows_exact():
                 total += opened + pending
                 if row["campaign_id"] == campaign_id:
                     tags = json.loads(row["tags_json"] or "{}")
@@ -1340,14 +2030,12 @@ class Database:
                     target = opened + pending
             if target is None:
                 raise RuntimeError("QUOTE_RISK_LEDGER_OWNER_MISSING")
-            # Tolerance is exclusively for the existing decimal-to-float
-            # storage boundary, never a new percentage risk allowance.
-            tolerance = Decimal("0.00000001")
-            if expected > equity * entry_limit + tolerance:
+            # R81: a storage tolerance is not authority for new exposure.
+            if expected > equity * entry_limit:
                 raise RuntimeError("QUOTE_RISK_LEDGER_ENTRY_CAP")
-            if target > equity * campaign_limit + tolerance:
+            if target > equity * campaign_limit:
                 raise RuntimeError("QUOTE_RISK_LEDGER_CAMPAIGN_CAP")
-            if total > equity * portfolio_limit + tolerance:
+            if total > equity * portfolio_limit:
                 raise RuntimeError("QUOTE_RISK_LEDGER_PORTFOLIO_CAP")
             proof = {"schema": "QUOTE_RISK_FENCE_V1", "reservation_id": reservation_id,
                      "campaign_id": campaign_id, "equity_usdt": str(equity),
@@ -1361,10 +2049,16 @@ class Database:
     def reserve_campaign_risk(self, campaign, *, equity_quote, portfolio_limit_pct):
         """Reserve new exposure without replacing an unresolved prior liability."""
         data = campaign.to_dict() if hasattr(campaign, "to_dict") else dict(campaign)
-        equity = float(equity_quote)
-        limit = float(portfolio_limit_pct)
-        if not (math.isfinite(equity) and equity > 0 and math.isfinite(limit) and 0 < limit <= 0.006):
-            raise RuntimeError("PORTFOLIO_RISK_RESERVATION_INPUTS_UNPROVEN")
+        try:
+            equity_exact = self._bounded_quote_decimal(equity_quote, positive=True)
+            limit_exact = self._bounded_quote_decimal(portfolio_limit_pct, positive=True)
+            if limit_exact > Decimal("0.006"):
+                raise ValueError("portfolio limit exceeds configured ceiling")
+            equity, limit = float(equity_exact), float(limit_exact)
+            if not (math.isfinite(equity) and equity > 0 and math.isfinite(limit) and limit > 0):
+                raise ValueError("unrepresentable quote amount")
+        except (ArithmeticError, ValueError, TypeError) as exc:
+            raise RuntimeError("PORTFOLIO_RISK_RESERVATION_INPUTS_UNPROVEN") from exc
         tags = data.get("tags") or {}
         reservation_id = str(tags.get("pending_order_client_id") or tags.get("pending_order_id") or "")
         if not reservation_id:
@@ -1385,8 +2079,9 @@ class Database:
         if state in {"CLOSED", "FLAT"}:
             raise RuntimeError("PORTFOLIO_RISK_RESERVATION_TERMINAL_CAMPAIGN")
         cap = equity * limit
-        tolerance = max(1e-8, cap * 1e-9)
-        with self.transaction():
+        tolerance = max(1e-8, cap * 1e-9)  # legacy receipt comparison ONLY
+        with self.transaction(), localcontext() as ctx:
+            ctx.prec = 1000
             previous = self.conn.execute(
                 "SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,),
             ).fetchone()
@@ -1434,24 +2129,27 @@ class Database:
                 raise RuntimeError("PORTFOLIO_RISK_PRIOR_RESERVATION_UNRESOLVED")
             if previous is not None and old_open != new_open:
                 raise RuntimeError("PORTFOLIO_RISK_OPEN_EXPOSURE_CHANGED")
-            corrupt = self.conn.execute(
-                "SELECT 1 FROM campaigns WHERE state NOT IN ('CLOSED','FLAT') "
-                "AND (open_risk_quote IS NULL OR pending_risk_quote IS NULL "
-                "OR open_risk_quote<0 OR pending_risk_quote<0) LIMIT 1"
-            ).fetchone()
-            if corrupt is not None:
+            self._require_resolved_risk_ledger()
+            # This check shares the writer lock with the commitment. A new
+            # campaign cannot race an already-owned symbol in another process.
+            rows = list(self._quote_risk_rows_exact())
+            if any(row['campaign_id'] != campaign_id and row['symbol'] == data.get('symbol')
+                   for row, _, _ in rows):
+                raise RuntimeError("PORTFOLIO_RISK_SYMBOL_ALREADY_OWNED")
+            used_exact = sum((a+b for _, a, b in rows), Decimal(0))
+            old_exact = Decimal(str(old_open)) + Decimal(str(old_pending))
+            new_exact = Decimal(str(new_open)) + Decimal(str(new_pending))
+            after_exact = used_exact - old_exact + new_exact
+            cap_exact = equity_exact * limit_exact
+            if after_exact < 0 or not after_exact.is_finite():
                 raise RuntimeError("PORTFOLIO_RISK_LEDGER_UNPROVEN")
-            used_before = self.campaign_risk_reserved_quote()
-            if not math.isfinite(used_before) or used_before < 0:
-                raise RuntimeError("PORTFOLIO_RISK_LEDGER_UNPROVEN")
-            old_risk = old_open + old_pending
-            reserved_after = max(0.0, used_before - old_risk) + new_risk
-            if reserved_after > cap + tolerance:
+            if after_exact > cap_exact:
                 raise RuntimeError(
                     "PORTFOLIO_RISK_RESERVATION_EXCEEDED:"
-                    f"used={used_before:.12g};old={old_risk:.12g};new={new_risk:.12g};"
-                    f"after={reserved_after:.12g};cap={cap:.12g}"
+                    f"used={used_exact};old={old_exact};new={new_exact};"
+                    f"after={after_exact};cap={cap_exact}"
                 )
+            used_before, old_risk, reserved_after = map(float, (used_exact, old_exact, after_exact))
             payload = {
                 "schema": "WILLIAMS_PORTFOLIO_RISK_RESERVATION_V2",
                 "reservation_id": reservation_id,
@@ -1464,6 +2162,8 @@ class Database:
                 "campaign_risk_before_quote": old_risk,
                 "campaign_risk_after_quote": new_risk,
                 "risk_delta_quote": new_risk - old_risk,
+                "strict_quote_evidence": {"reserved_before": str(used_exact),
+                    "reserved_after": str(after_exact), "cap": str(cap_exact)},
                 "campaign_revision_before": actual_revision,
                 "campaign_revision_after": actual_revision + 1,
                 "signal_id": str(

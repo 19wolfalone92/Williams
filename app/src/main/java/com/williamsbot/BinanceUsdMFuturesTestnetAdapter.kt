@@ -636,6 +636,18 @@ internal class BinanceUsdMFuturesTestnetAdapter(
     }
 
     /** Exact child-order history; do not mix a later opposite campaign into a close. */
+    /** Exact signed trade source for the durable entry financial ledger. */
+    fun rawEntryTrades(symbol:String,orderId:String):JSONArray {
+        requireSymbol(symbol)
+        val id=FuturesEntryFinancial.id(orderId,true)
+        return JSONArray(requestRaw("GET","/fapi/v1/userTrades",mapOf(
+            "symbol" to symbol,"orderId" to id,"limit" to "1000"),signed=true))
+    }
+
+    /** Same conservative credential binding as Python's daily risk accounting. */
+    fun entryFinancialAccountFingerprint():String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(apiKey.trim().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(Locale.US,it.toInt() and 0xff) }
+
     fun userTradesByOrder(symbol:String,orderId:String):JSONArray {
         requireSymbol(symbol)
         require(orderId.toLongOrNull()?.let { it>0L }==true)

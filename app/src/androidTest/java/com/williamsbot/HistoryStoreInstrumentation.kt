@@ -20,6 +20,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
     override fun onStart() {
         val result=Bundle()
         try {
+            if(testArguments.getString("r83_mode")=="financial_sqlite") {
+                exerciseFinancialSqlite()
+                result.putString("stream","\nR83_FINANCIAL_SQLITE_PASS\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
             if(testArguments.getString("r67_mode")=="causal_lifecycle_probe") {
                 val caseId=requireNotNull(testArguments.getString("case_id"))
                 check(caseId in setOf("R44-079","R44-119","R44-053","R44-125"))
@@ -123,6 +129,48 @@ class HistoryStoreInstrumentation : Instrumentation() {
                 }, { cutoff })
                 check(restarted.size == 500)
                 check(scannerH1HistoryBlocker(restarted, cutoff+hour) == "H1_SNAPSHOT_STALE")
+            }
+        } finally { app.deleteDatabase(name) }
+    }
+
+    /** Device-only test of the actual SQLite-backed financial state store. */
+    private fun exerciseFinancialSqlite() {
+        val app=targetContext
+        val name="williams_r83_finance_"+java.util.UUID.randomUUID()+".db"
+        val scope=FuturesEntryFinancialLedger.Scope("a".repeat(64),"BTCUSDT","SELL","WILLF_EXIT_TEST","321","0.1")
+        val row=mapOf("symbol" to "BTCUSDT","side" to "SELL","positionSide" to "BOTH",
+            "orderId" to "321","id" to "42","time" to "123456","qty" to "0.1","price" to "100",
+            "commission" to "0.01","commissionAsset" to "USDT","realizedPnl" to "-0.2")
+        try {
+            FuturesExecutionStore(app,name).use { first ->
+                val ledger=FuturesEntryFinancialLedger(first)
+                check(ledger.begin(scope)=="ENTRY_TRADE_PAGE_INCOMPLETE")
+                val stale=ledger.snapshot()
+                FuturesExecutionStore(app,name).use { second ->
+                    val writer=FuturesEntryFinancialLedger(second)
+                    check(writer.record(scope,listOf(row),"signed-fixture").isEmpty())
+                    check(first.compareAndSwapState("futures_entry_financial_ledger_v1",stale,stale.value.orEmpty())==null)
+                    check(ledger.proven(scope))
+                }
+            }
+            FuturesExecutionStore(app,name).use { reopened ->
+                val ledger=FuturesEntryFinancialLedger(reopened)
+                check(ledger.proven(scope))
+                val snapshot=ledger.snapshot()
+                check(ledger.record(scope,listOf(row),"signed-fixture").isEmpty())
+                check(ledger.snapshot()==snapshot)
+                check(ledger.record(scope,emptyList(),"incomplete-fixture")=="ENTRY_TRADE_PAGE_INCOMPLETE")
+                check(!ledger.proven(scope))
+                check(ledger.record(scope,listOf(row),"signed-fixture").isEmpty())
+                check(ledger.proven(scope))
+                check(ledger.record(scope,listOf(row+("commission" to "0.02")),"conflicting-fixture")=="ENTRY_TRADE_ID_CONFLICT")
+            }
+            FuturesExecutionStore(app,name).use { reopened ->
+                val ledger=FuturesEntryFinancialLedger(reopened)
+                check(!ledger.proven(scope))
+                check(ledger.blocker(scope.account)=="ENTRY_TRADE_ID_CONFLICT")
+                check(ledger.record(scope,listOf(row),"signed-fixture")=="ENTRY_TRADE_ID_CONFLICT")
+                check(reopened.healthSnapshot().getBoolean("ok"))
             }
         } finally { app.deleteDatabase(name) }
     }

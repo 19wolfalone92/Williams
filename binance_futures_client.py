@@ -376,6 +376,28 @@ class BinanceFuturesClient:
             "availableBalance": raw.get("availableBalance", "0"),
         }
 
+    def signed_account_alias_digest(self):
+        """Unique account alias from the signed USD-M balance endpoint.
+
+        Keep the raw alias and credentials out of evidence/logs. Separate
+        Demo and live namespaces. No fallback to wallet size or key hash.
+        The documented alias's behavior under real Demo key rotation still
+        requires exchange-side qualification.
+        """
+        rows=self._require_array(self._request("GET","/fapi/v3/balance",signed=True))
+        aliases=set(); assets=set()
+        for row in rows:
+            alias=row.get("accountAlias"); asset=row.get("asset")
+            if (not isinstance(alias,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",alias)
+                    or not isinstance(asset,str) or not re.fullmatch(r"[A-Z0-9]{1,20}",asset)
+                    or asset in assets):
+                raise BinanceAPIError("FUTURES_SIGNED_ACCOUNT_ALIAS_UNPROVEN")
+            aliases.add(alias);assets.add(asset)
+        if len(aliases)!=1 or "USDT" not in assets:
+            raise BinanceAPIError("FUTURES_SIGNED_ACCOUNT_ALIAS_UNPROVEN")
+        domain="BINANCE_USDM_DEMO" if self.testnet else "BINANCE_USDM_LIVE"
+        return hashlib.sha256((domain+"\0"+next(iter(aliases))).encode("ascii")).hexdigest()
+
     def account_configuration(self):
         return self._require_object(self._request("GET", "/fapi/v1/accountConfig", signed=True))
 
@@ -536,6 +558,15 @@ class BinanceFuturesClient:
         return [self._normalize_order_response(row) for row in standard] + [
             self._resolve_algo_order(symbol, row) for row in conditional
         ]
+
+    def raw_entry_trades(self, symbol, order_id):
+        """Signed order-specific source; never default missing fee fields."""
+        from futures_entry_financial import canonical_id
+        exact_id=canonical_id(order_id,positive=True)
+        # Do not repair or discard malformed rows: the ledger persists the
+        # received payload and makes an explicit fail-closed determination.
+        return self._request("GET","/fapi/v1/userTrades",
+            {"symbol":symbol,"orderId":int(exact_id),"limit":1000},signed=True)
 
     def my_trades(self, symbol, order_id=None, limit=1000):
         params = {"symbol": symbol, "limit": int(limit)}

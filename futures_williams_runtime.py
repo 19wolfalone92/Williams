@@ -24,7 +24,7 @@ import time
 import uuid
 import math
 import json
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from db import Database
 from execution_barrier import ExecutionBarrier, OrderIntent
@@ -930,11 +930,13 @@ class FuturesWilliamsRuntime:
         rows = self.db.conn.execute(
             "SELECT key,value FROM bot_state WHERE key LIKE 'position_state:%'"
         ).fetchall()
-        return [
-            str(row["key"]).split(":", 1)[1]
-            for row in rows
-            if str(row["value"]).upper() == "RECONCILE_REQUIRED"
-        ]
+        blocked={str(row["key"]).split(":",1)[1] for row in rows
+                 if str(row["value"]).upper()=="RECONCILE_REQUIRED"}
+        blocked.update(str(row["key"]).split(":",1)[1] for row in self.db.conn.execute(
+            "SELECT key FROM bot_state WHERE key GLOB 'entry_fill_audit:*' OR key GLOB 'entry_fill_conflict:*' OR key GLOB 'exit_financial_conflict:*'"))
+        blocked.update(row[0] for row in self.db.conn.execute("SELECT DISTINCT c.symbol FROM exit_financial_state f JOIN campaigns c ON c.campaign_id=f.campaign_id WHERE f.applied=0 OR f.reason!=''"))
+        blocked.update(row[0] for row in self.db.conn.execute("SELECT DISTINCT symbol FROM retired_financial_rechecks WHERE reason!=''"))
+        return sorted(blocked)
 
     def _pending_entries(self):
         rows = self.db.conn.execute(
@@ -1018,10 +1020,21 @@ class FuturesWilliamsRuntime:
 
         return self._daily_model_b_entry_guard()
 
+    def _financial_account_identity(self):
+        """Refresh signed account evidence before admitting or retiring risk."""
+        credential=account_fingerprint(self.client.api_key)
+        alias=self.client.signed_account_alias_digest()
+        return self.db.bind_signed_financial_identity(credential,alias)
+
+    def _cumulative_observation_identity(self):
+        # Recording a positive fill/protecting it must not depend on a new
+        # balance request. The fresh signed identity is required at retirement.
+        return self.db.known_financial_observation_identity(account_fingerprint(self.client.api_key))
+
     def _daily_model_b_entry_guard(self):
         """Use full UTC-midnight portfolio equity; never double-count fee/funding rows."""
         try:
-            identity = account_fingerprint(self.client.api_key)
+            identity = self._financial_account_identity()
             window_start = int(time.time() * 1000) + int(getattr(self.client, "time_offset_ms", 0))
             account = self.client.account()
             account_window_end = int(time.time() * 1000) + int(getattr(self.client, "time_offset_ms", 0))
@@ -1042,6 +1055,9 @@ class FuturesWilliamsRuntime:
                 raise ValueError("FUTURES_MODEL_B_EXCHANGE_TIME_WINDOW_INVALID")
 
             income_rows = self.client.income_history(day_start_ms, window_end)
+            # Preserve exact signed account postings before classification. No
+            # allocation to a campaign and no additional equity adjustment.
+            self.db.record_account_income_window(identity,day_start_ms,window_end,income_rows)
             income_summary = summarize_income_rows(
                 income_rows, day_start_ms=day_start_ms, end_ms=window_end,
                 snapshot_window_start_ms=window_start,
@@ -1102,6 +1118,7 @@ class FuturesWilliamsRuntime:
                 ):
                     raise ValueError("FUTURES_MODEL_B_BASELINE_IDENTITY_OR_SCHEMA_MISMATCH")
 
+            wallet_reason=self.db.record_account_wallet_reconciliation(identity,day_start_ms,window_end,account)
             result = calculate_daily_risk_model_b(
                 snapshot["equity_at_midnight_usdt"],
                 current_equity,
@@ -1121,6 +1138,8 @@ class FuturesWilliamsRuntime:
                 self.db.state_set("kill_switch_latched", "true")
                 self.db.state_set("entry_admission_paused", "true")
                 return False, "FUTURES_DAILY_EMERGENCY_BREAKER_5PCT_LATCHED"
+            if wallet_reason:
+                return False, wallet_reason
             return allowed, reason
         except Exception as exc:
             return False, "FUTURES_DAILY_MODEL_B_UNKNOWN: " + str(exc)
@@ -1338,6 +1357,13 @@ class FuturesWilliamsRuntime:
             )
             if report["checks"]["futures_account"] != "PASS":
                 return report
+            try:
+                self._financial_account_identity()
+            except Exception as exc:
+                report["checks"]["financial_account_identity"]="FAIL"
+                report["details"]["reason"]=str(exc)
+                return report
+            report["checks"]["financial_account_identity"]="PASS"
 
             # Production Futures runtime uses one-way + single-asset mode.
             # Both are account-wide settings and must be changed only when
@@ -2005,34 +2031,166 @@ class FuturesWilliamsRuntime:
         # Rounding down must also reduce the reported margin reservation.
         return qty, risk_quote, qty * trigger
 
-    def _audit_confirmed_futures_risk(self,campaign):
-        """Measure protected exposure after fills; never mistake its plan for actual risk."""
-        equity=self._equity()
-        allowance=2*float(os.getenv("FEE_BUFFER_PER_SIDE_PCT","0.001"))+float(os.getenv("RISK_SLIPPAGE_BUFFER_PCT","0.0015"))
-        qty=float(campaign.position_qty);entry=float(campaign.average_entry_price);stop=float(campaign.current_stop_price)
-        if not all(math.isfinite(v) and v>0 for v in (equity,qty,entry,stop)):
-            raise RuntimeError("ACTUAL_FUTURES_RISK_INPUTS_UNPROVEN")
-        gross=qty*max(0,(entry-stop) if campaign.side=="BUY" else (stop-entry))
-        measured=gross+qty*entry*allowance
-        campaign.open_risk_quote=measured
-        reason=""
-        for fill in campaign.tags.get("verified_entry_risk_components",[]):
-            values=[float(fill[k]) for k in ("quantity","price","stop","equity")]
-            if not all(math.isfinite(v) and v>0 for v in values):reason="ACTUAL_ENTRY_RISK_UNPROVEN";break
-            q,p,s,e=values
-            loss=q*(abs(p-s)+p*allowance)
-            if loss>e*.0025+1e-9:reason="ACTUAL_ENTRY_RISK_EXCEEDS_0_25_PERCENT";break
-        others=sum(float(row["open_risk_quote"] or 0)+float(row["pending_risk_quote"] or 0)
-            for row in self.db.open_campaigns() if row["campaign_id"]!=campaign.campaign_id)
-        if not reason and measured+others+float(campaign.pending_risk_quote or 0)>equity*self.config.max_total_risk_pct+1e-9:
-            reason="ACTUAL_PORTFOLIO_RISK_EXCEEDS_0_60_PERCENT"
-        campaign.tags["actual_risk_audit"]={"status":"BLOCKED" if reason else "PASS","reason":reason,
-            "measured_quote":measured,"equity":equity,"checked_at":int(time.time()*1000)}
-        if reason:
-            campaign.reconciliation_state="REQUIRED";campaign.health="RED"
-            self._set_state(campaign.symbol,"RECONCILE_REQUIRED")
-        self.db.save_campaign(campaign)
-        return not reason
+    def _measured_open_risk(self,campaign):
+        """Existing structural stop and cost semantics; conservative REAL boundary."""
+        number=self.db._bounded_quote_decimal
+        with localcontext() as ctx:
+            ctx.prec=1000
+            allowance=2*number(os.getenv("FEE_BUFFER_PER_SIDE_PCT","0.001"))+number(os.getenv("RISK_SLIPPAGE_BUFFER_PCT","0.0015"))
+            qty,entry,stop=(number(x,positive=True) for x in (campaign.position_qty,campaign.average_entry_price,campaign.current_stop_price))
+            if campaign.side not in {"BUY","SELL"}:
+                raise RuntimeError("ACTUAL_FUTURES_RISK_INPUTS_UNPROVEN")
+            gross=qty*max(Decimal(0),(entry-stop) if campaign.side=="BUY" else (stop-entry))
+            exact=gross+qty*entry*allowance
+            measured=float(exact)
+            if not math.isfinite(measured):
+                raise RuntimeError("ACTUAL_FUTURES_RISK_INPUTS_UNPROVEN")
+            if Decimal(str(measured)) < exact:
+                measured=math.nextafter(measured, math.inf)
+            if not math.isfinite(measured):
+                raise RuntimeError("ACTUAL_FUTURES_RISK_INPUTS_UNPROVEN")
+            return exact, measured, allowance
+
+    def _confirmed_risk_equity(self):
+        """Same wallet + unrealized basis, without availableBalance substitution."""
+        account=self.client.account()
+        number=self.db._bounded_quote_decimal
+        with localcontext() as ctx:
+            ctx.prec=1000
+            wallet=number(account["totalWalletBalance"])
+            unrealized=Decimal(str(account["totalUnrealizedProfit"]))
+            number(unrealized.copy_abs())
+            return number(wallet+unrealized,positive=True)
+
+    def _audit_confirmed_futures_risk(self, campaign, *, final_client_id=None, liquidation_status=None):
+        """Account for existing exposure, even if it exceeds the admission cap.
+
+        Signed account observation precedes the SQLite writer transaction.
+        Compare and commit represented liabilities, risk audit and retirement
+        of the protected fill pointer together. Never call transport under lock.
+        """
+        financial_proof=None
+        if final_client_id is not None:
+            marker=campaign.tags.get("entry_fill_finalize") or {}
+            receipt=marker.get("receipt") or {}
+            if marker.get("client_id")!=final_client_id:
+                raise RuntimeError("ENTRY_FILL_FINALIZATION_OWNER_CHANGED")
+            # The protected-stage marker is already committed. Obtain actual
+            # individual signed trades, not the normalized convenience API.
+            # Failed or incomplete reads keep the marker and all admission fences.
+            rows=self.client.raw_entry_trades(campaign.symbol,receipt.get("actualOrderId") or receipt.get("orderId"))
+            account_id=self._financial_account_identity()
+            financial_proof=self.db.record_entry_financial_page(campaign,final_client_id,receipt,account_id,rows)
+            # Detect any intervening contradiction before retiring the pointer.
+            # A trade page is not authority for a different order snapshot.
+            latest=self.client.get_order(campaign.symbol,orig_client_order_id=final_client_id,
+                conditional=campaign.tags.get("pending_order_type","STOP_MARKET")!="MARKET")
+            confirmed=self.db.record_entry_fill_observation(campaign,final_client_id,latest,account_id=account_id)
+            if confirmed!=receipt:
+                raise RuntimeError("ENTRY_TRADE_ORDER_SNAPSHOT_CHANGED")
+        equity=self._confirmed_risk_equity()
+        number=self.db._bounded_quote_decimal
+        with localcontext() as ctx:
+            ctx.prec=1000
+            exact,measured,allowance=self._measured_open_risk(campaign)
+            campaign.open_risk_quote=measured
+            reason=""
+            for fill in campaign.tags.get("verified_entry_risk_components",[]):
+                try:
+                    q,p,st,e=(number(fill[k],positive=True) for k in ("quantity","price","stop","equity"))
+                except (KeyError, TypeError, ValueError, ArithmeticError):
+                    reason="ACTUAL_ENTRY_RISK_UNPROVEN";break
+                if q*(abs(p-st)+p*allowance)>e*Decimal("0.0025"):
+                    reason="ACTUAL_ENTRY_RISK_EXCEEDS_0_25_PERCENT";break
+            with self.db.transaction():
+                if final_client_id is not None:
+                    marker=campaign.tags.get("entry_fill_finalize") or {}
+                    if (marker.get("client_id")!=final_client_id or
+                            self.db.state_get("entry_client_order_id:"+campaign.symbol)!=final_client_id or
+                            self.db.state_get("entry_fill_audit:"+campaign.symbol)!=final_client_id):
+                        raise RuntimeError("ENTRY_FILL_FINALIZATION_OWNER_CHANGED")
+                    if self.db.state_get("entry_fill_conflict:"+campaign.symbol) is not None:
+                        raise RuntimeError("ENTRY_FILL_PRIOR_CONFLICT_UNRESOLVED")
+                    self.db.require_entry_financial_page(campaign,final_client_id,financial_proof)
+                    self.db.archive_retired_entry(campaign,final_client_id,marker["receipt"],financial_proof["account_id"])
+                    entry_trade=self.db.open_trade(campaign.symbol)
+                    if entry_trade is None:raise RuntimeError("ENTRY_TRADE_JOURNAL_OWNER_MISSING")
+                    fee=Decimal(financial_proof["totals"]["commissions"].get("USDT","0"))
+                    projected=float(Decimal(str(entry_trade.get("fees") or 0))+fee)
+                    if not math.isfinite(projected):raise RuntimeError("ENTRY_TRADE_LEGACY_FEE_PROJECTION_UNPROVEN")
+                    self.db.conn.execute("UPDATE trades SET fees=? WHERE id=? AND exit_time IS NULL",(projected,entry_trade["id"]))
+                    if self.db.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='ENTRY_FILL_OBSERVATION' AND order_id=? AND reason!='' LIMIT 1",
+                                            (campaign.campaign_id,final_client_id)).fetchone():
+                        raise RuntimeError("ENTRY_FILL_PRIOR_CONFLICT_UNRESOLVED")
+                try:
+                    others=sum((a+b for row,a,b in self.db._quote_risk_rows_exact()
+                                if row['campaign_id']!=campaign.campaign_id),Decimal(0))
+                    total=number(measured)+others+number(campaign.pending_risk_quote)
+                    limit=number(self.config.max_total_risk_pct,positive=True)
+                    if limit>Decimal("0.006"):
+                        raise ValueError("portfolio limit")
+                    if not reason and total>equity*limit:
+                        reason="ACTUAL_PORTFOLIO_RISK_EXCEEDS_0_60_PERCENT"
+                except (RuntimeError, ValueError, ArithmeticError, TypeError):
+                    reason=reason or "ACTUAL_PORTFOLIO_RISK_UNPROVEN"
+                if liquidation_status is not None:
+                    campaign.tags["liquidation_guard_status"]=liquidation_status
+                    campaign.tags["liquidation_guard_audited_at_ms"]=int(time.time()*1000)
+                    if liquidation_status!="PASS":
+                        reason=reason or "ACTUAL_LIQUIDATION_GUARD_UNPROVEN"
+                    campaign.reconciliation_state="REQUIRED" if reason else "CLEAN"
+                    campaign.health="RED" if reason else "GREEN"
+                campaign.tags["actual_risk_audit"]={"status":"BLOCKED" if reason else "PASS","reason":reason,
+                    "measured_quote":measured,"measured_exact_quote":str(exact),"equity":float(equity),"checked_at":int(time.time()*1000)}
+                if reason:
+                    campaign.reconciliation_state="REQUIRED";campaign.health="RED"
+                if final_client_id is not None:
+                    campaign.tags.pop("entry_fill_finalize",None)
+                    campaign.tags.pop("pending_order_id",None)
+                self.db.save_campaign(campaign)
+                if reason:
+                    self._set_state(campaign.symbol,"RECONCILE_REQUIRED")
+                elif liquidation_status is not None:
+                    self._set_state(campaign.symbol,"OPEN")
+                if final_client_id is not None:
+                    self.db.state_delete("entry_client_order_id:"+campaign.symbol)
+                    self.db.state_delete("entry_fill_audit:"+campaign.symbol)
+                    self.db.log_campaign_event(campaign.campaign_id,"ENTRY_FILL_RISK_FINALIZED",order_id=final_client_id,
+                                               reason=reason,payload=campaign.tags["actual_risk_audit"])
+                return not reason
+
+    def _retire_confirmed_unfilled_entry(self,campaign,cid,receipt,signal_id,final_signal_state):
+        """Consume a proven terminal-zero receipt without an intermediate release."""
+        account_id=self._financial_account_identity()
+        with self.db.transaction():
+            self.db.require_entry_retirement_without_fill(campaign,cid,receipt)
+            self.db.archive_retired_entry(campaign,cid,receipt,account_id)
+            self._set_pending_signal_state(campaign,final_signal_state)
+            self.db.set_campaign_signal_state(signal_id,final_signal_state.value)
+            campaign.pending_risk_quote=0.0
+            campaign.capital_reserved_quote=0.0
+            campaign.tags.pop("pending_order_id",None)
+            campaign.state=CampaignState.TREND_ACTIVE if campaign.position_qty>0 else CampaignState.CLOSED
+            self.db.save_campaign(campaign)
+            self.db.state_delete("entry_client_order_id:"+campaign.symbol)
+            self._set_state(campaign.symbol,"OPEN" if campaign.position_qty>0 else "FLAT")
+
+    def _resume_protected_entry_audit(self,campaign,cid,receipt):
+        """Retry only the last, already-protected stage; never apply quantity twice."""
+        marker=campaign.tags.get("entry_fill_finalize") or {}
+        if marker.get("client_id")!=cid or marker.get("receipt")!=receipt:
+            raise RuntimeError("ENTRY_FILL_FINALIZATION_RECEIPT_CHANGED")
+        position=self._position(campaign.symbol)
+        if not self._position_matches(campaign,position):
+            raise RuntimeError("ENTRY_FILL_FINALIZATION_POSITION_CHANGED")
+        orders=self.client.open_orders(campaign.symbol)
+        stops=[o for o in orders if str(o.get("type", "")).upper() in {"STOP","STOP_MARKET","STOP_LOSS"}]
+        if len(stops)!=1 or not self._protection_matches(campaign,stops[0]):
+            raise RuntimeError("ENTRY_FILL_FINALIZATION_PROTECTION_UNPROVEN")
+        status=self._liquidation_status(campaign,position)
+        if status=="UNSAFE":
+            raise RuntimeError("ENTRY_FILL_FINALIZATION_LIQUIDATION_UNSAFE")
+        return self._audit_confirmed_futures_risk(campaign,final_client_id=cid,liquidation_status=status)
 
     def decision_trace_snapshot(self):
         now=int(time.time()*1000)
@@ -3076,10 +3234,7 @@ class FuturesWilliamsRuntime:
                     f"{symbol}: cannot verify bot-owned exit while position is flat"
                 ) from exc
             if self._finalize_confirmed_exchange_exit(campaign, orders):
-                campaign.exit_reason = reason
-                self.db.save_campaign(campaign)
-                self._set_state(symbol, "FLAT")
-                return {"state": "CLOSED", "symbol": symbol, "reason": reason}
+                return {"state": "CLOSED", "symbol": symbol, "reason": campaign.exit_reason}
             campaign.mark_reconcile_required(
                 "position is flat without attributable campaign exit"
             )
@@ -3168,22 +3323,23 @@ class FuturesWilliamsRuntime:
             CampaignState.EXIT_PENDING,
             reason="reduce-only market exit admitted",
         )
-        self.db.state_set(f"exit_client_order_id:{symbol}", cid)
-        self.db.save_campaign_order(
-            PendingOrderRecord(
-                order_id="",
-                client_order_id=cid,
-                symbol=symbol,
-                side=side,
-                order_type="MARKET",
-                purpose="CAMPAIGN_EXIT",
-                status="INTENT_PENDING",
-                quantity=qty,
-                signal_id=campaign.current_signal_id,
-                campaign_id=campaign.campaign_id,
+        with self.db.transaction():
+            self.db.state_set(f"exit_client_order_id:{symbol}", cid)
+            self.db.save_campaign_order(
+                PendingOrderRecord(
+                    order_id="",
+                    client_order_id=cid,
+                    symbol=symbol,
+                    side=side,
+                    order_type="MARKET",
+                    purpose="CAMPAIGN_EXIT",
+                    status="INTENT_PENDING",
+                    quantity=qty,
+                    signal_id=campaign.current_signal_id,
+                    campaign_id=campaign.campaign_id,
+                )
             )
-        )
-        self.db.save_campaign(campaign)
+            self.db.save_campaign(campaign)
 
         intent = OrderIntent.new(
             symbol,
@@ -3247,90 +3403,17 @@ class FuturesWilliamsRuntime:
                     not math.isclose(float(result.get("executedQty", "nan")), qty, rel_tol=1e-12, abs_tol=1e-12)):
                 raise RuntimeError("Futures exit is not confirmed filled for the exact campaign quantity")
 
-            self._cleanup_campaign_protection(campaign)
-
-            position_price = float(
-                result.get("avgPrice", 0) or result.get("price", 0) or 0
-            )
-            if position_price <= 0:
-                try:
-                    fills = self.client.my_trades(
-                        symbol, order_id=result.get("orderId"), limit=1000
-                    ) or []
-                except Exception:
-                    fills = []
-                qty_fill = sum(float(x.get("qty", 0) or 0) for x in fills)
-                quote_fill = sum(
-                    float(x.get("qty", 0) or 0) * float(x.get("price", 0) or 0)
-                    for x in fills
-                )
-                position_price = (
-                    quote_fill / qty_fill if qty_fill > 0 and quote_fill > 0 else 0.0
-                )
-            if position_price <= 0:
-                position_price = float(
-                    self.client.ticker_price(symbol).get("price", 0) or 0
-                )
-
-            trade = self.db.open_trade(symbol)
-            if trade is not None:
-                entry = float(
-                    campaign.average_entry_price or trade.get("entry_price") or 0
-                )
-                qty_trade = float(
-                    campaign.position_qty or trade.get("quantity") or 0
-                )
-                pnl_pct = (
-                    (
-                        position_price / entry - 1.0
-                        if campaign.side == "BUY"
-                        else (entry - position_price) / entry
-                    )
-                    if entry > 0 and position_price > 0
-                    else 0.0
-                )
-                pnl = (
-                    (position_price - entry) * qty_trade
-                    if campaign.side == "BUY"
-                    else (entry - position_price) * qty_trade
-                )
-                self.db.close_trade(
-                    trade["id"],
-                    datetime.now(timezone.utc).isoformat(),
-                    position_price,
-                    pnl,
-                    pnl_pct,
-                    reason,
-                    fees=float(trade.get("fees") or 0),
-                )
-
-            campaign.position_qty = 0.0
-            campaign.open_risk_quote = 0.0
-            campaign.pending_risk_quote = 0.0
-            campaign.capital_reserved_quote = 0.0
-            campaign.exit_reason = reason
-            campaign.next_action = "WAIT"
-            campaign.state = CampaignState.CLOSED
-            campaign.reconciliation_state = "CLEAN"
-            campaign.tags.pop("pending_exit_client_id", None)
-            campaign.tags.pop("pending_exit_order_id", None)
-            self.db.save_campaign(campaign)
-            self.db.state_delete(f"exit_client_order_id:{symbol}")
-            self.db.state_delete(f"entry_client_order_id:{symbol}")
-            self._set_state(symbol, "FLAT")
-            self._record_ntd_trade_result(campaign)
-            self._record_course_flat_handoff(campaign,result)
-            return {
-                "state": "CLOSED",
-                "symbol": symbol,
-                "exit_price": position_price,
-                "reason": reason,
-            }
+            if not self._finalize_confirmed_exchange_exit(campaign,[result],exit_reason=reason):
+                raise RuntimeError("Confirmed exit financial reconciliation incomplete")
+            return {"state":"CLOSED","symbol":symbol,"exit_price":campaign.tags["final_exit_price"],"reason":reason}
         except Exception:
+            # Never persist an in-memory object mutated by a rolled-back finalization.
             self._set_state(symbol, "RECONCILE_REQUIRED")
-            campaign.reconciliation_state = "REQUIRED"
-            campaign.health = "RED"
-            self.db.save_campaign(campaign)
+            persisted=self.engine.load_campaign(campaign.campaign_id)
+            if persisted is not None and persisted.state!=CampaignState.CLOSED:
+                persisted.reconciliation_state="REQUIRED"
+                persisted.health="RED"
+                self.db.save_campaign(persisted)
             raise
 
 
@@ -3436,10 +3519,6 @@ class FuturesWilliamsRuntime:
                     if self._finalize_confirmed_exchange_exit(
                         campaign, [order]
                     ):
-                        self.db.state_delete(f"exit_client_order_id:{symbol}")
-                        campaign.tags.pop("pending_exit_client_id", None)
-                        campaign.tags.pop("pending_exit_order_id", None)
-                        self.db.save_campaign(campaign)
                         continue
                     campaign.mark_reconcile_required(
                         "filled exit cannot be durably attributed"
@@ -3492,17 +3571,15 @@ class FuturesWilliamsRuntime:
         if executed > 0:
             if trade is None:
                 raise RuntimeError("Partial exit has no open campaign trade")
-            fills = self.client.my_trades(campaign.symbol, order_id=order["orderId"], limit=1000)
-            total = sum(float(fill.get("qty", "nan")) for fill in fills)
-            quote = sum(float(fill.get("qty", "nan")) * float(fill.get("price", "nan")) for fill in fills)
-            fees = sum(float(fill.get("commission", 0)) for fill in fills)
-            if (not all(math.isfinite(x) for x in (total, quote, fees)) or quote <= 0 or
-                    not math.isclose(total, executed, rel_tol=1e-12, abs_tol=1e-12) or
-                    any(float(fill.get("commission", 0)) != 0 and fill.get("commissionAsset") != "USDT" for fill in fills)):
-                raise RuntimeError("Partial exit fills/quote commissions are incomplete")
-            entry = float(campaign.average_entry_price)
-            price = quote / total
-            pnl = (price - entry) * executed * (1 if campaign.side == "BUY" else -1)
+            proof=self._strict_exit_financial_page(campaign,order)
+            totals=proof["totals"]
+            total=float(totals["quantity"]);quote=float(totals["notional"])
+            fees=float(totals["commissions"].get("USDT","0"))
+            entry=float(campaign.average_entry_price)
+            price=quote/total
+            pnl=float(totals["realized_pnl"])
+            if not all(math.isfinite(x) for x in (total,quote,fees,entry,price,pnl)) or entry<=0:
+                raise RuntimeError("EXIT_TRADE_LEGACY_PROJECTION_UNPROVEN")
             partial = dict(entry_time=trade["entry_time"], exit_time=datetime.now(timezone.utc).isoformat(),
                 symbol=campaign.symbol, side=trade["side"], entry_price=entry, exit_price=price, quantity=executed,
                 pnl=pnl, pnl_pct=pnl / (entry * executed), fees=fees + float(trade.get("fees") or 0) * executed / original,
@@ -3522,6 +3599,7 @@ class FuturesWilliamsRuntime:
                 course_blocker="COURSE_QUANTITY_FILL_STAGE_OR_UNIT_CHANGED"
         with self.db.transaction():
             if partial is not None:
+                self.db.consume_exit_financial_page(campaign,proof)
                 if self.db.conn.execute("SELECT 1 FROM trades WHERE reason=?", (partial["reason"],)).fetchone():
                     raise RuntimeError("Partial exit was already accounted; reconciliation required")
                 self.db.save_trade(**partial)
@@ -3591,7 +3669,18 @@ class FuturesWilliamsRuntime:
                 conditional=campaign.tags.get("pending_order_type","STOP_MARKET")!="MARKET"
                 order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                 status = str(order.get("status", "")).upper()
-                executed = float(order.get("executedQty", order.get("cumQty", 0)) or 0)
+                receipt = self.db.record_entry_fill_observation(campaign,cid,order,account_id=self._cumulative_observation_identity())
+                executed = float(receipt["executedQty"])
+                if campaign.tags.get("entry_fill_finalize"):
+                    self._resume_protected_entry_audit(campaign,cid,receipt)
+                    results.append({"symbol":symbol,"campaign_id":campaign.campaign_id,"state":self.state(symbol),"filled_quantity":executed})
+                    continue
+                if executed>0 and campaign.position_qty>0 and campaign.pending_risk_quote<=0:
+                    # A crash during protection may have applied the position
+                    # but not committed the protected-stage marker. Do not
+                    # apply a second initial unit or addition. Recovery may
+                    # repair STOP; financial attribution remains quarantined.
+                    raise RuntimeError("ENTRY_FILL_APPLICATION_STAGE_UNPROVEN")
 
                 pending = campaign.tags.get("pending_signal") or {}
                 signal_payload = pending.get("signal") if isinstance(pending, dict) else {}
@@ -3710,7 +3799,8 @@ class FuturesWilliamsRuntime:
                         self._submit(cancel_intent,lambda:self.client.cancel_order(symbol,order_id=order_id))
                         order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                         status = str(order.get("status", "")).upper()
-                        executed = float(order.get("executedQty", order.get("cumQty", 0)) or 0)
+                        receipt = self.db.record_entry_fill_observation(campaign,cid,order,account_id=self._cumulative_observation_identity())
+                        executed = float(receipt["executedQty"])
                         if status == "FILLED" and executed <= 0:
                             raise RuntimeError("FILLED_WITHOUT_VERIFIED_EXECUTION_QUANTITY")
                         if status not in {"CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "FILLED"}:
@@ -3726,19 +3816,7 @@ class FuturesWilliamsRuntime:
                     if executed <= 0:
                         final_signal_state = (SignalState.INVALIDATED if structurally_invalidated else
                             SignalState.CANCELLED if profile == TC2 else SignalState.EXPIRED)
-                        self._set_pending_signal_state(campaign, final_signal_state)
-                        self.db.set_campaign_signal_state(signal_id, final_signal_state.value)
-                        campaign.pending_risk_quote = 0.0
-                        campaign.capital_reserved_quote = 0.0
-                        campaign.tags.pop("pending_order_id", None)
-                        self.db.state_delete(f"entry_client_order_id:{symbol}")
-                        campaign.state = (
-                            CampaignState.TREND_ACTIVE
-                            if campaign.position_qty > 0
-                            else CampaignState.CLOSED
-                        )
-                        self._set_state(symbol, "OPEN" if campaign.position_qty > 0 else "FLAT")
-                        self.db.save_campaign(campaign)
+                        self._retire_confirmed_unfilled_entry(campaign,cid,receipt,signal_id,final_signal_state)
                         results.append({
                             "symbol": symbol,
                             "campaign_id": campaign.campaign_id,
@@ -3752,14 +3830,20 @@ class FuturesWilliamsRuntime:
                     results.append({"symbol": symbol, "state": "ENTRY_PENDING", "order_status": status})
                     continue
                 if executed > 0 and avg <= 0:
-                    rows = self.client.my_trades(symbol, order_id=order.get("orderId"), limit=1000)
-                    qty_sum = sum(float(r.get("qty", 0) or 0) for r in rows)
-                    quote_sum = sum(
-                        float(r.get("qty", 0) or 0) * float(r.get("price", 0) or 0)
-                        for r in rows
-                    )
-                    executed = qty_sum or executed
-                    avg = quote_sum / executed if executed > 0 else 0
+                    # The conditional parent id is not a matching-engine trade id.
+                    # A partial/paginated trade response cannot shrink the known fill.
+                    actual_id=order.get("actualOrderId") or order.get("orderId")
+                    rows = self.client.my_trades(symbol, order_id=actual_id, limit=1000)
+                    with localcontext() as ctx:
+                        ctx.prec=1000
+                        number=self.db._bounded_quote_decimal
+                        identities=[str(r.get("id", "")) for r in rows]
+                        trades=[(number(r["qty"],positive=True),number(r["price"],positive=True)) for r in rows]
+                        qty_sum=sum((q for q,_ in trades),Decimal(0))
+                        if (not identities or "" in identities or len(identities)!=len(set(identities))
+                                or qty_sum!=Decimal(receipt["executedQty"])):
+                            raise RuntimeError("ENTRY_FILL_PRICE_TRADE_LEDGER_UNPROVEN")
+                        avg=float(sum((q*p for q,p in trades),Decimal(0))/qty_sum)
 
                 if executed > 0:
                     # A conditional order may partially fill and remain open.
@@ -3771,10 +3855,11 @@ class FuturesWilliamsRuntime:
                             self._cancel(symbol, order.get("orderId"), "CAMPAIGN_PARTIAL_REMAINDER_CANCEL")
                             order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                             status = str(order.get("status", "")).upper()
+                            receipt = self.db.record_entry_fill_observation(campaign,cid,order,account_id=self._cumulative_observation_identity())
                             if status not in {"CANCELED", "EXPIRED", "FILLED", "EXPIRED_IN_MATCH"}:
                                 raise RuntimeError("partial entry remainder is still active/unknown after cancel")
-                            executed = float(order.get("executedQty", 0) or 0)
-                            avg = float(order.get("avgPrice", 0) or 0)
+                            executed = float(receipt["executedQty"])
+                            avg = float(receipt["avgPrice"])
                         except Exception as exc:
                             self._set_state(symbol, "RECONCILE_REQUIRED")
                             raise RuntimeError(
@@ -3783,8 +3868,14 @@ class FuturesWilliamsRuntime:
 
                     execution_price=avg
                     position = self._position(symbol)
-                    pos_qty = abs(self._signed_position_qty(position))
+                    signed_qty=self._signed_position_qty(position)
+                    pos_qty=abs(signed_qty)
                     avg = float(position.get("entryPrice", avg) or avg)
+                    if (not math.isfinite(signed_qty) or not math.isfinite(avg) or avg<=0
+                            or position.get("positionSide","BOTH")!="BOTH"
+                            or (signed_qty>0 and campaign.side!="BUY")
+                            or (signed_qty<0 and campaign.side!="SELL")):
+                        raise RuntimeError("ENTRY_FILL_POSITION_IDENTITY_UNPROVEN")
                     if pos_qty <= 0:
                         self._set_state(symbol, "RECONCILE_REQUIRED")
                         raise RuntimeError("order shows execution but Futures position is flat")
@@ -3881,7 +3972,6 @@ class FuturesWilliamsRuntime:
                             })
                             continue
                         self.db.set_campaign_signal_state(signal_id, SignalState.FILLED.value)
-                        self._set_state(symbol, "OPEN")
                         campaign.transition(CampaignState.TREND_ACTIVE, reason="add-on filled and fully reprotected")
                     else:
                         if not math.isclose(pos_qty, float(executed), rel_tol=1e-12, abs_tol=1e-12):
@@ -3933,36 +4023,32 @@ class FuturesWilliamsRuntime:
                                 "flatten": result,
                             })
                             continue
-                        self._set_state(symbol, "OPEN")
 
                     self._record_course_entry_stage_fill(campaign,order,position,cid,addition=is_addition_fill)
-                    self.db.save_campaign(campaign)
                     components=campaign.tags.setdefault("verified_entry_risk_components",[])
                     if not any(fill["client_id"]==cid for fill in components):
                         components.append({"client_id":cid,"quantity":executed,"price":execution_price,
                             "stop":float(campaign.tags.get("pending_order_stop",campaign.initial_stop_price)),
-                            "equity":float(campaign.tags.get("pending_risk_equity") or self._equity())})
-                    self.db.state_delete(f"entry_client_order_id:{symbol}")
-                    campaign.tags.pop("pending_order_id", None)
-                    self._record_liquidation_status(campaign, self._liquidation_status(campaign, position))
-                    self._audit_confirmed_futures_risk(campaign)
+                            "equity":float(campaign.tags.get("pending_risk_equity") or 0)})
+                    campaign.tags["entry_fill_finalize"]={"client_id":cid,"receipt":receipt}
+                    try:
+                        exact,measured,_=self._measured_open_risk(campaign)
+                        campaign.open_risk_quote=measured
+                        campaign.tags["actual_risk_audit"]={"status":"PENDING","measured_quote":measured,
+                            "measured_exact_quote":str(exact),"reason":"ACCOUNT_AUDIT_PENDING"}
+                    except (ArithmeticError, ValueError, TypeError, RuntimeError):
+                        campaign.tags["actual_risk_audit"]={"status":"PENDING","reason":"ACTUAL_RISK_MEASUREMENT_UNPROVEN"}
+                    with self.db.transaction():
+                        self.db.save_campaign(campaign)
+                        self._set_state(symbol,"RECONCILE_REQUIRED")
+                    self._audit_confirmed_futures_risk(campaign,final_client_id=cid,
+                        liquidation_status=self._liquidation_status(campaign,position))
                     results.append({"symbol": symbol, "campaign_id": campaign.campaign_id, "state": self.state(symbol), "filled_quantity": executed})
                     continue
 
                 if status in {"CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}:
                     final_signal_state = SignalState.INVALIDATED if structurally_invalidated else SignalState.CANCELLED
-                    self._set_pending_signal_state(campaign, final_signal_state)
-                    self.db.set_campaign_signal_state(signal_id, final_signal_state.value)
-                    campaign.pending_risk_quote = 0.0
-                    campaign.capital_reserved_quote = 0.0
-                    campaign.state = (
-                        CampaignState.TREND_ACTIVE
-                        if campaign.position_qty > 0
-                        else CampaignState.CLOSED
-                    )
-                    self.db.state_delete(f"entry_client_order_id:{symbol}")
-                    self._set_state(symbol, "OPEN" if campaign.position_qty > 0 else "FLAT")
-                    self.db.save_campaign(campaign)
+                    self._retire_confirmed_unfilled_entry(campaign,cid,receipt,signal_id,final_signal_state)
                     results.append({"symbol": symbol, "campaign_id": campaign.campaign_id, "state": campaign.state.value, "order_status": status})
                     continue
 
@@ -3974,7 +4060,84 @@ class FuturesWilliamsRuntime:
                 results.append({"symbol": symbol, "state": "RECONCILE_REQUIRED", "error": str(exc)})
         return results
 
-    def _finalize_confirmed_exchange_exit(self, campaign, orders):
+    def _strict_exit_financial_page(self,campaign,order):
+        from futures_entry_financial import canonical_exit_receipt
+        account=self._financial_account_identity()
+        rows=self.client.raw_entry_trades(campaign.symbol,order.get("actualOrderId") or order.get("orderId"))
+        proof=self.db.record_exit_financial_page(campaign,order,account,rows)
+        # Do not consume a page against a changed signed terminal receipt.
+        latest=self.client.get_order(campaign.symbol,orig_client_order_id=order["clientOrderId"],
+            conditional=str(order.get("orderId","")).startswith("algo:"))
+        try: same=canonical_exit_receipt(latest)==proof["receipt"]
+        except (KeyError,ValueError,TypeError,ArithmeticError):same=False
+        if not same:
+            # Keep the new receipt as conflicting evidence even if the earlier
+            # page is still the only known set of individual fills.
+            self.db.record_exit_financial_page(campaign,latest,account,rows)
+            raise RuntimeError("EXIT_TRADE_TERMINAL_RECEIPT_CHANGED")
+        return proof
+
+    def recheck_retired_exit_financial(self,campaign_id,client_id):
+        """Explicit read-only exchange recheck of an already posted exit.
+
+        Local evidence may change, but this never submits an order or posts PnL
+        a second time. Scheduling and historical coverage are separate concerns.
+        """
+        row=self.db.conn.execute("SELECT * FROM exit_financial_state WHERE campaign_id=? AND client_id=?",
+            (campaign_id,client_id)).fetchone()
+        if row is None or not row["applied"]:
+            raise RuntimeError("EXIT_TRADE_RETIRED_RECEIPT_MISSING")
+        campaign=self.engine.load_campaign(campaign_id)
+        receipt=json.loads(row["receipt_json"])
+        if campaign is None or row["account_id"]!=self._financial_account_identity():
+            raise RuntimeError("ENTRY_TRADE_ACCOUNT_OR_OWNER_CHANGED")
+        order=self.client.get_order(campaign.symbol,orig_client_order_id=client_id,
+            conditional=str(receipt["orderId"]).startswith("algo:"))
+        return self._strict_exit_financial_page(campaign,order)
+
+    def recheck_retired_entry_financial(self,campaign_id,client_id):
+        """Re-read a retired entry without opening/releasing a campaign."""
+        archived=self.db.conn.execute("SELECT * FROM retired_entry_orders WHERE campaign_id=? AND client_id=?",(campaign_id,client_id)).fetchone()
+        campaign=self.engine.load_campaign(campaign_id)
+        account=self._financial_account_identity()
+        if archived is None or campaign is None or archived["account_id"]!=account:
+            raise RuntimeError("RETIRED_ENTRY_ACCOUNT_OR_OWNER_CHANGED")
+        frozen=json.loads(archived["receipt_json"])
+        conditional=str(frozen["orderId"]).startswith("algo:")
+        order=self.client.get_order(campaign.symbol,orig_client_order_id=client_id,conditional=conditional)
+        receipt=self.db.compare_retired_entry_receipt(campaign,client_id,account,order)
+        if Decimal(receipt["executedQty"])==0:return receipt
+        rows=self.client.raw_entry_trades(campaign.symbol,receipt.get("actualOrderId") or receipt["orderId"])
+        proof=self.db.verify_retired_entry_trade_page(campaign,client_id,account,receipt,rows)
+        latest=self.client.get_order(campaign.symbol,orig_client_order_id=client_id,conditional=conditional)
+        self.db.compare_retired_entry_receipt(campaign,client_id,account,latest)
+        return proof
+
+    @serialized_campaign_operation
+    def poll_retired_financial_receipts(self):
+        """Bounded automatic read-only polling, after active STOP management.
+
+        At most one receipt per cycle. The writer fence is committed first;
+        network calls are outside SQLite. Expired leases are retried, never
+        treated as success. No order mutation or retroactive financial posting.
+        """
+        if self.dry_run:return None
+        claim=self.db.claim_retired_financial_recheck(int(time.time()*1000))
+        if claim is None:return None
+        reason=""
+        try:
+            check=self.recheck_retired_entry_financial if claim["kind"]=="ENTRY" else self.recheck_retired_exit_financial
+            check(claim["campaign_id"],claim["client_id"])
+        except Exception as exc:
+            # Preserve stable diagnostic category without serializing potentially
+            # sensitive network payloads. Raw financial conflicts are kept by
+            # the underlying immutable ledger methods.
+            reason="RETIRED_RECHECK_UNVERIFIED:"+type(exc).__name__
+        committed=self.db.finish_retired_financial_recheck(claim,int(time.time()*1000),reason)
+        return {"kind":claim["kind"],"campaign_id":claim["campaign_id"],"client_id":claim["client_id"],
+                "reason":reason,"committed":committed}
+
+    def _finalize_confirmed_exchange_exit(self, campaign, orders, *, exit_reason=None):
         """Finalize a flat campaign only when a bot-owned exit fill is proven."""
         filled = []
         for o in (orders or []):
@@ -4013,77 +4176,58 @@ class FuturesWilliamsRuntime:
             filled,
             key=lambda o: int(o.get("updateTime", o.get("time", o.get("transactTime", 0))) or 0),
         )
-        exit_price = float(order.get("avgPrice", order.get("price", 0)) or 0)
-        if order.get("orderId") is not None:
-            try:
-                trades = self.client.my_trades(
-                    campaign.symbol,
-                    order_id=order.get("orderId"),
-                    limit=1000,
-                ) or []
-            except Exception:
-                trades = []
-            qty = sum(float(t.get("qty", 0) or 0) for t in trades)
-            quote = sum(
-                float(t.get("qty", 0) or 0) * float(t.get("price", 0) or 0)
-                for t in trades
-            )
-            if qty > 0 and quote > 0:
-                exit_price = quote / qty
-        if exit_price <= 0:
-            return False
-
-        self._cleanup_campaign_protection(campaign)
-
-        recovered_course_reason=(campaign.tags.get("pending_exit_reason") if
-            campaign.tags.get("strategy_profile")==COURSE and
-            str(order.get("clientOrderId",""))==campaign.tags.get("pending_exit_client_id") and
-            campaign.tags.get("pending_exit_reason") in COURSE_BOOK_EXIT_REASONS else None)
-        trade = self.db.open_trade(campaign.symbol)
-        if trade is not None:
-            entry = float(campaign.average_entry_price or trade.get("entry_price") or 0)
-            managed_qty = float(campaign.position_qty or trade.get("quantity") or 0)
-            pnl = (
-                (exit_price - entry) * managed_qty
-                if campaign.side == "BUY"
-                else (entry - exit_price) * managed_qty
-            )
-            pnl_pct = (
-                (exit_price / entry - 1.0)
-                if campaign.side == "BUY" and entry > 0
-                else ((entry - exit_price) / entry)
-                if campaign.side == "SELL" and entry > 0 and exit_price > 0
-                else 0.0
-            )
-            reason = (
-                "STOP_FILLED"
-                if str(order.get("clientOrderId", "")).startswith("WILLF_STOP_")
-                else recovered_course_reason or "CAMPAIGN_EXIT_FILLED"
-            )
-            self.db.close_trade(
-                trade["id"],
-                datetime.now(timezone.utc).isoformat(),
-                exit_price,
-                pnl,
-                pnl_pct,
-                reason,
-                fees=float(trade.get("fees") or 0),
-            )
-        campaign.position_qty = 0.0
-        campaign.open_risk_quote = 0.0
-        campaign.pending_risk_quote = 0.0
-        campaign.capital_reserved_quote = 0.0
-        campaign.exit_reason = (
-            "STOP_FILLED"
-            if str(order.get("clientOrderId", "")).startswith("WILLF_STOP_")
-            else recovered_course_reason or "CAMPAIGN_EXIT_FILLED"
-        )
-        campaign.next_action = "WAIT"
-        campaign.reconciliation_state = "CLEAN"
-        campaign.state = CampaignState.CLOSED
-        self.db.save_campaign(campaign)
-        self.db.state_delete(f"entry_client_order_id:{campaign.symbol}")
-        self._set_state(campaign.symbol, "FLAT")
+        # Exact signed flat and complete trade receipt are distinct requirements.
+        # Never substitute the live ticker or infer realized PnL from prices.
+        try:
+            if self._signed_position_qty(self._position(campaign.symbol))!=0:
+                raise RuntimeError("EXIT_POSITION_NOT_FLAT")
+            proof=self._strict_exit_financial_page(campaign,order)
+            totals=proof["totals"]
+            managed_qty=float(totals["quantity"])
+            exit_price=float(Decimal(totals["notional"])/Decimal(totals["quantity"]))
+            pnl=float(totals["realized_pnl"])
+            fees=float(totals["commissions"].get("USDT","0"))
+            if not all(math.isfinite(x) for x in (managed_qty,exit_price,pnl,fees)) or exit_price<=0:
+                raise RuntimeError("EXIT_TRADE_LEGACY_PROJECTION_UNPROVEN")
+            self._cleanup_campaign_protection(campaign)
+            if self._signed_position_qty(self._position(campaign.symbol))!=0:
+                raise RuntimeError("EXIT_POSITION_CHANGED_DURING_CLEANUP")
+            with self.db.transaction():
+                self.db.consume_exit_financial_page(campaign,proof)
+                current=self.db.get_campaign(campaign.campaign_id)
+                if current is None or int(current["state_revision"])!=campaign.state_revision:
+                    raise RuntimeError("EXIT_CAMPAIGN_REVISION_CHANGED")
+                recovered_reason=campaign.tags.get("pending_exit_reason")
+                reason=exit_reason or ("STOP_FILLED" if str(order.get("clientOrderId", "")).startswith("WILLF_STOP_") else recovered_reason or "CAMPAIGN_EXIT_FILLED")
+                trade=self.db.open_trade(campaign.symbol)
+                if trade is None:
+                    raise RuntimeError("EXIT_OWNED_OPEN_TRADE_MISSING")
+                entry=float(campaign.average_entry_price or trade.get("entry_price") or 0)
+                if not math.isfinite(entry) or entry<=0:
+                    raise RuntimeError("EXIT_ENTRY_PRICE_UNPROVEN")
+                all_fees=float(trade.get("fees") or 0)+fees
+                self.db.close_trade(trade["id"],datetime.now(timezone.utc).isoformat(),exit_price,pnl,
+                    pnl/(entry*managed_qty),reason,fees=all_fees)
+                campaign.realized_pnl_quote+=pnl-all_fees
+                campaign.position_qty=0.0
+                campaign.open_risk_quote=0.0
+                campaign.pending_risk_quote=0.0
+                campaign.capital_reserved_quote=0.0
+                campaign.exit_reason=reason
+                campaign.next_action="WAIT"
+                campaign.reconciliation_state="CLEAN"
+                campaign.state=CampaignState.CLOSED
+                campaign.tags["final_exit_price"]=exit_price
+                campaign.tags.pop("pending_exit_client_id",None)
+                campaign.tags.pop("pending_exit_order_id",None)
+                self.db.save_campaign(campaign)
+                self.db.state_delete(f"entry_client_order_id:{campaign.symbol}")
+                self.db.state_delete(f"exit_client_order_id:{campaign.symbol}")
+                self._set_state(campaign.symbol,"FLAT")
+        except Exception as exc:
+            self._set_state(campaign.symbol,"RECONCILE_REQUIRED")
+            self.db.log_event("ERROR","futures_exit_financial_reconciliation",str(exc),{"symbol":campaign.symbol})
+            raise
         self._record_ntd_trade_result(campaign)
         self._record_course_flat_handoff(campaign,order)
         return True
@@ -4169,7 +4313,12 @@ class FuturesWilliamsRuntime:
             qty = abs(self._signed_position_qty(position))
             if qty <= 0:
                 orders = self.client.all_orders(symbol, limit=1000)
-                if self._finalize_confirmed_exchange_exit(campaign, orders):
+                try:
+                    if self._finalize_confirmed_exchange_exit(campaign, orders):
+                        continue
+                except Exception as exc:
+                    self._set_state(symbol,"RECONCILE_REQUIRED")
+                    results.append({"symbol":symbol,"state":"RECONCILE_REQUIRED","error":str(exc)})
                     continue
                 campaign.state = CampaignState.RECONCILE_REQUIRED
                 self.db.save_campaign(campaign)
@@ -4221,11 +4370,25 @@ class FuturesWilliamsRuntime:
                                 conditional=campaign.tags.get("pending_order_type","STOP_MARKET")!="MARKET")
                             self._record_course_entry_stage_fill(campaign,order,position,cid,addition=addition)
                         except Exception:campaign.tags["course_quantity_blocker"]="COURSE_SIGNED_STAGE_FILL_UNAVAILABLE"
-                campaign.reconciliation_state = "CLEAN"
-                campaign.health = "GREEN"
-                self.db.save_campaign(campaign)
-                self._record_liquidation_status(campaign, self._liquidation_status(campaign, position))
-                self._audit_confirmed_futures_risk(campaign)
+                fill_latch=self.db.state_get("entry_fill_audit:"+symbol)
+                if fill_latch is not None or self.db.state_get("entry_fill_conflict:"+symbol) is not None:
+                    if fill_latch is not None and (campaign.tags.get("entry_fill_finalize") or {}).get("client_id")==fill_latch:
+                        # Reobserve the exact owned terminal order after STOP
+                        # recovery, then retry only the final audit transaction.
+                        order=self.client.get_order(symbol,orig_client_order_id=fill_latch,
+                            conditional=campaign.tags.get("pending_order_type","STOP_MARKET")!="MARKET")
+                        receipt=self.db.record_entry_fill_observation(campaign,fill_latch,order,account_id=self._cumulative_observation_identity())
+                        self._resume_protected_entry_audit(campaign,fill_latch,receipt)
+                        continue
+                    # Generic protection repair is permitted, but cannot certify
+                    # a disputed entry observation or consume its pending pointer.
+                    campaign.reconciliation_state="REQUIRED"
+                    campaign.health="RED"
+                    with self.db.transaction():
+                        self.db.save_campaign(campaign)
+                        self._set_state(symbol,"RECONCILE_REQUIRED")
+                    continue
+                self._audit_confirmed_futures_risk(campaign,liquidation_status=self._liquidation_status(campaign,position))
             except Exception as exc:
                 self._set_state(symbol, "RECONCILE_REQUIRED")
                 self.db.log_event("ERROR", "futures_recovery_error", str(exc), {"symbol": symbol})
@@ -4478,6 +4641,8 @@ class FuturesWilliamsRuntime:
         # Position protection and pending exits do not depend on scanner success.
         self.recover()
         self.manage_open_positions()
+        if not self.dry_run:
+            self.poll_retired_financial_receipts()
         # DRY_RUN suppresses order mutations, not market-data collection.
         # Always scan first so Testnet diagnostics can prove the configured
         # universe and strategy pipeline are operational without placing orders.

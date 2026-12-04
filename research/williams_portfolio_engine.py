@@ -8,7 +8,7 @@ unverified where the archived OHLC data cannot prove them.
 from __future__ import annotations
 
 from collections import defaultdict
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from hashlib import sha256
 import json
 import math
@@ -361,6 +361,83 @@ class PortfolioSimulator:
                 total += float(pending["risk_quote"])
         return total
 
+    def _quote_risk_money(self) -> Decimal:
+        """Use the already-stored quantities/prices, not rebased percentages.
+
+        This is the serial research account, not an exchange atomicity claim.
+        Decimal conversion preserves the values represented by the existing
+        binary64 state; it cannot recover precision already lost upstream.
+        """
+        def nonnegative(value):
+            v = Decimal(str(value))
+            if not v.is_finite() or v < 0:
+                raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+            return v
+        with localcontext() as ctx:
+            ctx.prec = 80
+            total = Decimal(0)
+            for campaign in self.active.values():
+                if campaign["status"] == "OPEN":
+                    q = nonnegative(campaign["qty"])
+                    entry = nonnegative(campaign["avg_entry"])
+                    stop = nonnegative(campaign["stop"])
+                    if q <= 0 or entry <= 0 or stop <= 0:
+                        raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+                    distance = Decimal(_sign(campaign["side"])) * (entry - stop)
+                    total += q * (max(Decimal(0), distance) + entry * Decimal(str(RISK_COST_ALLOWANCE)))
+                pending = campaign.get("pending")
+                if pending:
+                    total += nonnegative(pending["risk_quote"])
+            return total
+
+    def _quote_risk_snapshot(self, equity: float) -> tuple[Decimal, Decimal, Decimal]:
+        with localcontext() as ctx:
+            ctx.prec = 80
+            e = Decimal(str(equity))
+            if not e.is_finite() or e <= 0:
+                raise ValueError("UNVERIFIED_PORTFOLIO_EQUITY")
+            r = self._quote_risk_money()
+            return e, r, r - e * Decimal(str(MAX_TOTAL_RISK_PCT))
+
+    def _quote_risk_admission_blocker(self, equity: float, requested: float) -> str:
+        """Check at the commitment boundary without a percentage tolerance."""
+        try:
+            _, _, excess = self._quote_risk_snapshot(equity)
+            amount = Decimal(str(requested))
+            if not amount.is_finite() or amount <= 0:
+                return "PORTFOLIO_RISK_INPUT_UNVERIFIED"
+            with localcontext() as ctx:
+                ctx.prec = 80
+                return "PORTFOLIO_RISK_CAP_0_60PCT" if excess + amount > 0 else ""
+        except (ValueError, ArithmeticError, TypeError, KeyError):
+            return "PORTFOLIO_RISK_INPUT_UNVERIFIED"
+
+    def _fill_risk_observation(self, index: int):
+        try:
+            return self._quote_risk_snapshot(self._equity(index, "mark_open"))
+        except (ValueError, ArithmeticError, TypeError, KeyError):
+            return None
+
+    def _record_fill_risk_transition(self, symbol, campaign, pending, index, timestamp_ms, before, at_open):
+        # A fill is an observed/modelled obligation, never an admission request.
+        # Keep it even if the risk cap is now exceeded. For intrabar fills the
+        # opening mark is a labelled proxy, not a contemporaneous quote.
+        after = self._fill_risk_observation(index)
+        fields = dict(symbol=symbol, campaign_id=campaign["campaign_id"],
+                      signal_id=str(pending["signal"].signal_id), purpose=pending["kind"],
+                      mark_basis="M5_OPEN" if at_open else "M5_OPEN_PROXY_INTRABAR",
+                      exact_exchange_equity=False)
+        if before is None or after is None:
+            self._risk_event(timestamp_ms, "FILL_RISK_TRANSITION_UNVERIFIED", **fields)
+            return
+        e0,r0,b0 = before
+        e1,r1,b1 = after
+        self._risk_event(timestamp_ms, "FILL_RISK_TRANSITION", **fields,
+                         equity_before=str(e0), equity_after=str(e1),
+                         reserved_before=str(r0), reserved_after=str(r1),
+                         excess_before=str(b0), excess_after=str(b1),
+                         crossed=b0 <= 0 < b1)
+
     def _size_from_risk(self, symbol: str, trigger: float, stop: float, risk_pct: float,
                         index: int) -> tuple[Decimal, float, float] | None:
         equity = self._equity(index, "mark_open")
@@ -491,10 +568,13 @@ class PortfolioSimulator:
                                          CAMPAIGN_RISK_CAP_PCT,
                                          PER_ENTRY_RISK_CAP_PCT)
         risk_quote = equity * risk_pct
-        if self._reserved_risk() + risk_quote > equity * MAX_TOTAL_RISK_PCT + 1e-9:
-            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "PORTFOLIO_RISK_CAP_0_60PCT")
-            self._risk_event(known_at, "PORTFOLIO_RISK_CAP_0_60PCT", symbol=symbol,
-                             reserved=self._reserved_risk(), requested=risk_quote, equity=equity)
+        cap_blocker = self._quote_risk_admission_blocker(equity, risk_quote)
+        if cap_blocker:
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", cap_blocker)
+            fields = dict(symbol=symbol, requested=risk_quote, equity=equity)
+            if cap_blocker == "PORTFOLIO_RISK_CAP_0_60PCT":
+                fields["reserved"] = float(self._quote_risk_money())
+            self._risk_event(known_at, cap_blocker, **fields)
             return
         sized = self._size_from_risk(symbol, trigger, stop, risk_pct, index)
         if sized is None:
@@ -505,6 +585,12 @@ class PortfolioSimulator:
         margin = notional / leverage
         if self._margin_used(index) + margin > equity * MAX_MARGIN_FRACTION + 1e-9:
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", "PORTFOLIO_MARGIN_CAP_50PCT")
+            return
+        # Final check on the actual sized monetary commitment immediately
+        # before the serial account publishes the pending campaign.
+        cap_blocker = self._quote_risk_admission_blocker(equity, risk_quote)
+        if cap_blocker:
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", cap_blocker)
             return
         campaign = {
             "campaign_id": f"{symbol}:{signal.signal_id}",
@@ -715,8 +801,9 @@ class PortfolioSimulator:
         ratio = float(qty) / float(qty_capacity)
         risk_quote *= ratio
         margin = float(qty) * trigger / float(self.specs[symbol]["leverage"])
-        if self._reserved_risk() + risk_quote > equity * MAX_TOTAL_RISK_PCT + 1e-9:
-            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "PORTFOLIO_RISK_CAP_0_60PCT")
+        cap_blocker = self._quote_risk_admission_blocker(equity, risk_quote)
+        if cap_blocker:
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", cap_blocker)
             return
         if self._margin_used(index) + margin > equity * MAX_MARGIN_FRACTION + 1e-9:
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", "PORTFOLIO_MARGIN_CAP_50PCT")
@@ -1314,6 +1401,7 @@ class PortfolioSimulator:
         qty = float(pending["qty"])
         fee = qty * fill * self.fee_rate
         slip_quote = abs(fill - raw) * qty
+        risk_before_fill = self._fill_risk_observation(index)
         self.balance -= fee
         self.total_fees += fee
         self.total_slippage += slip_quote
@@ -1355,6 +1443,10 @@ class PortfolioSimulator:
         self._emit(timestamp_ms, "ORDER_FILLED", symbol=symbol, campaign_id=campaign["campaign_id"],
                    purpose=pending["kind"], quantity=qty, price=fill, fee=fee,
                    tranche=campaign["additions"])
+        self._record_fill_risk_transition(symbol, campaign, pending, index,
+                                          timestamp_ms, risk_before_fill,
+                                          path == "FILL_AT_OPEN" or (pending["kind"] == "ADD_ON" and
+                                          (raw == float(contract["open"][index]))))
         mark = self.data[symbol]["mark"]
         opening, high, low, closing = (float(mark[k][index]) for k in
             ("mark_open", "mark_high", "mark_low", "mark_close"))
@@ -1472,7 +1564,13 @@ class PortfolioSimulator:
         margin = self._margin_used(index, "mark_close")
         risk = self._reserved_risk()
         margin_breach = equity > 0 and margin > equity * MAX_MARGIN_FRACTION + 1e-8
-        risk_breach = equity > 0 and risk > equity * MAX_TOTAL_RISK_PCT + 1e-8
+        try:
+            _, _, exact_excess = self._quote_risk_snapshot(equity)
+            risk_breach = exact_excess > 0
+        except (ValueError, ArithmeticError, TypeError, KeyError):
+            # Unknown is not proof of recovery from a previous breach.
+            risk_breach = self.risk_breach_active
+            self._risk_event(timestamp_ms, "PORTFOLIO_RISK_SNAPSHOT_UNVERIFIED", equity=equity)
         if margin_breach and not self.margin_breach_active:
             self.margin_cap_breach_count += 1
             self._risk_event(timestamp_ms, "PORTFOLIO_MARGIN_CAP_BREACH_AFTER_MARK_OR_FILL",

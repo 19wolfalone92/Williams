@@ -70,6 +70,9 @@ class DemoExchangeModel:
             return {"symbol":self.symbol,"bidPrice":str(self.price),"askPrice":str(self.price)}
         if path.endswith("ticker/price"):
             return {"symbol": self.symbol, "price": str(self.price)}
+        if path == "/fapi/v3/balance":
+            assert method=="GET" and signed is True
+            return [{"accountAlias":"MODEL_ACCOUNT","asset":"USDT","balance":"10000"}]
         if path.endswith("/account"):
             margin = str(abs(self.amount) * self.price / self.leverage)
             positions = [] if not self.amount else [{"symbol":self.symbol, "positionSide":"BOTH",
@@ -163,7 +166,9 @@ class DemoExchangeModel:
             row = self.orders[int(p["orderId"])]
             qty=float(row["executedQty"]);price=float(row["avgPrice"])
             pnl=qty*(price-self.entry_price)*(1 if row["side"]=="SELL" else -1) if row.get("reduceOnly")=="true" else 0
-            return [{"id":int(p["orderId"])*100+1,"qty":row["executedQty"],"price":row["avgPrice"],"commission":"0",
+            return [{"id":int(p["orderId"])*100+1,"orderId":int(p["orderId"]),"symbol":self.symbol,
+                "side":row["side"],"positionSide":"BOTH","time":1700000000000+int(p["orderId"]),
+                "qty":row["executedQty"],"price":row["avgPrice"],"commission":"0",
                 "commissionAsset":"USDT","realizedPnl":str(pnl)}]
         raise AssertionError((method, path, p))
 
@@ -1371,3 +1376,234 @@ def test_r54_recovery_release_failure_rolls_back_dispatch_claim(half_margin_entr
     monkeypatch.setattr(bot,"_retire_unsubmitted_exposure",retire)
     assert bot._reconcile_pending()[0]["reason"]=="R54_RECOVERY_NOT_DISPATCHED"
     assert bot.db.campaign_risk_reserved_quote()==0 and bot._pending_entries()==[]
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_fill_audit_interruption_keeps_receipt_and_resumes_without_second_protection(armed_runtime,monkeypatch):
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry()
+    audit=bot._audit_confirmed_futures_risk
+    def interrupted(*a,**kw):
+        raise RuntimeError('modeled interruption before final risk commit')
+    monkeypatch.setattr(bot,'_audit_confirmed_futures_risk',interrupted)
+    result=bot._reconcile_pending()
+    assert result[0]['state']=='RECONCILE_REQUIRED'
+    assert bot._pending_entries()==[(exchange.symbol,armed['client_order_id'])]
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert saved.tags['verified_entry_risk_components'][0]['client_id']==armed['client_order_id']
+    assert bot.db.state_get('entry_fill_audit:'+exchange.symbol)==armed['client_order_id']
+    posts=sum(m=='POST' and p.endswith('algoOrder') for m,p,_ in exchange.calls)
+    monkeypatch.setattr(bot,'_audit_confirmed_futures_risk',audit)
+    assert bot.recover()['ok']
+    assert not bot._pending_entries()
+    assert bot.db.state_get('entry_fill_audit:'+exchange.symbol) is None
+    assert sum(m=='POST' and p.endswith('algoOrder') for m,p,_ in exchange.calls)==posts
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert len(saved.tags['verified_entry_risk_components'])==1
+    assert saved.tags['actual_risk_audit']['status']=='PASS'
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_regressive_fill_observation_cannot_retire_pending_risk(armed_runtime,monkeypatch):
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry(fraction=.5)
+    def interrupted(*a,**kw): raise RuntimeError('modeled cancellation lost')
+    monkeypatch.setattr(bot,'_cancel',interrupted)
+    assert bot._reconcile_pending()[0]['state']=='RECONCILE_REQUIRED'
+    assert bot.db.state_get('entry_fill_audit:'+exchange.symbol)==armed['client_order_id']
+    # Contradictory terminal observation must not erase the earlier partial fill.
+    exchange.orders[42].update(status='CANCELED',executedQty='0',avgPrice='0')
+    assert bot._reconcile_pending()[0]['state']=='RECONCILE_REQUIRED'
+    assert bot._pending_entries()==[(exchange.symbol,armed['client_order_id'])]
+    assert bot.db.campaign_risk_reserved_quote()>0
+    assert bot.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE campaign_id=? AND event='ENTRY_FILL_OBSERVATION'",(armed['campaign_id'],)).fetchone()[0]==2
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_finalization_commit_rollback_then_new_runtime_recovers(armed_runtime,monkeypatch):
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry()
+    bot.db.conn.execute("CREATE TRIGGER fail_finalization BEFORE DELETE ON bot_state WHEN OLD.key GLOB 'entry_fill_audit:*' BEGIN SELECT RAISE(ABORT,'modeled final commit failure'); END")
+    bot.db.conn.commit()
+    assert bot._reconcile_pending()[0]['state']=='RECONCILE_REQUIRED'
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert saved.tags['entry_fill_finalize']['client_id']==armed['client_order_id']
+    assert saved.tags['actual_risk_audit']['status']=='PENDING'
+    assert bot._pending_entries()==[(exchange.symbol,armed['client_order_id'])]
+    assert bot.db.state_get('entry_fill_audit:'+exchange.symbol)==armed['client_order_id']
+    assert not bot.db.conn.execute("SELECT 1 FROM campaign_events WHERE event='ENTRY_FILL_RISK_FINALIZED'").fetchone()
+    bot.db.conn.execute('DROP TRIGGER fail_finalization');bot.db.conn.commit()
+    restarted=FuturesWilliamsRuntime('test-key','test-secret',testnet=True)
+    monkeypatch.setattr(restarted.client,'_request',exchange.request)
+    posts=sum(m=='POST' and p.endswith('algoOrder') for m,p,_ in exchange.calls)
+    try:
+        assert restarted.recover()['ok']
+        assert restarted._pending_entries()==[]
+        assert restarted.db.state_get('entry_fill_audit:'+exchange.symbol) is None
+        assert restarted.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE event='ENTRY_FILL_RISK_FINALIZED'").fetchone()[0]==1
+        assert sum(m=='POST' and p.endswith('algoOrder') for m,p,_ in exchange.calls)==posts
+        assert restarted.recover()['ok']
+        assert restarted.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE event='ENTRY_FILL_RISK_FINALIZED'").fetchone()[0]==1
+    finally:
+        restarted.client.session.close();restarted.db.conn.close()
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_missing_equity_keeps_measured_obligation_and_other_writer_fenced(armed_runtime,monkeypatch):
+    from db import Database
+    from test_futures_portfolio_risk_ledger import _campaign
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry()
+    # The account still reports availableBalance, which is not the risk denominator.
+    exchange.account_transform=lambda account:{k:v for k,v in account.items() if k!='totalUnrealizedProfit'}
+    assert bot._reconcile_pending()[0]['state']=='RECONCILE_REQUIRED'
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert saved.tags['actual_risk_audit']['status']=='PENDING'
+    assert saved.open_risk_quote>0 and saved.pending_risk_quote==0
+    path=bot.db.conn.execute('PRAGMA database_list').fetchone()['file']
+    other=Database(path)
+    try:
+        other.state_set('position_state:'+exchange.symbol,'OPEN')  # stale UI/runtime state cannot clear durable latch
+        with pytest.raises(RuntimeError,match='QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED'):
+            other.reserve_campaign_risk(_campaign('ETHUSDT',1),equity_quote=10000,portfolio_limit_pct=.006)
+        assert exchange.symbol in bot.unresolved_symbols()
+    finally:other.conn.close()
+    exchange.account_transform=lambda account:account
+    assert bot.recover()['ok']
+    assert not bot._pending_entries()
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_passive_cap_crossing_never_discards_fill_or_forces_exit(armed_runtime):
+    from decimal import Decimal,localcontext
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry();bot._reconcile_pending()
+    owner=bot.engine.load_campaign(armed['campaign_id'])
+    measured=Decimal(str(owner.open_risk_quote))
+    with localcontext() as ctx:
+        ctx.prec=70
+        equity=measured/Decimal('.006')-Decimal('0.00000000001')
+    exchange.account_transform=lambda account:{**account,'totalWalletBalance':str(equity),'totalUnrealizedProfit':'0'}
+    assert not bot.recover()['ok']
+    owner=bot.engine.load_campaign(armed['campaign_id'])
+    assert owner.tags['actual_risk_audit']['reason']=='ACTUAL_PORTFOLIO_RISK_EXCEEDS_0_60_PERCENT'
+    assert Decimal(str(owner.open_risk_quote))==measured
+    assert exchange.amount!=0
+    assert not any(m=='POST' and p.endswith('/order') for m,p,_ in exchange.calls)
+    assert any(o.get('closePosition')=='true' and o['algoStatus']=='NEW' for o in exchange.algos.values())
+    exchange.account_transform=lambda account:account
+    assert bot.recover()['ok']
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_terminal_zero_release_atomic_and_later_observation_quarantined(armed_runtime):
+    from test_futures_portfolio_risk_ledger import _campaign
+    bot,exchange,armed=armed_runtime
+    initial=bot.db.campaign_risk_reserved_quote()
+    exchange.algos[1]['algoStatus']='CANCELED'
+    bot.db.conn.execute("CREATE TRIGGER fail_release BEFORE DELETE ON bot_state WHEN OLD.key GLOB 'entry_client_order_id:*' BEGIN SELECT RAISE(ABORT,'modeled release failure'); END")
+    bot.db.conn.commit()
+    assert bot._reconcile_pending()[0]['state']=='RECONCILE_REQUIRED'
+    assert bot._pending_entries() and bot.db.campaign_risk_reserved_quote()==initial
+    bot.db.conn.execute('DROP TRIGGER fail_release');bot.db.conn.commit()
+    assert bot._reconcile_pending()[0]['state']=='CLOSED'
+    assert not bot._pending_entries() and bot.db.campaign_risk_reserved_quote()==0
+    assert bot.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE event='ENTRY_FILL_OBSERVATION'").fetchone()[0]==1
+    # Feed a contradictory *observed* later order after retirement. The test
+    # deliberately does not claim that automatic terminal-order polling exists.
+    exchange.fill_entry();owner=bot.engine.load_campaign(armed['campaign_id'])
+    observed=bot.client.get_order(exchange.symbol,orig_client_order_id=armed['client_order_id'],conditional=True)
+    with pytest.raises(RuntimeError,match='ENTRY_FILL_'):
+        bot.db.record_entry_fill_observation(owner,armed['client_order_id'],observed)
+    assert bot.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE event='ENTRY_FILL_OBSERVATION'").fetchone()[0]==2
+    assert bot.db.state_get('entry_fill_audit:'+exchange.symbol)==armed['client_order_id']
+    with pytest.raises(RuntimeError,match='QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED'):
+        bot.db.reserve_campaign_risk(_campaign('ETHUSDT',1),equity_quote=10000,portfolio_limit_pct=.006)
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_missing_stop_during_final_audit_recovery_is_repaired_before_unlock(armed_runtime,monkeypatch):
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry();audit=bot._audit_confirmed_futures_risk
+    with monkeypatch.context() as fault:
+        def fail(*a,**kw):raise RuntimeError('interrupted final audit')
+        fault.setattr(bot,'_audit_confirmed_futures_risk',fail)
+        bot._reconcile_pending()
+    assert bot._pending_entries()
+    for row in exchange.algos.values():
+        if row.get('closePosition')=='true': row['algoStatus']='CANCELED'
+    assert bot.recover()['ok']
+    assert not bot._pending_entries()
+    assert len([r for r in exchange.algos.values() if r.get('closePosition')=='true' and r['algoStatus']=='NEW'])==1
+    assert len(bot.engine.load_campaign(armed['campaign_id']).tags['verified_entry_risk_components'])==1
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_addition_final_audit_retry_does_not_apply_addition_twice(armed_runtime,monkeypatch):
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry();bot._reconcile_pending()
+    campaign=bot.engine.load_campaign(armed['campaign_id'])
+    sign=1 if campaign.side=='BUY' else -1
+    exchange.price=exchange.entry_price+3*sign
+    bot._replace_protection(campaign,exchange.price-2*sign)
+    now=int(time.time()*1000)
+    signal=SignalSpec.new(symbol=campaign.symbol,side=campaign.side,signal_type=SignalType.SUPER_AO,
+        role=SignalRole.ADD_ON,timeframe='1h',signal_bar_time_ms=now-500,
+        trigger_price=exchange.price+sign,protective_reference=campaign.current_stop_price,
+        expires_at_ms=now+3600000,setup_context={'h1_closed_at_ms':now-1000})
+    pending=bot._arm_add_on(campaign,signal)
+    exchange.fill_addition(pending['client_order_id'])
+    with monkeypatch.context() as fault:
+        def fail(*a,**kw):raise RuntimeError('interrupted addition audit')
+        fault.setattr(bot,'_audit_confirmed_futures_risk',fail)
+        assert bot._reconcile_pending()[0]['state']=='RECONCILE_REQUIRED'
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert saved.additions==1 and saved.position_qty==abs(exchange.amount)
+    assert bot._pending_entries()==[(exchange.symbol,pending['client_order_id'])]
+    assert len(saved.tags['verified_entry_risk_components'])==2
+    posts=sum(m=='POST' and p.endswith('algoOrder') for m,p,_ in exchange.calls)
+    assert bot.recover()['ok']
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert saved.additions==1 and saved.position_qty==abs(exchange.amount)
+    assert len(saved.tags['verified_entry_risk_components'])==2
+    assert sum(m=='POST' and p.endswith('algoOrder') for m,p,_ in exchange.calls)==posts
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_cumulative_observation_duplicate_cross_connection_is_idempotent(armed_runtime):
+    from db import Database
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry(fraction=.5)
+    campaign=bot.engine.load_campaign(armed['campaign_id'])
+    order=bot.client.get_order(exchange.symbol,orig_client_order_id=armed['client_order_id'],conditional=True)
+    path=bot.db.conn.execute('PRAGMA database_list').fetchone()['file']
+    dbs=[Database(path) for _ in range(12)]
+    barrier=threading.Barrier(len(dbs))
+    def observe(i):
+        barrier.wait(10)
+        return dbs[i].record_entry_fill_observation(campaign,armed['client_order_id'],order)
+    try:
+        with ThreadPoolExecutor(max_workers=len(dbs)) as pool: observed=list(pool.map(observe,range(len(dbs))))
+        assert len(observed)==12 and all(row==observed[0] for row in observed)
+        assert bot.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE event='ENTRY_FILL_OBSERVATION'").fetchone()[0]==1
+        assert bot.db.state_get('entry_fill_audit:'+exchange.symbol)==armed['client_order_id']
+    finally:
+        for db in dbs:db.conn.close()
+    assert bot.recover()['ok']
+    saved=bot.engine.load_campaign(armed['campaign_id'])
+    assert len(saved.tags['verified_entry_risk_components'])==1
+    assert saved.position_qty==abs(exchange.amount)
+
+@pytest.mark.parametrize('armed_runtime',['BUY','SELL'],indirect=True)
+def test_r81_other_obligation_conflict_cannot_be_erased_by_valid_finalization(armed_runtime,monkeypatch):
+    bot,exchange,armed=armed_runtime
+    exchange.fill_entry()
+    with monkeypatch.context() as fault:
+        def fail(*a,**kw):raise RuntimeError('interrupted final audit')
+        fault.setattr(bot,'_audit_confirmed_futures_risk',fail)
+        bot._reconcile_pending()
+    owner=bot.engine.load_campaign(armed['campaign_id'])
+    receipt=bot.client.get_order(exchange.symbol,orig_client_order_id=armed['client_order_id'],conditional=True)
+    different={**receipt,'clientOrderId':'OTHER_OBLIGATION','orderId':'algo:999'}
+    with pytest.raises(RuntimeError,match='ENTRY_FILL_'):
+        bot.db.record_entry_fill_observation(owner,'OTHER_OBLIGATION',different)
+    assert bot.db.state_get('entry_fill_audit:'+exchange.symbol)==armed['client_order_id']
+    assert bot.db.state_get('entry_fill_conflict:'+exchange.symbol)=='RECONCILIATION_REQUIRED'
+    assert not bot.recover()['ok']
+    assert bot._pending_entries()==[(exchange.symbol,armed['client_order_id'])]
+    assert bot.db.state_get('entry_fill_conflict:'+exchange.symbol)=='RECONCILIATION_REQUIRED'
+    assert len(bot.engine.load_campaign(armed['campaign_id']).tags['verified_entry_risk_components'])==1
+    assert bot.db.conn.execute("SELECT COUNT(*) FROM campaign_events WHERE event='ENTRY_FILL_RISK_FINALIZED'").fetchone()[0]==0

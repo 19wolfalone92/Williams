@@ -552,6 +552,9 @@ internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equi
 internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equity:BigDecimal):String? {
     if(equity.signum()<=0 || equity.precision()>128 || equity.scale() !in -128..128 ||
         clientId.isBlank()) return "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
+    if ((0 until all.length()).any { i ->
+            all.optJSONObject(i)?.optString("entry_fill_observation_blocker")?.isNotBlank() == true
+        }) return "QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED"
     val active=(0 until all.length()).flatMap { i ->
         val row=all.optJSONObject(i) ?: return "QUOTE_RISK_LEDGER_JOURNAL_UNKNOWN"
         if(row.optString("intent_role","ENTRY")=="ENTRY") futuresCampaignRiskRows(row,all) else emptyList()
@@ -561,13 +564,8 @@ internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equi
     // Compare monetary obligations directly, not a sum of rounded ratios.
     val cap=equity
     val money=active.map { futuresQuoteRiskDecimal(it) ?: return "QUOTE_RISK_LEDGER_RESERVATION_UNKNOWN" }
-    val entryCap=cap.multiply(FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal())
-    val portfolioCap=cap.multiply(FUTURES_MAX_PORTFOLIO_RISK_PCT.toBigDecimal())
-    val tolerance="0.00000001".toBigDecimal()
-    if(money.any { it>entryCap+tolerance }) return "QUOTE_RISK_LEDGER_ENTRY_CAP"
-    if(money.fold(java.math.BigDecimal.ZERO) { sum,amount -> sum+amount }>portfolioCap+tolerance)
-        return "QUOTE_RISK_LEDGER_PORTFOLIO_CAP"
-    return null
+    return futuresStrictQuoteCapBlocker(money, cap,
+        FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal(), FUTURES_MAX_PORTFOLIO_RISK_PCT.toBigDecimal())
 }
 
 internal fun assessActualFuturesCampaignRisk(direction:String,quantity:Double,entry:Double,stop:Double,
@@ -1177,6 +1175,7 @@ internal class NativeFuturesCampaignCoordinator(
     @Volatile private var structuralStopRecoveryProvider:
         ((String, String, Double, Double, Double) -> RecoveredStructuralStop?)? = null
     private val intentsKey = "futures_campaign_intents_v2"
+    private val entryFinancialLedger = FuturesEntryFinancialLedger(executionStore)
 
     /**
      * Configure H1 structural-stop recovery before the first reconciliation. This
@@ -1501,6 +1500,12 @@ internal class NativeFuturesCampaignCoordinator(
             val activeExitClientIdsBySymbol = mutableMapOf<String, MutableSet<String>>()
             val activeProtectionClientIdsBySymbol = mutableMapOf<String, MutableSet<String>>()
             val symbolResolutionFailures = linkedMapOf<String,String>()
+            for (i in 0 until persisted.length()) {
+                val row = persisted.optJSONObject(i) ?: continue
+                val blocker = row.optString("entry_fill_observation_blocker")
+                if (blocker.isNotBlank()) symbolResolutionFailures[row.optString("symbol").uppercase(Locale.US)
+                    .ifBlank { "__ENTRY_FILL_$i" }] = blocker
+            }
             fun addOwner(destination: MutableMap<String, MutableSet<String>>, symbol: String, clientId: String) {
                 if (symbol.isNotBlank() && clientId.isNotBlank()) {
                     destination.getOrPut(symbol.uppercase(Locale.US)) { mutableSetOf() }.add(clientId)
@@ -1578,27 +1583,13 @@ internal class NativeFuturesCampaignCoordinator(
                     } else null
                 }
                 if (execution != null) {
-                    val expectedSide = if (owner.optString("direction") == "LONG") "BUY" else "SELL"
-                    check(signedFuturesEntryOrderIdentityMatches(execution,symbol,expectedSide)) {
-                        "Entry matching-engine order identity/direction mismatch"
-                    }
                     val actualId = execution.optString("orderId")
-                    check(owner.optString("actual_entry_order_id").let { it.isBlank() || it == actualId }) {
-                        "Entry matching-engine order id changed"
+                    val duplicateOwner = entryExecutions.values.any {
+                        it.optString("symbol")==symbol && it.optString("orderId")==actualId
                     }
-                    val executed = execution.optString("executedQty").toBigDecimalOrNull()
-                        ?: error("Malformed entry execution quantity")
-                    val planned = owner.optString("quantity").toBigDecimalOrNull()
-                        ?: error("Malformed entry planned quantity")
-                    check(executed.signum() >= 0 && executed <= planned) { "Entry execution exceeds its own intent" }
-                    check(entryExecutions.values.none { it.optString("symbol")==symbol && it.optString("orderId")==actualId }) {
-                        "One exchange fill cannot belong to two entry intents"
-                    }
-                    owner.put("actual_entry_order_id", actualId)
-                        .put("actual_entry_executed_qty",executed.toPlainString())
-                    if (symbol !in reversedCampaignSymbols) owner
-                        .put("actual_entry_order_status", execution.optString("status"))
-                        .put("actual_entry_observed_at_ms", clock())
+                    recordSignedEntryFillObservation(persisted,owner,execution,
+                        updateLegacyStatus=symbol !in reversedCampaignSymbols,
+                        extraBlocker=if(duplicateOwner) "ENTRY_FILL_DUPLICATE_OWNER" else null)
                     entryExecutions[cid] = execution
                 }
                 } catch (failure: Exception) {
@@ -1802,6 +1793,8 @@ internal class NativeFuturesCampaignCoordinator(
                 if (symbol !in allowedSymbols || clientId.isBlank()) {
                     throw IllegalStateException("Persisted Futures intent is malformed")
                 }
+                if (role in setOf("ENTRY","ADD_ON") && intent.optString("entry_fill_observation_blocker").isNotBlank())
+                    error(intent.optString("entry_fill_observation_blocker"))
                 if (symbol in reversedCampaignSymbols) {
                     // DIAG14: do not strand an ambiguous MARKET_REDUCE_ONLY
                     // EXIT forever simply because the historic ENTRY is SHORT
@@ -1876,6 +1869,7 @@ internal class NativeFuturesCampaignCoordinator(
                             intent.put("order_status","CANCEL_SUBMISSION_UNKNOWN"); saveIntents(persisted)
                             adapter.cancelOrderById(symbol,order.getString("orderId"))
                             order=adapter.orderById(symbol,order.getString("orderId"))
+                            recordSignedEntryFillObservation(persisted,intent,order)
                             check(order.optString("status") in ENTRY_ORDER_TERMINAL_STATUSES) { "Addition remainder remains active" }
                             entryExecutions[clientId]=order
                         }
@@ -1889,6 +1883,9 @@ internal class NativeFuturesCampaignCoordinator(
                     }
                     val observed=order?.optString("status") ?: conditional?.let { it.optString("algoStatus",it.optString("status")) }
                     check(!observed.isNullOrBlank()) { "Addition submission remains unqueryable; no retry admitted" }
+                    check(order!=null || listOf("actual_entry_executed_qty","executed_qty").none { key ->
+                        intent.optString(key,"0").toBigDecimalOrNull()?.signum()?.let { it>0 } != false
+                    }) { "ENTRY_FILL_CHILD_LOOKUP_UNRESOLVED: prior cumulative execution retained" }
                     intent.put("order_status",observed).put("exchange_status",observed)
                         .put("executed_qty",order?.optString("executedQty","0") ?: "0")
                         .put("campaign_status",if (observed in ENTRY_ORDER_TERMINAL_STATUSES) "CLOSED_OR_STOPPED" else "ENTRY_PENDING")
@@ -1904,6 +1901,17 @@ internal class NativeFuturesCampaignCoordinator(
                     if (priorCampaignExitHasSignedFlatProof(intent,persisted,clock())) {
                         intent.put("exchange_status","EXIT_CONFIRMED")
                             .put("historical_flat_proof_preserved",true)
+                        if(needsExitFinancialProof(intent)) {
+                            val financialBlocker=runCatching {
+                                val scope=exitFinancialScope(intent,adapter.entryFinancialAccountFingerprint())
+                                if(scope!=null && entryFinancialLedger.proven(scope)) null else {
+                                    val signed=standardOrderOrNull(adapter,symbol,clientId) ?: error("EXIT_TRADE_SIGNED_RECEIPT_UNAVAILABLE")
+                                    recordSignedExitFinancialObservation(persisted,intent,signed)
+                                    if(needsExitFinancialProof(intent)) certifyExitFinancialPage(adapter,intent) else null
+                                }
+                            }.getOrElse { "EXIT_TRADE_SIGNED_PAGE_UNAVAILABLE" }
+                            if(financialBlocker!=null) { actualRiskAuditBlocked=true; if(actualRiskAuditBlocker==null) actualRiskAuditBlocker=financialBlocker }
+                        }
                         continue
                     }
                     // DIAG18: an explicit Binance -2022 RESPONSE to a MARKET
@@ -1966,7 +1974,7 @@ internal class NativeFuturesCampaignCoordinator(
                         val executed = order.optString("executedQty").toBigDecimalOrNull()
                         check(executed != null && executed.signum() >= 0 &&
                             executed <= intent.getString("quantity").toBigDecimal()) { "Exit execution quantity is invalid" }
-                        intent.put("executed_qty", executed.toPlainString())
+                        recordSignedExitFinancialObservation(persisted,intent,order)
                         val exitStatus = order.optString("status").uppercase(Locale.US)
                         if (exitStatus == "FILLED") {
                             if(intent.optBoolean("partial_reduction",false) && executed.compareTo(intent.getString("quantity").toBigDecimal())==0) {
@@ -1996,6 +2004,11 @@ internal class NativeFuturesCampaignCoordinator(
                             intent.put("exchange_status", exitStatus)
                                 .put("exchange_order_id", order.optString("orderId"))
                                 .put("last_reconciled_ms", clock())
+                        }
+                        if(executed.signum()>0 && exitStatus in setOf("FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH")) {
+                            saveIntents(persisted)
+                            val financialBlocker=runCatching { certifyExitFinancialPage(adapter,intent) }.getOrElse { "EXIT_TRADE_SIGNED_PAGE_UNAVAILABLE" }
+                            if(financialBlocker!=null) { actualRiskAuditBlocked=true; if(actualRiskAuditBlocker==null) actualRiskAuditBlocker=financialBlocker }
                         }
                     }
                     continue
@@ -2056,6 +2069,7 @@ internal class NativeFuturesCampaignCoordinator(
                                 }
                                 val confirmed = if (matchingOpenOrder.optString("clientOrderId") == clientId) adapter.order(symbol, clientId)
                                     else adapter.orderById(symbol, matchingOpenOrder.getString("orderId"))
+                                recordSignedEntryFillObservation(persisted,intent,confirmed)
                                 entryExecutions[clientId] = confirmed
                                 val status = confirmed.optString("status").uppercase(Locale.US)
                                 if (status !in ENTRY_ORDER_TERMINAL_STATUSES) {
@@ -2192,6 +2206,8 @@ internal class NativeFuturesCampaignCoordinator(
                             "$symbol has a position or matching open order; resubmission is forbidden"
                     )
                 }
+                if (kind in setOf(EntryKind.LIMIT.name,EntryKind.MARKET.name))
+                    recordSignedEntryFillObservation(persisted,intent,order)
                 val exchangeStatus = order.optString("status").ifBlank {
                     order.optString("algoStatus")
                 }.uppercase(Locale.US)
@@ -3821,6 +3837,27 @@ internal class NativeFuturesCampaignCoordinator(
                                 put("management_mode", "STRATEGY_OWNED")
                             }
                     }
+                    // Individual signed trade receipts are reconciled only AFTER
+                    // confirmation of protective STOP and predecessor cleanup.
+                    // A missing/incomplete page may block new exposure, never STOP.
+                    if (matchingIntent.optBoolean("strategy_ownership_verified",false)) {
+                        val owners=mutableListOf(matchingIntent)
+                        for (j in 0 until persisted.length()) {
+                            val child=persisted.optJSONObject(j) ?: continue
+                            if(child.optString("intent_role")=="ADD_ON" &&
+                                child.optString("entry_client_id")==matchingIntent.optString("client_id") &&
+                                needsEntryFinancialProof(child)) owners.add(child)
+                        }
+                        saveIntents(persisted)
+                        for (owner in owners) {
+                            val financeBlocker=runCatching { certifyEntryFinancialPage(adapter,owner) }
+                                .getOrElse { "ENTRY_TRADE_SIGNED_PAGE_UNAVAILABLE" }
+                            if(financeBlocker!=null) {
+                                actualRiskAuditBlocked=true
+                                if(actualRiskAuditBlocker==null) actualRiskAuditBlocker=financeBlocker
+                            }
+                        }
+                    }
                     // The first observation preceded STOP recovery/placement.
                     // Publish the signed final proof after all replacement and
                     // predecessor checks, even when another symbol stays blocked.
@@ -4158,6 +4195,10 @@ internal class NativeFuturesCampaignCoordinator(
             manualPriceProtectedStopHintsAtMs=clock()
             saveIntents(persisted)
             externalProtectionObservationsJson=protectionObservations.toString()
+            entryFinancialAdmissionBlocker(persisted,adapter)?.let {
+                actualRiskAuditBlocked=true
+                if(actualRiskAuditBlocker==null) actualRiskAuditBlocker=it
+            }
             // Existing unknown orders block NEW risk, but must not freeze
             // stop-tightening for a DIFFERENT, completely verified campaign.
             val otherRiskBlock=actualRiskAuditBlocked
@@ -5097,6 +5138,8 @@ internal class NativeFuturesCampaignCoordinator(
             check(marginProof.getBoolean("allowed")) { marginProof.getString("blocker") }
             val riskEquity=minOf(marginFirst.equity,marginSecond.equity)
             futuresQuoteRiskTransportBlocker(currentIntents,plan.clientId,riskEquity)?.let { error(it) }
+            entryFinancialAdmissionBlocker(currentIntents,adapter)?.let { error(it) }
+            val entryFinancialSnapshot=entryFinancialLedger.snapshot()
             intent.put("quote_risk_equity_usdt",riskEquity.toPlainString())
                 .put("quote_risk_verified_at_ms",clock())
             persistEntry()
@@ -5131,6 +5174,8 @@ internal class NativeFuturesCampaignCoordinator(
                 check(!quoteRiskJournalConflict) { "QUOTE_RISK_LEDGER_JOURNAL_CHANGED" }
                 val durableRiskRows=JSONArray(checkNotNull(durableRisk.value))
                 futuresQuoteRiskTransportBlocker(durableRiskRows,plan.clientId,riskEquity)?.let { error(it) }
+                check(entryFinancialLedger.snapshot()==entryFinancialSnapshot) { "ENTRY_TRADE_LEDGER_CHANGED_BEFORE_TRANSPORT" }
+                entryFinancialAdmissionBlocker(durableRiskRows,adapter)?.let { error(it) }
                 // The margin GETs (and a rate/clock wait) must not extend the
                 // lifetime of the earlier source/time admission.
                 check(entryTimePolicyProvider().allows(clock())) { "ENTRY_TIME_POLICY_BLOCKED_BEFORE_TRANSPORT" }
@@ -5297,6 +5342,11 @@ internal class NativeFuturesCampaignCoordinator(
                 if (exchangeStatus !in ENTRY_ORDER_TERMINAL_STATUSES) {
                     throw IOException("Binance did not confirm a terminal status for $clientId (status=$exchangeStatus)")
                 }
+                if (intent.optString("entry_fill_observation_blocker").isNotBlank())
+                    error(intent.optString("entry_fill_observation_blocker"))
+                if (confirmedOrder != null && confirmedOrder.has("orderId") && confirmedOrder.has("executedQty") &&
+                    !confirmedOrder.has("algoId") && !confirmedOrder.has("algoStatus"))
+                    recordSignedEntryFillObservation(all,intent,confirmedOrder)
                 // Refresh position state after the cancel/query, not from the stale
                 // snapshot taken before the mutation. An order may fill while DELETE
                 // is in flight, and marking that campaign CLOSED would strand exposure.
@@ -6057,6 +6107,7 @@ internal class NativeFuturesCampaignCoordinator(
             // same client order id and require FILLED before treating the campaign flat.
             val confirmedOrder = adapter.order(symbol, clientOrderId)
             val finalOrderStatus = confirmedOrder.optString("status").uppercase(Locale.US)
+            recordSignedExitFinancialObservation(intents,exitIntent,confirmedOrder)
             exitIntent.put("exchange_order_id", confirmedOrder.optString("orderId", result.optString("orderId", "")))
                 .put("exchange_status", finalOrderStatus)
                 .put("order_status", finalOrderStatus)
@@ -6070,6 +6121,7 @@ internal class NativeFuturesCampaignCoordinator(
                     .put("blocker", lastBlocker).put("order", confirmedOrder)
             }
 
+            val exitFinanceBlocker=runCatching { certifyExitFinancialPage(adapter,exitIntent) }.getOrElse { "EXIT_TRADE_SIGNED_PAGE_UNAVAILABLE" }
             val remaining = adapter.positions()
             if(partialReduction) {
                 val row=(0 until remaining.length()).mapNotNull { remaining.optJSONObject(it) }.singleOrNull { it.optString("symbol")==symbol }
@@ -6084,7 +6136,10 @@ internal class NativeFuturesCampaignCoordinator(
                 saveIntents(intents)
                 state=State.RECONCILE_REQUIRED
                 val verified=reconcile()
-                return@synchronized JSONObject().put("ok",verified.optBoolean("ok",false)).put("partial_reduction",true)
+                if(exitFinanceBlocker!=null) {
+                    state=State.RECONCILE_REQUIRED;lastBlocker=exitFinanceBlocker
+                }
+                return@synchronized JSONObject().put("ok",exitFinanceBlocker==null && verified.optBoolean("ok",false)).put("partial_reduction",true)
                     .put("remaining_qty",expected.toPlainString()).put("state",state.name).put("reconciliation",verified)
             }
             val stillOpen = (0 until remaining.length()).any { i ->
@@ -6175,6 +6230,11 @@ internal class NativeFuturesCampaignCoordinator(
                     throw IOException("$otherSymbol remaining exposure is not confirmed protected after closing $symbol")
                 }
                 remainingProtectedPositions++
+            }
+            if(exitFinanceBlocker!=null) {
+                state=State.RECONCILE_REQUIRED;lastBlocker=exitFinanceBlocker
+                return@synchronized JSONObject().put("ok",false).put("state",state.name).put("flat_confirmed",true)
+                    .put("blocker",exitFinanceBlocker).put("order",confirmedOrder)
             }
             state = if (remainingProtectedPositions > 0) State.OPEN_PROTECTED else State.READY
             lastBlocker = null
@@ -7234,6 +7294,203 @@ internal class NativeFuturesCampaignCoordinator(
             lastBlocker = "Persisted Futures intents are corrupt; reconciliation is mandatory"
             throw IllegalStateException(lastBlocker, failure)
         }
+    }
+
+    private fun needsExitFinancialProof(owner:JSONObject):Boolean {
+        val q=owner.optString("executed_qty","0").toBigDecimalOrNull() ?: return true
+        if(q.signum()!=0 || owner.optString("order_status")=="FILLED") return true
+        if(isDurableFuturesReduceOnlyRejection(owner)) return false
+        // A flat snapshot or a missing executed_qty is not a terminal-zero
+        // receipt. Do not silently release an unqueryable exit obligation.
+        val receipt=owner.optJSONObject("exit_financial_receipt") ?: return true
+        return !(receipt.optString("quantity").toBigDecimalOrNull()?.signum()==0 &&
+            receipt.optString("status") in setOf("CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH","REJECTED") &&
+            receipt.optString("symbol")==owner.optString("symbol") &&
+            receipt.optString("client_id")==owner.optString("client_id") &&
+            receipt.optString("order_id")==owner.optString("exchange_order_id"))
+    }
+
+    private fun exitFinancialScope(owner:JSONObject,account:String):FuturesEntryFinancialLedger.Scope? {
+        val receipt=owner.optJSONObject("exit_financial_receipt") ?: return null
+        if(receipt.optString("status") !in setOf("FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH")) return null
+        val side=when(owner.optString("direction")) { "LONG" -> "SELL"; "SHORT" -> "BUY"; else -> return null }
+        if(receipt.optString("symbol")!=owner.optString("symbol") || receipt.optString("side")!=side ||
+            receipt.optString("client_id")!=owner.optString("client_id") ||
+            receipt.optString("order_id")!=owner.optString("exchange_order_id") ||
+            receipt.optString("quantity").toBigDecimalOrNull()?.compareTo(owner.optString("executed_qty").toBigDecimalOrNull() ?: return null)!=0) return null
+        return runCatching { FuturesEntryFinancialLedger.Scope(account,owner.optString("symbol"),side,
+            owner.optString("client_id"),receipt.optString("order_id"),receipt.optString("quantity")).normalized() }.getOrNull()
+    }
+
+    /** Record a signed cumulative exit before any later lifecycle write. No retry of POST. */
+    private fun recordSignedExitFinancialObservation(rows:JSONArray,owner:JSONObject,order:JSONObject) {
+        val side=when(owner.optString("direction")) { "LONG" -> "SELL"; "SHORT" -> "BUY"; else -> "" }
+        val result=runCatching {
+            check(owner.optString("symbol")==order.optString("symbol") && owner.optString("client_id")==order.optString("clientOrderId") && side.isNotEmpty() && side==order.optString("side"))
+            val id=FuturesEntryFinancial.id(order.optString("orderId"),true)
+            val qty=FuturesEntryFinancial.money(order.optString("executedQty"));val q=qty.toBigDecimal()
+            val previous=owner.optString("executed_qty","0").toBigDecimal()
+            val expected=owner.optString("quantity").toBigDecimal()
+            check(q>=previous && q<=expected)
+            val status=order.optString("status").uppercase(Locale.US)
+            check(status in setOf("NEW","PENDING_NEW","PARTIALLY_FILLED","FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH","REJECTED"))
+            check(status!="FILLED" || q.compareTo(expected)==0)
+            val known=owner.optString("exchange_order_id")
+            check(known.isEmpty() || FuturesEntryFinancial.id(known,true)==id)
+            val receipt=JSONObject().put("symbol",owner.optString("symbol")).put("client_id",owner.optString("client_id"))
+                .put("side",side).put("order_id",id).put("quantity",qty).put("status",status)
+            val prior=owner.optJSONObject("exit_financial_receipt")
+            if(prior!=null && prior.optString("status") in setOf("FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH","REJECTED")) {
+                check(listOf("symbol","client_id","side","order_id","quantity","status").all { prior.optString(it)==receipt.optString(it) })
+            }
+            check(owner.optString("exit_financial_observation_blocker").isBlank())
+            receipt
+        }
+        if(result.isFailure) {
+            owner.put("exit_financial_observation_blocker","EXIT_FINANCIAL_CUMULATIVE_CONFLICT")
+            val conflicts=owner.optJSONArray("exit_financial_conflicts") ?: JSONArray()
+            val raw=order.toString()
+            if((0 until conflicts.length()).none { conflicts.optString(it)==raw }) conflicts.put(raw)
+            owner.put("exit_financial_conflicts",conflicts);saveIntents(rows)
+            error("EXIT_FINANCIAL_CUMULATIVE_CONFLICT")
+        }
+        val receipt=result.getOrThrow()
+        owner.put("exit_financial_receipt",receipt).put("executed_qty",receipt.getString("quantity"))
+            .put("exchange_order_id",receipt.getString("order_id"))
+        saveIntents(rows)
+    }
+
+    private fun certifyExitFinancialPage(adapter:BinanceUsdMFuturesTestnetAdapter,owner:JSONObject):String? {
+        owner.optString("exit_financial_observation_blocker").takeIf { it.isNotBlank() }?.let { return it }
+        val scope=exitFinancialScope(owner,adapter.entryFinancialAccountFingerprint()) ?: return "EXIT_TRADE_SCOPE_UNPROVEN"
+        if(entryFinancialLedger.proven(scope)) return null
+        val before=entryFinancialLedger.begin(scope)
+        if(before in FuturesEntryFinancial.permanent) return before
+        val raw=adapter.rawEntryTrades(scope.symbol,scope.orderId)
+        val rows=(0 until raw.length()).map { i -> raw.optJSONObject(i)?.let { row ->
+            FuturesEntryFinancial.keys.associateWith { key ->
+                when(val v=row.opt(key)) { is String -> v; is Byte,is Short,is Int,is Long -> v.toString(); else -> null }
+            }
+        } }
+        val reason=entryFinancialLedger.record(scope,rows,raw.toString())
+        return reason.takeIf { it.isNotEmpty() } ?: if(entryFinancialLedger.proven(scope)) null else "EXIT_TRADE_PAGE_CHANGED"
+    }
+
+    private fun needsEntryFinancialProof(owner:JSONObject):Boolean {
+        val values=listOf(owner.optString("actual_entry_executed_qty","0"),owner.optString("executed_qty","0"))
+        if(values.any { it.toBigDecimalOrNull()?.let { q -> q.signum()!=0 } ?: true }) return true
+        return owner.optString("intent_role","ENTRY")=="ENTRY" &&
+            campaignLifecycleStatus(owner) in setOf("OPEN_PROTECTED","POSITION_OPEN","EXIT_PENDING","FILL_CONFIRMATION_PENDING")
+    }
+
+    private fun entryFinancialScope(owner:JSONObject,account:String):FuturesEntryFinancialLedger.Scope? {
+        val receipt=owner.optJSONObject("entry_fill_observation_receipt") ?: return null
+        if(receipt.optString("status") !in setOf("FILLED","CANCELED","EXPIRED","EXPIRED_IN_MATCH")) return null
+        val side=when(owner.optString("direction")) { "LONG" -> "BUY"; "SHORT" -> "SELL"; else -> return null }
+        if(receipt.optString("symbol")!=owner.optString("symbol") || receipt.optString("side")!=side) return null
+        return runCatching { FuturesEntryFinancialLedger.Scope(account,owner.optString("symbol"),side,
+            owner.optString("client_id"),receipt.optString("order_id"),receipt.optString("quantity")).normalized() }.getOrNull()
+    }
+
+    private fun certifyEntryFinancialPage(adapter:BinanceUsdMFuturesTestnetAdapter,owner:JSONObject):String? {
+        val scope=entryFinancialScope(owner,adapter.entryFinancialAccountFingerprint()) ?: return "ENTRY_TRADE_SCOPE_UNPROVEN"
+        if(entryFinancialLedger.proven(scope)) return null
+        val before=entryFinancialLedger.begin(scope)
+        if(before in FuturesEntryFinancial.permanent) return before
+        val raw=adapter.rawEntryTrades(scope.symbol,scope.orderId)
+        val rows=(0 until raw.length()).map { i -> raw.optJSONObject(i)?.let { row ->
+            FuturesEntryFinancial.keys.associateWith { key ->
+                // JSON binary floating-point or null is not an exact monetary receipt.
+                when(val v=row.opt(key)) { is String -> v; is Byte,is Short,is Int,is Long -> v.toString(); else -> null }
+            }
+        } }
+        val reason=entryFinancialLedger.record(scope,rows,raw.toString())
+        return reason.takeIf { it.isNotEmpty() } ?: if(entryFinancialLedger.proven(scope)) null else "ENTRY_TRADE_PAGE_CHANGED"
+    }
+
+    private fun entryFinancialAdmissionBlocker(rows:JSONArray,adapter:BinanceUsdMFuturesTestnetAdapter):String? {
+        return runCatching {
+            val account=adapter.entryFinancialAccountFingerprint()
+            entryFinancialLedger.blocker(account)?.let { return it }
+            val active=(0 until rows.length()).map { rows.optJSONObject(it) ?: error("ENTRY_TRADE_LEDGER_UNPROVEN") }
+            for(owner in active.filter { it.optString("intent_role")=="EXIT" }) {
+                owner.optString("exit_financial_observation_blocker").takeIf { it.isNotBlank() }?.let { return it }
+                if(needsExitFinancialProof(owner)) {
+                    val scope=exitFinancialScope(owner,account) ?: return "EXIT_TRADE_SCOPE_UNPROVEN"
+                    if(!entryFinancialLedger.proven(scope)) return "EXIT_TRADE_PAGE_INCOMPLETE"
+                }
+            }
+            val owners=active.filter { it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it) }
+            val ids=owners.map { it.optString("client_id") }.toSet()
+            val relevant=owners+active.filter { it.optString("intent_role")=="ADD_ON" && it.optString("entry_client_id") in ids }
+            for(owner in relevant) if(needsEntryFinancialProof(owner)) {
+                val scope=entryFinancialScope(owner,account) ?: return "ENTRY_TRADE_SCOPE_UNPROVEN"
+                if(!entryFinancialLedger.proven(scope)) return "ENTRY_TRADE_PAGE_INCOMPLETE"
+            }
+            null
+        }.getOrElse { "ENTRY_TRADE_LEDGER_UNPROVEN" }
+    }
+
+    /** Persist the observed child before cancellation or further signed GETs.
+     * Never lower a known cumulative quantity on a contradictory observation.
+     * The journal's conflict field remains a new-risk fence until qualified reconciliation.
+     */
+    private fun recordSignedEntryFillObservation(
+        rows: JSONArray, owner: JSONObject, order: JSONObject,
+        updateLegacyStatus: Boolean = true, extraBlocker: String? = null
+    ) {
+        val symbol=owner.optString("symbol")
+        val side=if(owner.optString("direction")=="LONG") "BUY" else "SELL"
+        val observed=FuturesCumulativeEntryFill(order.optString("orderId"),order.optString("executedQty"),
+            order.optString("avgPrice","0"),order.optString("status"))
+        val priorReceipt=owner.optJSONObject("entry_fill_observation_receipt")
+        val previous=priorReceipt?.let { FuturesCumulativeEntryFill(it.optString("order_id"),
+            it.optString("quantity"),it.optString("average"),it.optString("status")) }
+            ?: owner.optString("actual_entry_executed_qty").takeIf { it.isNotBlank() }?.let {
+                FuturesCumulativeEntryFill(owner.optString("actual_entry_order_id"),it,"0",
+                    owner.optString("actual_entry_order_status"))
+            }
+        val qty=observed.quantity.toBigDecimalOrNull()
+        val planned=owner.optString("quantity").toBigDecimalOrNull()
+        val otherKnown=owner.optString("executed_qty","0").toBigDecimalOrNull()
+        val direct=owner.optString("kind") in setOf(EntryKind.LIMIT.name,EntryKind.MARKET.name)
+        val blocker=owner.optString("entry_fill_observation_blocker").takeIf { it.isNotBlank() }
+            ?: extraBlocker
+            ?: (if (!signedFuturesEntryOrderIdentityMatches(order,symbol,side) ||
+                (direct && order.optString("clientOrderId")!=owner.optString("client_id")))
+                "ENTRY_FILL_IDENTITY_UNPROVEN" else null)
+            ?: futuresCumulativeEntryFillBlocker(previous,observed)
+            ?: (if (qty==null || planned==null || planned.signum()<=0 || qty>planned ||
+                otherKnown==null || otherKnown.signum()<0 || qty<otherKnown)
+                "ENTRY_FILL_QUANTITY_CONFLICT" else null)
+        val raw=JSONObject().put("order_id",observed.orderId).put("quantity",observed.quantity)
+            .put("average",observed.average).put("status",canonicalEntryFillStatus(observed.status))
+            .put("symbol",order.optString("symbol")).put("side",order.optString("side"))
+            .put("client_id",order.optString("clientOrderId"))
+        if (blocker!=null) {
+            val conflicts=owner.optJSONArray("entry_fill_observation_conflicts") ?: JSONArray()
+            if ((0 until conflicts.length()).none { conflicts.optJSONObject(it)?.toString()==raw.toString() })
+                conflicts.put(raw)
+            owner.put("entry_fill_observation_conflicts",conflicts).put("entry_fill_observation_blocker",blocker)
+            saveIntents(rows)
+            error(blocker)
+        }
+        // Bounded decimal validation above must precede conversion to plain strings.
+        val canonical=JSONObject(raw.toString()).put("quantity",checkNotNull(qty).stripTrailingZeros().toPlainString())
+            .put("average",observed.average.toBigDecimal().stripTrailingZeros().toPlainString())
+        val changed=priorReceipt?.toString()!=canonical.toString()
+        if (changed) {
+            val history=owner.optJSONArray("entry_fill_observation_history") ?: JSONArray()
+            if (priorReceipt != null && history.length()==0) history.put(JSONObject(priorReceipt.toString()))
+            history.put(JSONObject(canonical.toString()))
+            owner.put("entry_fill_observation_history",history)
+        }
+        owner.put("entry_fill_observation_receipt",canonical)
+            .put("actual_entry_order_id",observed.orderId)
+            .put("actual_entry_executed_qty",canonical.getString("quantity"))
+        if (updateLegacyStatus) owner.put("actual_entry_order_status",canonical.getString("status"))
+            .put("actual_entry_observed_at_ms",clock())
+        if (changed) saveIntents(rows)
     }
 
     private fun saveIntents(array: JSONArray, durableSnapshot: String = array.toString()) {

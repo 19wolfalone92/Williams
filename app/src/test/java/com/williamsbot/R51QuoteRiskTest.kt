@@ -29,7 +29,12 @@ class R51QuoteRiskTest {
         assertEquals("12.5000000100000000001",futuresQuoteRiskDecimal(a)?.toPlainString())
         assertEquals("QUOTE_RISK_LEDGER_ENTRY_CAP",
             futuresQuoteRiskTransportBlocker(JSONArray().put(a),"A","5000".toBigDecimal()))
+        // R81 strict admission contract: the historical R51 tolerance is
+        // retained in the pre-change evidence, not in new-risk authority.
         a.put("risk_quote_usdt","12.5000000100000000000")
+        assertEquals("QUOTE_RISK_LEDGER_ENTRY_CAP",
+            futuresQuoteRiskTransportBlocker(JSONArray().put(a),"A","5000".toBigDecimal()))
+        a.put("risk_quote_usdt","12.5")
         assertNull(futuresQuoteRiskTransportBlocker(JSONArray().put(a),"A","5000".toBigDecimal()))
     }
 
@@ -37,7 +42,7 @@ class R51QuoteRiskTest {
         val rows=JSONArray().put(row("A",10.0,5000.0)).put(row("B",10.0,5000.0))
             .put(row("C",10.0,5000.0))
         assertNull(futuresQuoteRiskTransportBlocker(rows,"C","5000".toBigDecimal()))
-        // Existing 1e-8 quote tolerance is unchanged.
+        // R81: even the smallest positive represented excess cannot authorize new risk.
         assertEquals("QUOTE_RISK_LEDGER_PORTFOLIO_CAP",
             futuresQuoteRiskTransportBlocker(rows,"C","4999.9999983333333333333".toBigDecimal()))
     }
