@@ -989,6 +989,85 @@ class NativeFuturesCoordinatorLifecycleTest {
         return coordinator to exchange
     }
 
+    @Test fun r85IncompleteEntryTradePageKeepsStopAndBlocksRiskUntilExactReceiptArrives() {
+        for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val journal=Journal()
+            val exchange=Exchange(direction)
+            val coordinator=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            assertTrue(coordinator.reconcile().getBoolean("ok"))
+            val initial=plan(direction)
+            assertTrue(coordinator.submitPendingEntry(initial).getBoolean("accepted"))
+            exchange.fill(fraction=0.4, childClientId="R85_ACTUAL_CHILD")
+            val receipt=exchange.tradeFills.getJSONObject(0).toString()
+            exchange.tradePageTransform={ _, _ -> JSONArray() }
+            val blocked=coordinator.reconcile()
+            assertFalse(blocked.toString(),blocked.getBoolean("ok"))
+            assertEquals("ENTRY_TRADE_PAGE_INCOMPLETE",blocked.getString("actual_risk_audit_blocker"))
+            assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
+            assertEquals("CANCELED",exchange.orders.getValue("42").getString("status"))
+            val stop=exchange.algos.values.single { it.optBoolean("closePosition") && it.optString("algoStatus")=="NEW" }
+            assertEquals("PROTECTED",coordinator.intentsSnapshot().getJSONObject(0).getString("protection_status"))
+            assertTrue(isFullPositionFuturesStop(stop,"BTCUSDT",direction.name,"0.4".toBigDecimal(),exchange.mark))
+            val before=exchange.requests.count { it.method=="POST" }
+            exchange.tradePageTransform=null
+            val restored=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            val recovered=restored.reconcile()
+            assertTrue(recovered.toString(),recovered.getBoolean("ok"))
+            assertEquals("OPEN_PROTECTED",restored.state.name)
+            assertEquals(before,exchange.requests.count { it.method=="POST" })
+            assertEquals(receipt,exchange.tradeFills.getJSONObject(0).toString())
+            assertEquals(1,exchange.tradeFills.length())
+        }
+    }
+
+    @Test fun r85MissingCommissionDoesNotBecomeAZeroFeeProof() {
+        for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val journal=Journal(); val exchange=Exchange(direction)
+            val coordinator=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            assertTrue(coordinator.reconcile().getBoolean("ok"))
+            assertTrue(coordinator.submitPendingEntry(plan(direction)).getBoolean("accepted"))
+            exchange.fill()
+            exchange.tradePageTransform={ _, page ->
+                page.getJSONObject(0).remove("commission")
+                page
+            }
+            val blocked=coordinator.reconcile()
+            assertFalse(blocked.toString(),blocked.getBoolean("ok"))
+            assertEquals("ENTRY_TRADE_ROW_UNPROVEN",blocked.getString("actual_risk_audit_blocker"))
+            assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
+            assertEquals("PROTECTED",coordinator.intentsSnapshot().getJSONObject(0).getString("protection_status"))
+            assertTrue(exchange.tradeFills.getJSONObject(0).getString("commission").toBigDecimal().signum()>0)
+            assertEquals(2,exchange.posts("/fapi/v1/algoOrder"))
+            assertEquals(0,exchange.posts("/fapi/v1/order"))
+        }
+    }
+
+    @Test fun r85IncompleteExitTradePageCannotAuthorizeNewRiskOrReplayTheExit() {
+        for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val journal=Journal(); val (coordinator,exchange)=open(direction,journal=journal)
+            exchange.tradePageTransform={ params,page -> if(params["orderId"]!="42") JSONArray() else page }
+            val result=coordinator.closePosition("BTCUSDT",direction,"1","W2X_R85_EXIT","MANUAL_EXIT")
+            assertFalse(result.toString(),result.getBoolean("ok"))
+            assertTrue(result.toString(),result.getBoolean("flat_confirmed"))
+            assertEquals("ENTRY_TRADE_PAGE_INCOMPLETE",result.getString("blocker"))
+            assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
+            assertEquals(0.0,exchange.quantity,0.0)
+            assertEquals(2,exchange.tradeFills.length())
+            assertEquals(1,exchange.posts("/fapi/v1/order"))
+            val ledger=exchange.tradeFills.toString()
+            exchange.tradePageTransform=null
+            val restored=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+            val recovered=restored.reconcile()
+            assertTrue(recovered.toString(),recovered.getBoolean("ok"))
+            assertTrue(restored.status().getBoolean("ready_for_new_entry"))
+            assertEquals(1,exchange.posts("/fapi/v1/order"))
+            assertEquals(ledger,exchange.tradeFills.toString())
+            val exit=exchange.tradeFills.getJSONObject(1)
+            assertEquals(0,exit.getString("realizedPnl").toBigDecimal().compareTo("1".toBigDecimal()))
+            assertTrue(exit.getString("commission").toBigDecimal().signum()>0)
+        }
+    }
+
     @Test fun displayProtectionUsesSignedGetsWithoutChangingExecutionStateOrProofs() {
         for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             val (coordinator, exchange) = open(direction)

@@ -128,19 +128,23 @@ internal class NativeReconciliationQualification(
         val px = order.getString("avgPrice").toBigDecimal()
         val orderId = order.getString("orderId")
         check(q.signum() > 0 && px.signum() > 0 && order.getString("status") == "FILLED")
-        check((0 until peer.tradeFills.length()).none { peer.tradeFills.getJSONObject(it).getString("orderId") == orderId })
+        // The shared peer now emits execution receipts at the mutation
+        // boundary. Independently validate its exact financial result; do not
+        // inject a second receipt or count its fee twice.
+        val receipt = (0 until peer.tradeFills.length()).map { peer.tradeFills.getJSONObject(it) }
+            .single { it.getString("orderId") == orderId }
+        check(receipt.getString("symbol") == peer.symbol && receipt.getString("side") == order.getString("side"))
+        check(receipt.getString("positionSide") == "BOTH" && receipt.getString("commissionAsset") == "USDT")
+        check(receipt.getString("qty").toBigDecimal().compareTo(q) == 0 &&
+            receipt.getString("price").toBigDecimal().compareTo(px) == 0)
         val fee = q * px * feeRate
         val entry = peer.entry.toString().toBigDecimal()
         val pnl = if (isEntry) decimalZero else q * (if (writerDirection!!.name == "LONG") px - entry else entry - px)
+        check(receipt.getString("commission").toBigDecimal().compareTo(fee) == 0 &&
+            receipt.getString("realizedPnl").toBigDecimal().compareTo(pnl) == 0)
         fees += fee
         realized += pnl
         wallet = wallet + pnl - fee
-        peer.tradeFills.put(JSONObject().put("symbol", peer.symbol).put("orderId", orderId)
-            .put("id", (1000 + peer.tradeFills.length()).toString()).put("qty", q.toPlainString())
-            .put("price", px.toPlainString()).put("quoteQty", (q * px).toPlainString())
-            .put("realizedPnl", pnl.toPlainString()).put("commission", fee.toPlainString())
-            .put("commissionAsset", "USDT").put("buyer", order.getString("side") == "BUY")
-            .put("side", order.getString("side")).put("positionSide", "BOTH").put("time", System.currentTimeMillis()))
     }
     private val lock = Any()
     private val journal = mutableListOf<JSONObject>()

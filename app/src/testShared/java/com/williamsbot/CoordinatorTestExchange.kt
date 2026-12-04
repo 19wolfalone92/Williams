@@ -9,6 +9,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.MediaType.Companion.toMediaType
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
 
 /** Shared deterministic exchange peer for JVM and actual Android instrumentation.
  * Every request is intercepted; no network or credentials are used. */
@@ -17,6 +18,32 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
     val algos = linkedMapOf<String, JSONObject>()
     val orders = linkedMapOf<String, JSONObject>()
     val tradeFills = JSONArray()
+    // Faults alter the returned page only; the modeled exchange's execution
+    // ledger remains immutable. No trade may be manufactured during a GET.
+    var tradePageTransform: ((Map<String, String>, JSONArray) -> JSONArray)? = null
+    private val executionFeeRate = BigDecimal("0.0004")
+
+    private fun recordExecution(order: JSONObject, realizedPnl: BigDecimal = BigDecimal.ZERO) {
+        val q = order.getString("executedQty").toBigDecimal()
+        if (q.signum() == 0) return
+        val price = order.getString("avgPrice").toBigDecimal()
+        val orderId = order.getString("orderId")
+        check(q.signum() > 0 && price.signum() > 0 && orderId.toLong() > 0L)
+        check(order.getString("symbol") == symbol && order.getString("positionSide") == "BOTH")
+        check(order.getString("side") in setOf("BUY", "SELL"))
+        val existing = (0 until tradeFills.length()).map { tradeFills.getJSONObject(it) }
+        // Each modeled mutation below emits one individual fill. A duplicate
+        // order execution is a fixture error, never a second financial effect.
+        check(existing.none { it.optString("symbol") == symbol && it.optString("orderId") == orderId })
+        val tradeId = Math.addExact(maxOf(999L, existing.maxOfOrNull { it.getString("id").toLong() } ?: 0L), 1L)
+        val notional = q * price
+        tradeFills.put(JSONObject().put("symbol", symbol).put("side", order.getString("side"))
+            .put("positionSide", "BOTH").put("orderId", orderId).put("id", tradeId.toString())
+            .put("time", System.currentTimeMillis()).put("qty", q.toPlainString())
+            .put("price", price.toPlainString()).put("quoteQty", notional.toPlainString())
+            .put("commission", (notional * executionFeeRate).toPlainString()).put("commissionAsset", "USDT")
+            .put("realizedPnl", realizedPnl.toPlainString()).put("buyer", order.getString("side") == "BUY"))
+    }
     var quantity = 0.0
     var entry = if (direction == NativeFuturesCampaignCoordinator.Direction.LONG) 101.0 else 99.0
     var mark = 100.0
@@ -98,8 +125,15 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
                 it.optString("status") in setOf("NEW", "PARTIALLY_FILLED") &&
                     (p["symbol"] == null || it.optString("symbol") == p["symbol"])
             }.map { JSONObject(it.toString()).apply { if (!has("price")) put("price", "0") } })
-            "/fapi/v1/userTrades" -> JSONArray((0 until tradeFills.length()).map { tradeFills.getJSONObject(it) }
-                .filter { p["orderId"]==null || it.optString("orderId")==p["orderId"] })
+            "/fapi/v1/userTrades" -> {
+                val page = JSONArray((0 until tradeFills.length()).map { tradeFills.getJSONObject(it) }
+                    .filter { (p["symbol"] == null || it.optString("symbol") == p["symbol"]) &&
+                        (p["orderId"] == null || it.optString("orderId") == p["orderId"]) }
+                    .filter { it.optLong("time") >= (p["startTime"]?.toLongOrNull() ?: Long.MIN_VALUE) &&
+                        it.optLong("time") <= (p["endTime"]?.toLongOrNull() ?: Long.MAX_VALUE) }
+                    .take(p["limit"]?.toIntOrNull() ?: 1000).map { JSONObject(it.toString()) })
+                tradePageTransform?.invoke(p, page) ?: page
+            }
             "/fapi/v1/openAlgoOrders" -> JSONArray(algos.values.filter {
                 it.optString("algoStatus") == "NEW" && (p["symbol"] == null || it.optString("symbol") == p["symbol"])
             }.map { JSONObject(it.toString()).apply {
@@ -157,20 +191,22 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
             }
             "/fapi/v1/order" -> if (request.method == "POST" && p["reduceOnly"]!="true") {
                 check(quantity==0.0 || p["side"]==if(quantity>0) "BUY" else "SELL")
-                val added=p.getValue("quantity").toDouble()*additionFraction
+                val executed=p.getValue("quantity").toBigDecimal()*additionFraction.toString().toBigDecimal()
+                val added=executed.toDouble()
                 val id=(100+orders.size).toString()
                 val old=kotlin.math.abs(quantity)
                 entry=(entry*old+mark*added)/(old+added)
-                quantity=(quantity.toString().toBigDecimal()+(if(p["side"]=="BUY") added else -added).toString().toBigDecimal()).toDouble()
+                quantity=(quantity.toString().toBigDecimal()+(if(p["side"]=="BUY") executed else -executed)).toDouble()
                 // Signed Binance GET /fapi/v1/order provides the actual
                 // one-way positionSide. Our mock must not omit this field,
                 // or a legitimate signed entry fill will fail the new P0
                 // identity check because the fixture is incomplete.
                 val row=JSONObject(p).put("orderId",id).put("status",if(additionFraction==1.0) "FILLED" else "PARTIALLY_FILLED")
                     .put("clientOrderId",p.getValue("newClientOrderId")).put("origQty",p.getValue("quantity"))
-                    .put("executedQty",added.toString()).put("avgPrice",mark.toString())
+                    .put("executedQty",executed.toPlainString()).put("avgPrice",mark.toString())
                     .put("positionSide","BOTH")
                 orders[id]=row
+                recordExecution(row)
                 if(loseAdditionReply) { code=503;JSONObject().put("code",-1000).put("msg","lost addition reply") } else row
             } else if (request.method == "POST") {
                 check(p["reduceOnly"] == "true")
@@ -178,12 +214,17 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
                 val requested=p.getValue("quantity").toDouble()
                 check(requested<=kotlin.math.abs(quantity))
                 val exitId=(90+orders.size).toString()
+                val executed=p.getValue("quantity").toBigDecimal()*closeFraction.toString().toBigDecimal()
+                val signedDirection=if(quantity>0) BigDecimal.ONE else BigDecimal.ONE.negate()
+                val pnl=executed*(mark.toString().toBigDecimal()-entry.toString().toBigDecimal())*signedDirection
                 val row = JSONObject(p).put("orderId", exitId).put("status", closeStatus)
                     .put("clientOrderId", p.getValue("newClientOrderId"))
                     .put("origQty", requested.toString())
-                    .put("executedQty", (requested * closeFraction).toString()).put("avgPrice", mark.toString())
+                    .put("executedQty", executed.toPlainString()).put("avgPrice", mark.toString())
+                    .put("positionSide", "BOTH")
                 orders[exitId] = row
-                quantity=(quantity.toString().toBigDecimal()-(if(quantity>0) 1 else -1).toBigDecimal()*requested.toString().toBigDecimal()*closeFraction.toString().toBigDecimal()).toDouble()
+                quantity=(quantity.toString().toBigDecimal()-signedDirection*executed).toDouble()
+                recordExecution(row,pnl)
                 if (loseCloseReply) { code = 503; JSONObject().put("code", -1000).put("msg", "lost close reply") } else row
             } else {
                 orders.values.singleOrNull { it.optString("orderId") == p["orderId"] ||
@@ -216,6 +257,7 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
             .put("status", if (fraction == 1.0) "FILLED" else "PARTIALLY_FILLED")
             .put("origQty", pending.getString("quantity")).put("executedQty", kotlin.math.abs(quantity).toString())
             .put("side", pending.getString("side")).put("avgPrice", entry.toString()).put("reduceOnly",false).put("positionSide","BOTH")
+        recordExecution(orders.getValue(childOrderId))
     }
     fun fillAddition(clientId:String) {
         val parent=algos.values.single { it.optString("clientAlgoId")==clientId }
@@ -227,6 +269,7 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
         orders[id]=JSONObject().put("symbol",symbol).put("orderId",id).put("clientOrderId",clientId)
             .put("status","FILLED").put("origQty",qty.toString()).put("executedQty",qty.toString())
             .put("side",parent.getString("side")).put("avgPrice",price.toString()).put("reduceOnly",false).put("positionSide","BOTH")
+        recordExecution(orders.getValue(id))
     }
     fun posts(path: String) = requests.count { it.method == "POST" && it.url.encodedPath == path }
     fun adapter(admission: () -> Unit = {}) = BinanceUsdMFuturesTestnetAdapter("key", "secret", client,

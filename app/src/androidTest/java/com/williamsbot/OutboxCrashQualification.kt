@@ -54,7 +54,8 @@ internal class OutboxCrashQualification(private val app: Context, args: Bundle) 
             .put("other_posts",otherPosts).put("deletes",deletes)
             .put("quantity",peer.quantity).put("entry",peer.entry).put("mark",peer.mark)
             .put("leverage",peer.leverage)
-            .put("algos",rowArray(peer.algos.values)).put("orders",rowArray(peer.orders.values)))
+            .put("algos",rowArray(peer.algos.values)).put("orders",rowArray(peer.orders.values))
+            .put("trade_fills",JSONArray(peer.tradeFills.toString())))
     }
     private fun restorePeer() {
         val saved=read(peerFile)
@@ -70,6 +71,10 @@ internal class OutboxCrashQualification(private val app: Context, args: Bundle) 
             val row=saved.getJSONArray("orders").getJSONObject(i)
             peer.orders[row.getString("orderId")]=row
         }
+        // A new Android process must see the same exchange trade history.
+        // A missing snapshot is not replaced with synthetic financial evidence.
+        val trades=saved.getJSONArray("trade_fills")
+        for (i in 0 until trades.length()) peer.tradeFills.put(trades.getJSONObject(i))
     }
     private fun snapshot()=store.readVersionedState(key)
     private fun row(value:String?):JSONObject? = JSONArray(value ?: "[]").optJSONObject(0)
