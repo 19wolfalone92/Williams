@@ -52,6 +52,19 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
+      - name: Verify frozen R84 product tree (CI-only overlay excluded)
+        run: |
+          set -euo pipefail
+          index=$(mktemp)
+          rm "$index"
+          export GIT_INDEX_FILE="$index"
+          trap 'rm -f "$index"' EXIT
+          git fetch --no-tags --depth=1 origin 1bd5a3567b5158f2931220b8b8fdca664f8b4206
+          git read-tree HEAD
+          git update-index --cacheinfo 100644,6adfde01b32dceabe7e0f481bcb4cd89ce09480c,.github/workflows/android-apk.yml
+          product_tree=$(git write-tree)
+          test "$product_tree" = fa1d16115013c58a460da5f819957f6f7a068e79
+          echo "R84_PRODUCT_TREE=$product_tree"
       - name: Archive exact source tree and R62 patch
         run: |
           set -euo pipefail
@@ -287,7 +300,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [33, 34, 35, 36]
+        api: [33, 34, 35, 36, 37]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v6
@@ -342,6 +355,17 @@ jobs:
           adb install -r -t smoke-test-apk/app-debug-androidTest.apk
           adb shell am instrument -w com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/history-sqlite.txt
           grep -qx HISTORY_SQLITE_PASS <(tr -d '\r' < build/emulator-smoke/history-sqlite.txt)
+      - name: R83 financial ledger on actual disposable Android SQLite
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb shell am force-stop com.williamsbot.debug
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          adb shell am instrument -w -e r83_mode financial_sqlite com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r83-financial-sqlite.txt
+          grep -qx R83_FINANCIAL_SQLITE_PASS <(tr -d '\r' < build/emulator-smoke/r83-financial-sqlite.txt)
       - name: Actual Android process termination and SQLite outbox recovery
         if: matrix.api == 35
         timeout-minutes: 8
