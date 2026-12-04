@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [main, master, futures-williams-campaign]
+    branches: [main, master, futures-williams-campaign, qualification/r85-r84-android-20261204]
     paths:
       - 'app/**'
       - '*.gradle.kts'
@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
-      - name: Verify frozen R84 product tree (CI-only overlay excluded)
+      - name: Verify frozen R84 product tree and exact R85 fixture-only overlay
         run: |
           set -euo pipefail
           index=$(mktemp)
@@ -60,11 +60,26 @@ jobs:
           export GIT_INDEX_FILE="$index"
           trap 'rm -f "$index"' EXIT
           git fetch --no-tags --depth=1 origin 1bd5a3567b5158f2931220b8b8fdca664f8b4206
+          git fetch --no-tags --depth=1 origin 56105805681489a20bb66d6e9528ed1d5e0ee658
+          test "$(git rev-parse FETCH_HEAD^{tree})" = fa1d16115013c58a460da5f819957f6f7a068e79
           git read-tree HEAD
+          # Exact allowlist: each approved fixture byte must match; no blanket
+          # exclusion of tests, source directories or production Kotlin.
+          restore_fixture() {
+            local path="$1" before="$2" after="$3"
+            test "$(git rev-parse HEAD:"$path")" = "$after"
+            test "$(git rev-parse 56105805681489a20bb66d6e9528ed1d5e0ee658:"$path")" = "$before"
+            git update-index --cacheinfo "100644,$before,$path"
+          }
+          restore_fixture app/src/androidTest/java/com/williamsbot/NativeReconciliationQualification.kt ead9686a72202e4816c2ba1484f150dcde40ef22 297d6e1c8f38d9d6e588ef82b053ed1509e6dd0c
+          restore_fixture app/src/androidTest/java/com/williamsbot/OutboxCrashQualification.kt c562af465c622743190d0dfae0eeb521747d1e37 f6464fb15a85fe510612ba8c3dc008ef2b922e47
+          restore_fixture app/src/test/java/com/williamsbot/NativeFuturesCoordinatorLifecycleTest.kt 65a08581bda457fc001052a16b39ecb113cd2f21 29a898d72b22b7438ecb02c6719e0ab3091e8456
+          restore_fixture app/src/testShared/java/com/williamsbot/CoordinatorTestExchange.kt 3cd4b6d32b25af232ed6af88a50f9ead1f93213d 2b6d261eb14a806f1e89d1e1752d09bd31d40981
           git update-index --cacheinfo 100644,6adfde01b32dceabe7e0f481bcb4cd89ce09480c,.github/workflows/android-apk.yml
           product_tree=$(git write-tree)
           test "$product_tree" = fa1d16115013c58a460da5f819957f6f7a068e79
           echo "R84_PRODUCT_TREE=$product_tree"
+          echo "R85_FIXTURE_OVERLAY_VERIFIED=4"
       - name: Archive exact source tree and R62 patch
         run: |
           set -euo pipefail
