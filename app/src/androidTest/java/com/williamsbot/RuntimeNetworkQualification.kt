@@ -206,7 +206,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         }
     }
     private fun price(s:String)=tape?.price(s,now()) ?: prices.getValue(s)
-    private fun mark(s:String)=tape?.price(s,now(),true) ?: prices.getValue(s)
+    private fun mark(s:String,at:Long)=tape?.price(s,at,true) ?: prices.getValue(s)
     private fun reply(r:Request, value:Any, code:Int=200):Response =
         Response.Builder().request(r).protocol(Protocol.HTTP_1_1).code(code).message("isolated R63")
             .body(value.toString().toResponseBody("application/json".toMediaType())).build()
@@ -529,7 +529,21 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             reply(r,if(s in symbols) ticker(s!!) else JSONArray(symbols.map(::ticker)))
                         "/fapi/v1/ticker/bookTicker" -> reply(r,if(s in symbols) book(s!!) else JSONArray(symbols.map(::book)))
                         "/fapi/v1/depth" -> if(s in symbols) reply(r,snapshotBook(s!!)) else reply(r,JSONObject(),400)
-                        "/fapi/v1/premiumIndex" -> if(s in symbols) reply(r,JSONObject().put("symbol",s).put("markPrice",mark(s!!))) else reply(r,JSONArray())
+                        "/fapi/v1/premiumIndex" -> {
+                            if(s!=null && s !in symbols) reply(r,JSONObject().put("code",-1121),400)
+                            else {
+                                // The shared transport lock pins the observation for every symbol.
+                                val at=row.getLong("at")
+                                val quotes=r86PremiumIndexRows(s,symbols) { symbol -> mark(symbol,at) }
+                                val payload=if(s==null) JSONArray(quotes.map { JSONObject(it) })
+                                    else JSONObject(quotes.single())
+                                row.put("projection_response",payload)
+                                    .put("quote_observed_at_ms",at)
+                                    .put("quote_source",if(tape!=null) "CLOSED_MARK_M5_TAPE" else "MODELED_H1_PROXY")
+                                    .put("source_sha256",if(lifecycle) tapeSha else JSONObject.NULL)
+                                reply(r,payload)
+                            }
+                        }
                         "/fapi/v1/exchangeInfo" -> {
                             // Existing modeled metadata is not evidence of live Binance filters.
                             val all=JSONArray()

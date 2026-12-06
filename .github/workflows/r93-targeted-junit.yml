@@ -1,0 +1,78 @@
+name: R93 targeted Android JUnit (manual qualification only)
+on:
+  workflow_dispatch:
+    inputs:
+      expected_tree:
+        description: Exact authorized candidate Git tree
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  targeted-junit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify authorized tree
+        env:
+          EXPECTED_TREE: ${{ inputs.expected_tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git rev-parse HEAD HEAD^{tree} | tee r93-source-identity.txt
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.14.6"
+          validate-wrappers: false
+      - name: Verify environment
+        run: |
+          set -euo pipefail
+          java -version 2>&1 | tee r93-java.txt
+          grep -E 'version "17([.]|")' r93-java.txt
+          gradle --version | tee r93-gradle.txt
+          grep -Fx "Gradle 8.14.6" r93-gradle.txt
+          test -f "${ANDROID_HOME:?}/platforms/android-36/android.jar"
+          test -d "$ANDROID_HOME/build-tools/36.0.0"
+          grep -F 'version "8.13.2"' build.gradle.kts
+      - name: Run exact nine original JUnit tests
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:testDebugUnitTest --stacktrace \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingValidMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingEmptyMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingNonNumericMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingNegativeMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedValidMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedEmptyMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedNonNumericMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedNegativeMark' \
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90StopComparisonDetectsSameIdPriceAndQuantityMutation'
+      - name: Require actual JUnit XML results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET, json
+          expected = ['r90PendingValidMark', 'r90PendingEmptyMark', 'r90PendingNonNumericMark', 'r90PendingNegativeMark', 'r90OpenProtectedValidMark', 'r90OpenProtectedEmptyMark', 'r90OpenProtectedNonNumericMark', 'r90OpenProtectedNegativeMark', 'r90StopComparisonDetectsSameIdPriceAndQuantityMutation']
+          records = []
+          for p in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml'):
+              for c in ET.parse(p).getroot().iter('testcase'):
+                  if c.get('classname') == 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest':
+                      records.append({'name':c.get('name'),'class':c.get('classname'),'seconds':c.get('time'),'xml':str(p),'failures':len(c.findall('failure'))+len(c.findall('error')),'skipped':len(c.findall('skipped'))})
+          pathlib.Path('r93-junit-results.json').write_text(json.dumps(records,indent=2))
+          assert sorted(x['name'] for x in records)==sorted(expected), 'Missing/extra/duplicate executed tests'
+          assert all(not x['failures'] and not x['skipped'] for x in records), 'Failures or skips'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r93-targeted-junit-evidence
+          if-no-files-found: warn
+          path: |
+            app/build/test-results/testDebugUnitTest/
+            r93-*.txt
+            r93-junit-results.json
