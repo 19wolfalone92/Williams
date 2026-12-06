@@ -2,7 +2,7 @@ name: Williams Campaign CI
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!qualification/r94-android-junit-20261206"]
   pull_request:
     branches: ["**"]
   workflow_dispatch:
