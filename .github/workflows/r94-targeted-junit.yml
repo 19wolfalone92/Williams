@@ -1,0 +1,108 @@
+name: R94 targeted Android JUnit
+on:
+  push:
+    branches:
+      - qualification/r94-android-junit-20261206
+    paths:
+      - .github/workflows/r94-targeted-junit.yml
+permissions:
+  contents: read
+jobs:
+  targeted-junit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the exact authorized R93 candidate
+        run: |
+          set -euo pipefail
+          candidate=$(git rev-parse "$GITHUB_SHA^2")
+          git checkout --detach "$candidate"
+          tree=$(git rev-parse HEAD^{tree})
+          test "$tree" = f9c7da5af1005b8ec00e531e02cc4b92fb38154c
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'trigger_commit=%s\ncandidate_commit=%s\ncandidate_tree=%s\n' \
+            "$GITHUB_SHA" "$candidate" "$tree" | tee r94-source-identity.txt
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.14.6"
+          validate-wrappers: false
+          cache-read-only: true
+      - name: Verify environment
+        run: |
+          set -euo pipefail
+          java -version 2>&1 | tee r94-java.txt
+          grep -E 'version "17([.]|")' r94-java.txt
+          gradle --version | tee r94-gradle.txt
+          grep -Fx "Gradle 8.14.6" r94-gradle.txt
+          sdk=${ANDROID_HOME:?}
+          if [[ ! -f "$sdk/platforms/android-36/android.jar" || ! -d "$sdk/build-tools/36.0.0" ]]; then
+            timeout 300 sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0'
+          fi
+          test -f "$sdk/platforms/android-36/android.jar"
+          {
+            printf 'runner=%s image=%s image_version=%s\n' "$RUNNER_OS" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            cat "$sdk/platforms/android-36/source.properties"
+            cat "$sdk/build-tools/36.0.0/source.properties"
+            grep -F 'com.android.application") version "8.13.2"' build.gradle.kts
+            grep -F 'compileSdk = 36' app/build.gradle.kts
+          } | tee r94-sdk.txt
+      - name: Run exact nine original JUnit tests
+        run: |
+          set -euo pipefail
+          tests=(
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingValidMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingEmptyMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingNonNumericMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90PendingNegativeMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedValidMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedEmptyMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedNonNumericMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90OpenProtectedNegativeMark'
+            --tests 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest.r90StopComparisonDetectsSameIdPriceAndQuantityMutation'
+          )
+          set +e
+          gradle --no-daemon --max-workers=2 :app:testDebugUnitTest --stacktrace "${tests[@]}" \
+            2>&1 | tee r94-gradle-test-attempt-1.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [[ "$status" != 0 ]] && grep -Eqi '429 Too Many Requests|HTTP[^[:alnum:]]*429|status code 429' r94-gradle-test-attempt-1.log \
+            && ! compgen -G 'app/build/test-results/testDebugUnitTest/TEST-*.xml' >/dev/null; then
+            sleep 15
+            gradle --no-daemon --max-workers=2 :app:testDebugUnitTest --stacktrace "${tests[@]}" \
+              2>&1 | tee r94-gradle-test-attempt-2.log
+          else
+            exit "$status"
+          fi
+      - name: Require actual JUnit XML results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET, json
+          expected = ['r90PendingValidMark', 'r90PendingEmptyMark', 'r90PendingNonNumericMark', 'r90PendingNegativeMark', 'r90OpenProtectedValidMark', 'r90OpenProtectedEmptyMark', 'r90OpenProtectedNonNumericMark', 'r90OpenProtectedNegativeMark', 'r90StopComparisonDetectsSameIdPriceAndQuantityMutation']
+          records = []
+          for p in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml'):
+              for c in ET.parse(p).getroot().iter('testcase'):
+                  if c.get('classname') == 'com.williamsbot.NativeFuturesCoordinatorLifecycleTest':
+                      records.append({'name':c.get('name'),'class':c.get('classname'),'seconds':c.get('time'),'xml':str(p),'failures':len(c.findall('failure'))+len(c.findall('error')),'skipped':len(c.findall('skipped'))})
+          pathlib.Path('r94-junit-results.json').write_text(json.dumps(records,indent=2))
+          assert sorted(x['name'] for x in records)==sorted(expected), 'Missing/extra/duplicate executed tests'
+          assert all(not x['failures'] and not x['skipped'] for x in records), 'Failures or skips'
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r94-targeted-junit-evidence
+          if-no-files-found: warn
+          path: |
+            app/build/test-results/testDebugUnitTest/
+            r94-*.txt
+            r94-junit-results.json
+            r94-gradle-test-attempt-*.log
