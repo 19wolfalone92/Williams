@@ -388,10 +388,12 @@ def test_causal_pending_reanchor_is_confirmed_only_after_new_arm(side, case):
     old = SignalSpec.new(symbol=symbol, side=side, signal_type=SignalType.FRACTAL,
         role=SignalRole.ENTRY, timeframe="1h", signal_bar_time_ms=start-3*H1_MS,
         trigger_price=old_trigger, protective_reference=old_stop,
+        setup_context={"fractal_center_time_ms":start-5*H1_MS},
         expires_at_ms=now if case == "EXPIRED_OLD" else now+H1_MS)
     new = SignalSpec.new(symbol=symbol, side=side, signal_type=SignalType.FRACTAL,
         role=SignalRole.ENTRY, timeframe="1h", signal_bar_time_ms=start,
-        trigger_price=new_trigger, protective_reference=new_stop)
+        trigger_price=new_trigger, protective_reference=new_stop,
+        setup_context={"fractal_center_time_ms":start-2*H1_MS})
     sim = PortfolioSimulator(symbols=[symbol], data={symbol: {"contract": prices,
         "mark": {"mark_"+k: v for k,v in prices.items()}, "h1_close_rows": {}}},
         timeline=np.array([start, now]), signals_by_index={symbol: {}}, funding_by_index={symbol: {}},

@@ -18,6 +18,26 @@ import java.util.concurrent.atomic.AtomicReference
 
 private typealias Exchange = CoordinatorTestExchange
 
+// R90: only test-side projections/classifiers; no production dependency.
+private val r90StopFields=setOf("algoId","clientAlgoId","symbol","side","triggerPrice","quantity",
+    "closePosition","algoStatus","reduceOnly","orderType","positionSide","workingType","priceProtect","actualOrderId")
+private val r90CampaignFields=setOf("client_id","symbol","direction","campaign_status","order_status",
+    "protection_status","protection_client_id","protective_stop","initial_protective_stop",
+    "previous_protection_client_id","previous_protective_stop","quantity","entry_price","confirmed_position_qty",
+    "risk_quote_usdt","risk_pct","executed_qty")
+private fun r90StopDifferences(before:Map<String,Any>,after:Map<String,Any>):Set<String> =
+    (before.keys+after.keys).filter { before.containsKey(it)!=after.containsKey(it) || before[it]!=after[it] }.toSet()
+private fun r90OrderMutation(method:String,path:String):Boolean =
+    method.uppercase(java.util.Locale.US) in setOf("POST","DELETE") &&
+        path in setOf("/fapi/v1/order","/fapi/v1/algoOrder","/fapi/v1/batchOrders")
+private fun <T> r90AttemptSuffix(prefix:List<T>,observed:List<T>,all:List<T>):List<T> {
+    val before=prefix.size
+    check(all.take(before)==prefix) { "setup prefix changed" }
+    val suffix=all.drop(before)
+    check(suffix==observed && all.size==before+observed.size) { "LTC-only suffix differs from interceptor trace" }
+    return suffix
+}
+
 /** Real coordinator + real signed transport; only persistence/network peers are modeled. */
 class NativeFuturesCoordinatorLifecycleTest {
     /**
@@ -679,6 +699,195 @@ class NativeFuturesCoordinatorLifecycleTest {
             assertTrue(isEntryCampaignReserved(restarted.intentsSnapshot().getJSONObject(0)))
             assertEquals(1,exchange.posts("/fapi/v1/algoOrder"))
         }
+    }
+
+    /** Actual coordinator transitions, isolated exchange peer. Each JUnit method
+     * owns its journal, exchange and request trace. Prices are modeled, not R44-053. */
+    @Test fun r90PendingValidMark() = r90LtcMarkScenario(false,null)
+    @Test fun r90PendingEmptyMark() = r90LtcMarkScenario(false,"")
+    @Test fun r90PendingNonNumericMark() = r90LtcMarkScenario(false,"not-a-number")
+    @Test fun r90PendingNegativeMark() = r90LtcMarkScenario(false,"-1")
+    @Test fun r90OpenProtectedValidMark() = r90LtcMarkScenario(true,null)
+    @Test fun r90OpenProtectedEmptyMark() = r90LtcMarkScenario(true,"")
+    @Test fun r90OpenProtectedNonNumericMark() = r90LtcMarkScenario(true,"not-a-number")
+    @Test fun r90OpenProtectedNegativeMark() = r90LtcMarkScenario(true,"-1")
+
+    private fun r90LtcMarkScenario(openPosition:Boolean,fault:String?) {
+        val long=NativeFuturesCampaignCoordinator.Direction.LONG
+        val short=NativeFuturesCampaignCoordinator.Direction.SHORT
+        val journal=Journal()
+        val exchange=Exchange(long,"SOLUSDT")
+        val coordinator=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
+        assertTrue(coordinator.reconcile().getBoolean("ok"))
+        val ownerPlan=plan(long).copy(symbol="SOLUSDT",clientId="W2E_SOL_R88_OWNER")
+        val initial=coordinator.submitPendingEntry(ownerPlan)
+        assertTrue(initial.toString(),initial.getBoolean("accepted"))
+        assertEquals("ENTRY_PENDING",coordinator.state.name)
+        assertEquals("NEW",coordinator.intentsSnapshot().getJSONObject(0).getString("order_status"))
+        assertEquals(0.0,exchange.quantity,0.0)
+        if(openPosition) {
+            exchange.fill()
+            val reconciliation=coordinator.reconcile()
+            assertTrue(reconciliation.toString(),reconciliation.getBoolean("ok"))
+            assertEquals("OPEN_PROTECTED",coordinator.state.name)
+            assertEquals("PROTECTED",coordinator.intentsSnapshot().getJSONObject(0).getString("protection_status"))
+            assertTrue(exchange.quantity>0.0)
+        }
+        val ownerBefore=r90Intent(coordinator,"SOLUSDT")
+        assertTrue(isEntryCampaignReserved(ownerBefore))
+        val campaignBefore=r90Fields(ownerBefore,r90CampaignFields)
+        val solEntryBefore=r90SolEntry(exchange,ownerBefore,openPosition)
+        val stopBefore=r90OwnedProtection(exchange,ownerBefore,openPosition)
+        val expectedState=if(openPosition) "OPEN_PROTECTED" else "ENTRY_PENDING"
+        assertEquals(expectedState,coordinator.state.name)
+        val beforeQuantity=exchange.quantity
+        val modeledAlgosBefore=exchange.algos.size
+        exchange.r88QuoteUniverse=BinanceUsdMFuturesTestnetAdapter.APPROVED_SYMBOLS.sorted()
+        assertEquals(15,exchange.r88QuoteUniverse!!.size)
+        exchange.r88InvalidLtcMark=fault
+        val candidate=plan(short).copy(symbol="LTCUSDT",clientId="W2E_LTC_R88_CANDIDATE")
+        val prefix=exchange.requests.toList()
+        val observed=mutableListOf<Request>()
+        assertNull(exchange.beforeRequest)
+        exchange.beforeRequest={ request,_ -> observed.add(request) }
+        val decision=try { coordinator.submitPendingEntry(candidate) }
+            finally { exchange.beforeRequest=null }
+        val requests=r90AttemptSuffix(prefix,observed,exchange.requests)
+        assertTrue("setup must have included an order mutation",prefix.any { r90OrderMutation(it.method,it.url.encodedPath) })
+        val marginMarks=requests.filter { it.method=="GET" && it.url.encodedPath=="/fapi/v1/premiumIndex" &&
+            if(openPosition) it.url.queryParameter("symbol")=="LTCUSDT" else it.url.queryParameter("symbol")==null }
+        assertTrue("$expectedState/$fault: actual margin mark route not reached: $decision",marginMarks.isNotEmpty())
+        val newOrderMutations=requests.filter { r90OrderMutation(it.method,it.url.encodedPath) }
+        if(fault==null) {
+            assertTrue("positive control $expectedState: $decision",decision.getBoolean("accepted"))
+            assertTrue(marginMarks.size>=2)
+            assertEquals(1,newOrderMutations.size)
+            val entryPost=newOrderMutations.single()
+            assertEquals("POST",entryPost.method)
+            assertEquals("/fapi/v1/algoOrder",entryPost.url.encodedPath)
+            assertEquals("LTCUSDT",Exchange.params(entryPost)["symbol"])
+            assertEquals(candidate.clientId,Exchange.params(entryPost)["clientAlgoId"])
+            assertTrue(exchange.algos.values.any { it.optString("symbol")=="LTCUSDT" &&
+                it.optString("clientAlgoId")==candidate.clientId && it.optString("algoStatus")=="NEW" })
+            assertEquals(modeledAlgosBefore+1,exchange.algos.size)
+            val accepted=r90Intent(coordinator,"LTCUSDT")
+            assertTrue(accepted.getJSONObject("half_margin_proof").getBoolean("allowed"))
+            assertEquals("NEW",accepted.getString("order_status"))
+            assertTrue(isEntryCampaignReserved(accepted))
+        } else {
+            assertFalse("$expectedState/$fault: $decision",decision.getBoolean("accepted"))
+            assertTrue(decision.toString(),decision.getBoolean("safe_rejection"))
+            assertFalse(decision.getBoolean("order_mutation_attempted"))
+            val error=decision.getString("error")
+            assertTrue("$expectedState/$fault: $error",if(openPosition)
+                error.contains("Futures mark price response is malformed") || error.contains("Futures mark price is invalid")
+                else error.contains("FUTURES_HALF_MARGIN_UNKNOWN:NUMBER"))
+            assertTrue(newOrderMutations.isEmpty())
+            assertEquals(modeledAlgosBefore,exchange.algos.size)
+            val rejected=r90Intent(coordinator,"LTCUSDT")
+            assertEquals("REJECTED",rejected.getString("order_status"))
+            assertFalse(isEntryCampaignReserved(rejected))
+            val all=coordinator.intentsSnapshot()
+            assertFalse((0 until all.length()).map { all.getJSONObject(it) }.any {
+                it.optString("symbol")=="LTCUSDT" && isEntryCampaignReserved(it) })
+        }
+        assertEquals(beforeQuantity,exchange.quantity,0.0)
+        val retained=r90Intent(coordinator,"SOLUSDT")
+        assertEquals(ownerBefore.getString("client_id"),retained.getString("client_id"))
+        assertEquals(expectedState,campaignLifecycleStatus(retained))
+        assertTrue(isEntryCampaignReserved(retained))
+        assertEquals(campaignBefore,r90Fields(retained,r90CampaignFields))
+        assertEquals(solEntryBefore,r90SolEntry(exchange,retained,openPosition))
+        val stopAfter=r90OwnedProtection(exchange,retained,openPosition)
+        assertEquals("STOP presence",stopBefore==null,stopAfter==null)
+        if(stopBefore!=null) r90AssertStopUnchanged(stopBefore,requireNotNull(stopAfter))
+    }
+
+    private fun r90Intent(coordinator:NativeFuturesCampaignCoordinator,symbol:String):JSONObject {
+        val rows=coordinator.intentsSnapshot()
+        return (0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("symbol")==symbol }
+    }
+
+    // Copy scalar values, preserving absent keys, JSON null and actual value types.
+    // Never retain a reference to the mutable mock JSONObject.
+    private fun r90Fields(row:JSONObject,fields:Set<String>):Map<String,Any> =
+        fields.filter { row.has(it) }.associateWith { key ->
+            row.get(key).also { value ->
+                check(value is String || value is Boolean || value is Number || value===JSONObject.NULL) {
+                    "Expected scalar snapshot field $key"
+                }
+            }
+        }
+
+    private fun r90SolEntry(exchange:Exchange,owner:JSONObject,openPosition:Boolean):Map<String,Any> {
+        val entry=exchange.algos.values.single { it.getString("clientAlgoId")==owner.getString("client_id") }
+        assertEquals("SOLUSDT",entry.getString("symbol"))
+        assertEquals("BUY",entry.getString("side"))
+        assertEquals(if(openPosition) "FINISHED" else "NEW",entry.getString("algoStatus"))
+        assertFalse(entry.getBoolean("closePosition"))
+        assertFalse(entry.getBoolean("reduceOnly"))
+        assertEquals(openPosition,entry.getString("actualOrderId").isNotBlank())
+        return r90Fields(entry,r90StopFields)
+    }
+
+    private fun r90OwnedProtection(exchange:Exchange,owner:JSONObject,openPosition:Boolean):Map<String,Any>? {
+        val active=exchange.algos.values.filter { it.optString("symbol")=="SOLUSDT" &&
+            it.optString("algoStatus")=="NEW" && (it.optBoolean("closePosition") || it.optBoolean("reduceOnly")) }
+        if(!openPosition) {
+            assertEquals("NOT_SUBMITTED",owner.getString("protection_status"))
+            assertTrue(owner.optString("protection_client_id").isBlank())
+            assertTrue(active.isEmpty())
+            assertEquals("NEW",owner.getString("order_status"))
+            return null
+        }
+        assertEquals("PROTECTED",owner.getString("protection_status"))
+        val id=owner.getString("protection_client_id")
+        assertTrue(id.isNotBlank())
+        val stop=active.single()
+        assertEquals(id,stop.getString("clientAlgoId"))
+        assertTrue(stop.getString("algoId").isNotBlank())
+        assertEquals("SELL",stop.getString("side"))
+        assertEquals("STOP_MARKET",stop.getString("orderType"))
+        assertEquals("NEW",stop.getString("algoStatus"))
+        assertEquals(0,owner.getString("protective_stop").toBigDecimal().compareTo(stop.getString("triggerPrice").toBigDecimal()))
+        if(!stop.getBoolean("closePosition")) {
+            assertTrue(stop.getBoolean("reduceOnly"))
+            assertEquals(0,exchange.quantity.toString().toBigDecimal().abs().compareTo(stop.getString("quantity").toBigDecimal()))
+        }
+        return r90Fields(stop,r90StopFields)
+    }
+
+    private fun r90AssertStopUnchanged(before:Map<String,Any>,after:Map<String,Any>) {
+        assertTrue("STOP changed: ${r90StopDifferences(before,after)}",r90StopDifferences(before,after).isEmpty())
+    }
+
+    @Test fun r90StopComparisonDetectsSameIdPriceAndQuantityMutation() {
+        // Both protective forms produced by the real adapter on the existing
+        // fully intercepted exchange peer. No real exchange or network mutation.
+        val exchange=Exchange(NativeFuturesCampaignCoordinator.Direction.LONG,"SOLUSDT")
+        val adapter=exchange.adapter()
+        adapter.placeProtectiveStop("SOLUSDT","LONG","95","R90_CLOSE_ALL")
+        adapter.placeReplacementProtectiveStop("SOLUSDT","LONG","95","R90_FIXED_QTY","1")
+        val closeAll=exchange.algos.values.single { it.getString("clientAlgoId")=="R90_CLOSE_ALL" }
+        val fixed=exchange.algos.values.single { it.getString("clientAlgoId")=="R90_FIXED_QTY" }
+        assertTrue(closeAll.getBoolean("closePosition"))
+        assertFalse(closeAll.has("quantity"))
+        assertTrue(fixed.getBoolean("reduceOnly"))
+        assertFalse(fixed.getBoolean("closePosition"))
+        val closeBefore=r90Fields(closeAll,r90StopFields)
+        val fixedBefore=r90Fields(fixed,r90StopFields)
+        r90AssertStopUnchanged(closeBefore,r90Fields(closeAll,r90StopFields))
+        r90AssertStopUnchanged(fixedBefore,r90Fields(fixed,r90StopFields))
+        closeAll.put("triggerPrice","94")
+        fixed.put("quantity","0.5")
+        val closeAfter=r90Fields(closeAll,r90StopFields)
+        val fixedAfter=r90Fields(fixed,r90StopFields)
+        assertEquals(closeBefore["algoId"],closeAfter["algoId"])
+        assertEquals(fixedBefore["algoId"],fixedAfter["algoId"])
+        assertEquals(setOf("triggerPrice"),r90StopDifferences(closeBefore,closeAfter))
+        assertEquals(setOf("quantity"),r90StopDifferences(fixedBefore,fixedAfter))
+        assertTrue(runCatching { r90AssertStopUnchanged(closeBefore,closeAfter) }.exceptionOrNull() is AssertionError)
+        assertTrue(runCatching { r90AssertStopUnchanged(fixedBefore,fixedAfter) }.exceptionOrNull() is AssertionError)
     }
 
     @Test fun acceptedEntryPersistsAccountWideProofBeforeTransport() {
@@ -1639,6 +1848,49 @@ class NativeFuturesCoordinatorLifecycleTest {
                     restart.reconcile()
                     assertTrue(scenario,isEntryCampaignReserved(restart.intentsSnapshot().getJSONObject(0)))
                     assertEquals(1,exchange.posts("/fapi/v1/algoOrder"))
+                }
+            }
+        }
+    }
+
+    @Test fun r109AdditionCancellationRequiresChildFinalityEvenWithAnOpenOwner() {
+        for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
+            for (scenario in listOf("ZERO", "MISSING_CHILD", "SPAWNED_CHILD", "FINISHED")) {
+                val exchange=Exchange(direction); val journal=Journal(); var now=System.currentTimeMillis()
+                fun coordinator()=NativeFuturesCampaignCoordinator(journal,clock={now}) { exchange.adapter() }
+                val c=coordinator(); assertTrue(c.reconcile().getBoolean("ok"))
+                val initial=plan(direction).copy(strategyProfile=williamsTc2Profile,signalType="FRACTAL",signalBarTimeMs=now-7_200_000L)
+                assertTrue(c.submitPendingEntry(initial).getBoolean("accepted"))
+                exchange.fill(); assertTrue(c.reconcile().getBoolean("ok")); now+=3_600_000L
+                val addition=initial.copy(kind=NativeFuturesCampaignCoordinator.EntryKind.STOP,quantity="0.1",
+                    entryPrice=(exchange.mark+if(direction.name=="LONG") 1 else -1).toString(),clientId="W2A_R109_${direction.name}",riskPct=.001,
+                    entryClientId=initial.clientId,signalType="SUPER_AO",executionSemantics="STOP_ENTRY",
+                    referenceClose=exchange.mark,signalBarTimeMs=now-3_601_000L)
+                val admitted=c.submitPendingEntry(addition); assertTrue(admitted.toString(),admitted.getBoolean("accepted"))
+                val parent=exchange.algos.values.single { it.optString("clientAlgoId")==addition.clientId }
+                parent.put("algoStatus",if(scenario=="FINISHED") "FINISHED" else "CANCELED")
+                when(scenario) {
+                    "MISSING_CHILD" -> parent.remove("actualOrderId")
+                    "SPAWNED_CHILD" -> parent.put("actualOrderId","42")
+                    "ZERO" -> parent.put("actualOrderId","0")
+                }
+                val before=c.intentsSnapshot(); val owner=before.getJSONObject(0)
+                val reservation=futuresCampaignReservedRisk(owner,before)
+                val posts=exchange.posts("/fapi/v1/algoOrder");val deletes=exchange.requests.count { it.method=="DELETE" }
+                val result=c.cancelPendingEntries("R109_CANCEL_REPLACE_FINALITY","BTCUSDT")
+                val rows=c.intentsSnapshot();val child=(0 until rows.length()).map { rows.getJSONObject(it) }.single { it.optString("client_id")==addition.clientId }
+                assertEquals(scenario,deletes,exchange.requests.count { it.method=="DELETE" })
+                assertEquals(scenario,scenario=="ZERO",result.getBoolean("ok"))
+                assertEquals(scenario,if(scenario=="ZERO") "CLOSED_OR_STOPPED" else "FILL_CONFIRMATION_PENDING",campaignLifecycleStatus(child))
+                assertEquals(scenario,scenario!="ZERO",futuresAddonRetainsRisk(child))
+                if(scenario!="ZERO") {
+                    assertEquals(scenario,reservation,futuresCampaignReservedRisk(rows.getJSONObject(0),rows),1e-12)
+                    val restarted=coordinator()
+                    val replacement=addition.copy(clientId="W2A_R109_REPLACEMENT_${direction.name}",signalBarTimeMs=now-1)
+                    assertFalse(scenario,restarted.submitPendingEntry(replacement).getBoolean("accepted"))
+                    assertEquals(scenario,posts,exchange.posts("/fapi/v1/algoOrder"))
+                    val persisted=restarted.intentsSnapshot(); val persistedChild=(0 until persisted.length()).map { persisted.getJSONObject(it) }.single { it.optString("client_id")==addition.clientId }
+                    assertTrue(scenario,futuresAddonRetainsRisk(persistedChild))
                 }
             }
         }
@@ -2769,10 +3021,17 @@ class NativeFuturesCoordinatorLifecycleTest {
     @Test fun neverSubmittedInvalidInitialStopIsSafelyReducedButUnknownAckIsNot() {
         for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             val exchange=Exchange(direction)
-            val coordinator=NativeFuturesCampaignCoordinator(Journal()) { exchange.adapter() }
+            val journal = SettlementTestStore()
+            val coordinator=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
             assertTrue(coordinator.reconcile().getBoolean("ok"))
             assertTrue(coordinator.submitPendingEntry(plan(direction)).getBoolean("accepted"))
             exchange.fill()
+            // The signed child is a standard MARKET order; the peer supplies an
+            // explicit zero position only after its modeled quantity reaches zero.
+            exchange.orders.getValue("42").put("type", "MARKET")
+            exchange.positionSnapshotTransform = { rows ->
+                if (rows.length() == 0) SettlementFixture.flat() else rows
+            }
             // Fill occurred while price crossed the planned initial SL.
             // No STOP_MARKET was ever POSTed, which is much stronger proof
             // than an HTTP timeout or an unrecognized clientAlgoId.
@@ -2791,6 +3050,8 @@ class NativeFuturesCoordinatorLifecycleTest {
             assertEquals(retry.toString(),1,retry.getJSONArray("required_safety_exits").length())
             val result=coordinator.executeRequiredUnprotectedSafetyExit(req)
             assertTrue(result.toString(),result.getBoolean("ok"))
+            assertEquals(1, journal.successfulReleaseWrites)
+            assertNotNull(JSONArray(journal.readState(SettlementFixture.key)).getJSONObject(0).optJSONObject(FuturesCampaignSettlement.KEY))
             assertEquals(0.0,exchange.quantity,0.0)
             assertEquals(1,exchange.posts("/fapi/v1/order"))
             assertFalse(coordinator.executeRequiredUnprotectedSafetyExit(req).getBoolean("ok"))
@@ -3001,11 +3262,17 @@ class NativeFuturesCoordinatorLifecycleTest {
         for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             for (markRecovers in listOf(false, true)) {
                 val exchange = Exchange(direction)
-                val journal = Journal()
+                val journal = SettlementTestStore()
                 val coordinator = NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
                 assertTrue(coordinator.reconcile().getBoolean("ok"))
                 assertTrue(coordinator.submitPendingEntry(plan(direction)).getBoolean("accepted"))
                 exchange.fill()
+                // The signed child is a standard MARKET order; the peer supplies an
+                // explicit zero position only after its modeled quantity reaches zero.
+                exchange.orders.getValue("42").put("type", "MARKET")
+                exchange.positionSnapshotTransform = { rows ->
+                    if (rows.length() == 0) SettlementFixture.flat() else rows
+                }
                 exchange.beforeRequest = { request, params ->
                     if (request.method == "POST" && request.url.encodedPath == "/fapi/v1/algoOrder" &&
                         params["closePosition"] == "true") {
@@ -3046,6 +3313,8 @@ class NativeFuturesCoordinatorLifecycleTest {
                     exchange.beforeRequest = null
                     val closed = restarted.executeRequiredUnprotectedSafetyExit(request)
                     assertTrue(closed.toString(), closed.getBoolean("ok"))
+                    assertEquals(1, journal.successfulReleaseWrites)
+                    assertNotNull(JSONArray(journal.readState(SettlementFixture.key)).getJSONObject(0).optJSONObject(FuturesCampaignSettlement.KEY))
                     assertEquals(0.0, exchange.quantity, 0.0)
                     assertFalse(restarted.executeRequiredUnprotectedSafetyExit(request).getBoolean("ok"))
                     assertEquals(1, exchange.posts("/fapi/v1/order"))
@@ -4865,11 +5134,17 @@ class NativeFuturesCoordinatorLifecycleTest {
     @Test fun repeatedInitialStopPrecisionRejectionRequiresVerifiedReduceOnlyEmergencyClose() {
         for (direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             val exchange = Exchange(direction)
-            val journal = Journal()
+            val journal = SettlementTestStore()
             val coordinator = NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
             assertTrue(coordinator.reconcile().getBoolean("ok"))
             assertTrue(coordinator.submitPendingEntry(plan(direction)).getBoolean("accepted"))
             exchange.fill()
+            // The signed child is a standard MARKET order; the peer supplies an
+            // explicit zero position only after its modeled quantity reaches zero.
+            exchange.orders.getValue("42").put("type", "MARKET")
+            exchange.positionSnapshotTransform = { rows ->
+                if (rows.length() == 0) SettlementFixture.flat() else rows
+            }
             exchange.rejectProtectionCode = -1111
             assertFalse(coordinator.reconcile().getBoolean("ok"))
             val second = coordinator.reconcile()
@@ -4894,6 +5169,8 @@ class NativeFuturesCoordinatorLifecycleTest {
             exchange.rejectProtectionCode = null
             val closed = restarted.executeRequiredUnprotectedSafetyExit(recoveredExits.getJSONObject(0))
             assertTrue(closed.toString(), closed.getBoolean("ok"))
+            assertEquals(1, journal.successfulReleaseWrites)
+            assertNotNull(JSONArray(journal.readState(SettlementFixture.key)).getJSONObject(0).optJSONObject(FuturesCampaignSettlement.KEY))
             assertEquals(0.0, exchange.quantity, 1e-9)
             assertEquals(1, exchange.posts("/fapi/v1/order"))
             // The order history contains the filled entry child AND the emergency

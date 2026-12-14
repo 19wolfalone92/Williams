@@ -111,8 +111,14 @@ def test_outbox_dispatch_claim_prevents_repeat_after_restart(tmp_path):
     from dataclasses import replace
     path = str(tmp_path / "outbox.sqlite")
     a,b = Database(path),Database(path)
+    from campaign_model import TradingCampaign, CampaignState
     intent = OrderIntent.new("BTCUSDT","BUY","STOP_MARKET",{},purpose="CAMPAIGN_ENTRY",
-                             client_order_id="test-client",quantity="1")
+                             campaign_id="test-campaign",client_order_id="test-client",quantity="1",risk_quote=1.0)
+    campaign=TradingCampaign("test-campaign","BTCUSDT","BUY","1h",state=CampaignState.ENTRY_PENDING,
+                             pending_risk_quote=1.0,tags={"pending_order_client_id":"test-client"})
+    with a.transaction():
+        a.save_campaign(campaign)
+        a.prepare_campaign_intent(intent,campaign,trigger_price=100)
     assert a.save_execution_intent(intent,"PENDING") is True
     assert b.save_execution_intent(intent,"PENDING") is False
     assert b.save_execution_intent(replace(intent,intent_id="another"),"PENDING") is False
@@ -125,4 +131,5 @@ def test_outbox_dispatch_claim_prevents_repeat_after_restart(tmp_path):
     assert b.save_execution_intent(intent,"PENDING") is False
     assert b.save_execution_intent(intent,"BLOCKED") is False
     assert a.conn.execute("SELECT status FROM execution_intents").fetchone()["status"]=="AMBIGUOUS"
+    assert a.get_campaign("test-campaign")["pending_risk_quote"] == 1.0
     a.conn.close();b.conn.close()

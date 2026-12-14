@@ -3,6 +3,9 @@ package com.williamsbot
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.random.Random
+import java.math.BigDecimal
+import java.math.MathContext
+import java.math.RoundingMode
 
 class IncrementalWilliamsMathTest {
     private val bars=Random(92).let { rng ->
@@ -10,8 +13,28 @@ class IncrementalWilliamsMathTest {
     }
     private fun full(input:List<ClosedMedianBar>):List<WilliamsMathPoint> {
         val median=input.map { it.median }
-        val ao=median.indices.map { awesomeOscillatorAt(median,it) }
-        val ac=ao.indices.map { acceleratorOscillatorAt(ao,it) }
+        // Independent direct-window oracle; never subtract rounded AO doubles.
+        // Preserve the exact source high+low when available, rather than a rounded median.
+        val source=input.map { bar ->
+            if (bar.high == null) BigDecimal.valueOf(bar.median).multiply(BigDecimal.valueOf(2))
+            else BigDecimal.valueOf(bar.high).add(BigDecimal.valueOf(requireNotNull(bar.low)))
+        }
+        val n=source.indices.map { i ->
+            if(i<33) null else {
+                val fast=source.subList(i-4,i+1).fold(BigDecimal.ZERO,BigDecimal::add)
+                val slow=source.subList(i-33,i+1).fold(BigDecimal.ZERO,BigDecimal::add)
+                fast.multiply(BigDecimal.valueOf(34)).subtract(slow.multiply(BigDecimal.valueOf(5)))
+            }
+        }
+        val mc=MathContext(100,RoundingMode.HALF_EVEN)
+        val ao=n.map { it?.divide(BigDecimal.valueOf(340),mc)?.toDouble() ?: Double.NaN }
+        val ac=n.indices.map { i ->
+            if(i<37) Double.NaN else {
+                val total=n.subList(i-4,i+1).fold(BigDecimal.ZERO) { sum,v -> sum.add(requireNotNull(v)) }
+                requireNotNull(n[i]).multiply(BigDecimal.valueOf(5)).subtract(total)
+                    .divide(BigDecimal.valueOf(1700),mc).toDouble()
+            }
+        }
         val jaw=shiftAlligatorForDisplay(smmaSeededValues(median,13),8)
         val teeth=shiftAlligatorForDisplay(smmaSeededValues(median,8),5)
         val lips=shiftAlligatorForDisplay(smmaSeededValues(median,5),3)
@@ -163,4 +186,19 @@ class IncrementalWilliamsMathTest {
         val flat=(1..100).map { ClosedMedianBar(it*3600000L,0.1) }
         assertEquals(full(flat),IncrementalWilliamsMath().update("FLAT:1h",flat))
     }
+
+    @Test fun exactSourceHighLowOracleAndRestart() {
+        val source=(1..120).map { i ->
+            val high=1.0021+(i%17)*0.0001
+            val low=0.9999+(i%11)*0.0001
+            ClosedMedianBar(i*3600000L,(high+low)/2.0,high,low)
+        }
+        val key="SOURCE:1h"
+        val state=IncrementalWilliamsMath()
+        assertEquals(full(source.take(100)),state.update(key,source.take(100)))
+        val restored=IncrementalWilliamsMath()
+        assertTrue(restored.restore(key,requireNotNull(state.checkpoint())))
+        assertEquals(full(source).takeLast(100),restored.update(key,source.takeLast(100)))
+    }
+
 }

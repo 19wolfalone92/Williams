@@ -124,7 +124,8 @@ internal fun planFuturesStopTrail(
 internal fun planWilliamsCampaignStop(
     direction: String, oldStop: Double, actualEntry: Double, initialStop: Double?,
     markPrice: Double, tickSize: Double, openedObservedAtMs: Long,
-    bars: List<FuturesTrailBar>, window: Int = 5, feeAllowance: Double = .0035
+    bars: List<FuturesTrailBar>, window: Int = 5, feeAllowance: Double = .0035,
+    fractalFirst:Boolean=true
 ): FuturesStopTrailProposal? {
     // Never infer an H1 3/4/5 bar stop from pre-entry candles when the
     // exchange-confirmed position opening timestamp is unknown. Reconciliation
@@ -153,5 +154,6 @@ internal fun planWilliamsCampaignStop(
             proposals += FuturesStopTrailProposal(price,"TC2_LAST_${window}_CLOSED_BARS")
         }
     }
-    return if (direction == "LONG") proposals.maxByOrNull { it.stop } else proposals.minByOrNull { it.stop }
+    val ordered=if(fractalFirst) proposals else proposals.sortedBy { if(it.reason.startsWith("TC2_LAST_")) 0 else 1 }
+    return if (direction == "LONG") ordered.maxByOrNull { it.stop } else ordered.minByOrNull { it.stop }
 }

@@ -19,10 +19,10 @@ internal fun williamsMarketReading(bars:List<WilliamsWaveBar>,phaseContext:JSONO
     if(asOf!=null && asOf-(bars.last().t+duration)>=duration) return result.put("state","STALE_HISTORY")
     val mids=bars.map { (it.h+it.l)/2 }
     fun mean(n:Int,i:Int)=mids.subList(i-n+1,i+1).average()
-    val ao=bars.indices.map { if(it>=33) mean(5,it)-mean(34,it) else Double.NaN }
-    fun signal(i:Int)=ao.subList(i-4,i+1).average()
+    val oscillators=exactWaveOscillators(bars);val ao=oscillators.map { it.ao }
+    fun signal(i:Int)=oscillators[i].signal
     val i=bars.lastIndex;val current=ao[i];val previous=ao[i-1]
-    val ac=current-signal(i);val priorAc=previous-signal(i-1)
+    val ac=oscillators[i].ac;val priorAc=oscillators[i-1].ac
     val fast=mean(5,i);val medium=mean(13,i);val slow=mean(34,i)
     val direction=if(fast>maxOf(medium,slow)) "UP" else if(fast<minOf(medium,slow)) "DOWN" else "NEUTRAL"
     val momentum=if(current>previous) "UP" else if(current<previous) "DOWN" else "NEUTRAL"

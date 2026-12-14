@@ -44,7 +44,8 @@ internal fun williamsThirdMomentumLabel(evidence:JSONObject):String=when(evidenc
 
 internal fun evaluateWilliamsThirdMomentum(
     rows:List<WilliamsWaveBar>,ao:List<Double>,cycleStart:Int,
-    thirdPriceIndex:Int,fourthPriceIndex:Int,direction:String,frameMs:Long
+    thirdPriceIndex:Int,fourthPriceIndex:Int,direction:String,frameMs:Long,
+    sourceOscillators:List<ExactOscillatorPoint>?=null
 ):WilliamsThirdMomentumEvidence {
     fun absent(reason:String)=williamsThirdMomentumUnavailable(reason)
     if(direction !in listOf("UP","DOWN") || frameMs<=0 || rows.size!=ao.size ||
@@ -72,10 +73,11 @@ internal fun evaluateWilliamsThirdMomentum(
         !afterTurn->"GLOBAL_PEAK_TURN_NOT_YET_OBSERVED"
         else->"GLOBAL_PEAK_AND_PRICE_LAG_OBSERVED"
     }
-    fun signal(i:Int):Double?=if(i>=37 && (i-4..i).all { ao[it].isFinite() })
-        (i-4..i).sumOf { ao[it] }/5 else null
+    fun signal(i:Int):Double?=if(sourceOscillators!=null) sourceOscillators[i].signal.takeIf { it.isFinite() }
+        else if(i>=37 && (i-4..i).all { ao[it].isFinite() }) (i-4..i).sumOf { ao[it] }/5 else null
     val signalCross=(chosen+1..fourthPriceIndex).firstOrNull { i->
-        signal(i)?.let { sign*ao[i]<sign*it }==true
+        if(sourceOscillators!=null) sign*sourceOscillators[i].ac<0.0
+        else signal(i)?.let { sign*ao[i]<sign*it }==true
     }
     return WilliamsThirdMomentumEvidence(status,chosen,sign*maximum,global,
         chosen-thirdPriceIndex,if(afterTurn) rows[turn].t+frameMs else null,

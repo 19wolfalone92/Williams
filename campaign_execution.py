@@ -247,50 +247,55 @@ class CampaignExecutionService:
         qty = self._normalized_entry_qty(signal.symbol, notional, trigger)
         client_id = f"{self.ENTRY_PREFIX}{uuid.uuid4().hex[:20]}"
 
-        claimed = self.db.try_claim_state(
-            f"entry_client_order_id:{signal.symbol}",
-            client_id,
-        )
-        if not claimed:
-            raise CampaignExecutionError(
-                f"{signal.symbol}: another conditional entry is already reserved"
+        # Reservation, owner pointer, campaign and PREPARED receipt commit together.
+        with self.db.transaction():
+            claimed = self.db.try_claim_state(
+                f"entry_client_order_id:{signal.symbol}",
+                client_id,
+            )
+            if not claimed:
+                raise CampaignExecutionError(
+                    f"{signal.symbol}: another conditional entry is already reserved"
+                )
+
+            campaign = self.engine.create_campaign(
+                signal,
+                initial_risk_pct=requested_risk,
+            )
+            campaign.tags["signal_role"] = signal.role.value
+            campaign.tags["initial_stop_price"] = stop
+            campaign.initial_stop_price = stop
+            campaign.current_stop_price = stop
+            campaign.pending_risk_quote = risk_quote
+            campaign.capital_reserved_quote = qty * trigger
+            campaign.tags["pending_order_client_id"] = client_id
+            campaign.tags["pending_order_quantity"] = qty
+            campaign.tags["pending_order_trigger"] = trigger
+            self.db.reserve_campaign_risk(campaign, equity_quote=equity_quote,
+                portfolio_limit_pct=self.engine.portfolio_risk_limit_pct)
+            # IMPORTANT: persist ENTRY_PENDING before touching Binance. A fast
+            # conditional fill can arrive on the user stream immediately.
+            self.engine.arm_entry(campaign, signal)
+            self.db.state_set(f"campaign_state:{campaign.campaign_id}", campaign.state.value)
+
+            intent = OrderIntent.new(
+                signal.symbol,
+                "BUY",
+                "STOP_LOSS",
+                required_context_versions=dict(signal.context_versions),
+                hypothesis_id=f"WILLIAMS_{signal.signal_type.value}",
+                invalidation_level=stop,
+                quantity=self.client.decimal_format(qty),
+                client_order_id=client_id,
+                purpose="CAMPAIGN_ENTRY",
+                permission_interval=signal.timeframe,
+                campaign_id=campaign.campaign_id,
+                signal_id=signal.signal_id,
+                risk_quote=risk_quote,
+                capital_reserved_quote=qty * trigger,
             )
 
-        campaign = self.engine.create_campaign(
-            signal,
-            initial_risk_pct=requested_risk,
-        )
-        campaign.tags["signal_role"] = signal.role.value
-        campaign.tags["initial_stop_price"] = stop
-        campaign.initial_stop_price = stop
-        campaign.current_stop_price = stop
-        campaign.pending_risk_quote = risk_quote
-        campaign.capital_reserved_quote = qty * trigger
-        self.db.save_campaign(campaign)
-        campaign.tags["pending_order_client_id"] = client_id
-        campaign.tags["pending_order_quantity"] = qty
-        campaign.tags["pending_order_trigger"] = trigger
-        # IMPORTANT: persist ENTRY_PENDING before touching Binance. A fast
-        # conditional fill can arrive on the user stream immediately.
-        self.engine.arm_entry(campaign, signal)
-        self.db.state_set(f"campaign_state:{campaign.campaign_id}", campaign.state.value)
-
-        intent = OrderIntent.new(
-            signal.symbol,
-            "BUY",
-            "STOP_LOSS",
-            required_context_versions=dict(signal.context_versions),
-            hypothesis_id=f"WILLIAMS_{signal.signal_type.value}",
-            invalidation_level=stop,
-            quantity=self.client.decimal_format(qty),
-            client_order_id=client_id,
-            purpose="CAMPAIGN_ENTRY",
-            permission_interval=signal.timeframe,
-            campaign_id=campaign.campaign_id,
-            signal_id=signal.signal_id,
-            risk_quote=risk_quote,
-            capital_reserved_quote=qty * trigger,
-        )
+            self.db.prepare_campaign_intent(intent, campaign, trigger_price=trigger)
 
         def check(snapshot):
             # Last-mile market condition: this is a conditional order, never a
@@ -378,21 +383,25 @@ class CampaignExecutionService:
                 "risk_quote": risk_quote,
             }
         except Exception as exc:
-            # A pre-submit barrier rejection is safe to clear. Any exchange
-            # mutation ambiguity remains fail-closed and recoverable by CID.
-            message = str(exc)
-            if "ExecutionBarrier blocked" in message:
-                campaign.state = CampaignState.CLOSED
-                campaign.pending_risk_quote = 0.0
-                campaign.capital_reserved_quote = 0.0
-                self.db.set_campaign_signal_state(
-                    signal.signal_id,
-                    SignalState.INVALIDATED.value,
-                )
-                self.db.state_delete(f"entry_client_order_id:{signal.symbol}")
-                self.db.save_campaign(campaign)
-            else:
-                self.engine.mark_reconcile_required(campaign, message)
+            # Release only a durable, terminal pre-submit rejection owned by
+            # this unchanged campaign. A failed CAS or lost status receipt is
+            # not evidence that no other process could have submitted.
+            with self.db.transaction():
+                row=self.db.get_campaign(campaign.campaign_id)
+                persisted=self.db.conn.execute("SELECT status FROM execution_intents WHERE intent_id=?",(intent.intent_id,)).fetchone()
+                owner_unchanged=(row is not None and row['state_revision']==campaign.state_revision and
+                    self.db.state_get(f"entry_client_order_id:{signal.symbol}")==client_id)
+                if owner_unchanged and persisted is not None and persisted['status']=='BLOCKED':
+                    campaign.state=CampaignState.CLOSED
+                    campaign.pending_risk_quote=0.0
+                    campaign.capital_reserved_quote=0.0
+                    self.db.set_campaign_signal_state(signal.signal_id,SignalState.INVALIDATED.value)
+                    self.db.state_delete(f"entry_client_order_id:{signal.symbol}")
+                    self.db.save_campaign(campaign)
+                elif owner_unchanged:
+                    self.engine.mark_reconcile_required(campaign,str(exc))
+                else:
+                    self.db.state_set(f"position_state:{signal.symbol}","RECONCILE_REQUIRED")
             raise
 
     def _find_campaign_by_pending_client_id(self, client_id: str):
@@ -986,59 +995,47 @@ class CampaignExecutionService:
         qty = self._normalized_entry_qty(signal.symbol, notional, trigger)
         cid = f"{self.ENTRY_PREFIX}ADD_{uuid.uuid4().hex[:16]}"
 
-        prior = self.db.conn.execute(
-            "SELECT state FROM campaign_signals WHERE campaign_id=? AND signal_id=?",
-            (campaign.campaign_id, signal.signal_id),
-        ).fetchone()
-        if prior and str(prior["state"]).upper() in {"ARMED", "TRIGGERED", "FILLED"}:
-            raise CampaignExecutionError("signal is already active or filled for this campaign")
-        self.db.save_campaign_signal(signal, campaign.campaign_id, state=SignalState.DETECTED.value)
-        campaign.tags["last_signal_time_ms"] = int(signal.signal_bar_time_ms)
-        campaign.tags["pending_add_signal_id"] = signal.signal_id
-        campaign.pending_risk_quote = requested
-        campaign.capital_reserved_quote = qty * trigger
-        self.engine.arm_add_on(
-            campaign,
-            signal,
-            risk_quote=requested,
-            capital_reserved_quote=qty * trigger,
-        )
-        # Reuse the same durable per-symbol pending key. Only one conditional
-        # order for a symbol may be waiting at a time; this keeps startup
-        # recovery idempotent and avoids a second persistence protocol.
-        claimed = self.db.try_claim_state(
-            f"entry_client_order_id:{signal.symbol}",
-            cid,
-        )
-        if not claimed:
-            campaign.pending_risk_quote = 0.0
-            campaign.capital_reserved_quote = 0.0
-            try:
-                campaign.transition(
-                    CampaignState.TREND_ACTIVE,
-                    reason="another pending order already exists for symbol",
-                )
-            except ValueError:
-                pass
-            self.db.save_campaign(campaign)
-            raise CampaignExecutionError(
-                f"{signal.symbol}: another pending conditional order exists"
+        with self.db.transaction():
+            prior = self.db.conn.execute(
+                "SELECT state FROM campaign_signals WHERE campaign_id=? AND signal_id=?",
+                (campaign.campaign_id, signal.signal_id),
+            ).fetchone()
+            if prior and str(prior["state"]).upper() in {"ARMED", "TRIGGERED", "FILLED"}:
+                raise CampaignExecutionError("signal is already active or filled for this campaign")
+            if not self.db.try_claim_state(f"entry_client_order_id:{signal.symbol}", cid):
+                raise CampaignExecutionError(f"{signal.symbol}: another pending conditional order exists")
+            campaign.tags["pending_order_client_id"] = cid
+            campaign.tags["pending_order_quantity"] = qty
+            campaign.tags["pending_order_trigger"] = trigger
+            self.db.save_campaign_signal(signal, campaign.campaign_id, state=SignalState.DETECTED.value)
+            campaign.tags["last_signal_time_ms"] = int(signal.signal_bar_time_ms)
+            campaign.tags["pending_add_signal_id"] = signal.signal_id
+            campaign.pending_risk_quote = requested
+            campaign.capital_reserved_quote = qty * trigger
+            self.db.reserve_campaign_risk(campaign, equity_quote=equity_quote,
+                portfolio_limit_pct=self.engine.portfolio_risk_limit_pct)
+            self.engine.arm_add_on(
+                campaign,
+                signal,
+                risk_quote=requested,
+                capital_reserved_quote=qty * trigger,
             )
-        intent = OrderIntent.new(
-            signal.symbol,
-            "BUY",
-            "STOP_LOSS",
-            required_context_versions=dict(signal.context_versions),
-            hypothesis_id=f"WILLIAMS_ADD_{signal.signal_type.value}",
-            invalidation_level=stop,
-            quantity=self.client.decimal_format(qty),
-            client_order_id=cid,
-            purpose="CAMPAIGN_ADD_ON",
-            campaign_id=campaign.campaign_id,
-            signal_id=signal.signal_id,
-            risk_quote=requested,
-            capital_reserved_quote=qty * trigger,
-        )
+            intent = OrderIntent.new(
+                signal.symbol,
+                "BUY",
+                "STOP_LOSS",
+                required_context_versions=dict(signal.context_versions),
+                hypothesis_id=f"WILLIAMS_ADD_{signal.signal_type.value}",
+                invalidation_level=stop,
+                quantity=self.client.decimal_format(qty),
+                client_order_id=cid,
+                purpose="CAMPAIGN_ADD_ON",
+                campaign_id=campaign.campaign_id,
+                signal_id=signal.signal_id,
+                risk_quote=requested,
+                capital_reserved_quote=qty * trigger,
+            )
+            self.db.prepare_campaign_intent(intent, campaign, trigger_price=trigger)
         order = self._submit(
             intent,
             lambda: self.client.order_safe(

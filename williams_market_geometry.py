@@ -9,6 +9,28 @@ NTD ch3/ch10: sleep is intertwined lines, not merely a narrowing trend.
 from math import fsum, isfinite, ulp
 
 
+from decimal import Decimal
+from fractions import Fraction
+
+
+def wm1_source_close_half(high, low, close):
+    """Strict half-range classification of finite received price decimals.
+
+    Compare 2*C with H+L without binary64 cancellation, tolerances, or
+    rounding onto the tick grid. Zero means midpoint or invalid source.
+    Received doubles are converted using their shortest decimal form;
+    original exchange strings remain a separate provenance requirement.
+    """
+    try:
+        h, l, c = (Decimal(str(v)) for v in (high, low, close))
+        if not all(v.is_finite() for v in (h, l, c)) or not 0 < l <= c <= h or h == l:
+            return 0
+        delta = 2*Fraction(c)-Fraction(h)-Fraction(l)
+        return (delta > 0) - (delta < 0)
+    except (ValueError, TypeError, ArithmeticError):
+        return 0
+
+
 def first_wise_man_ao_blocker(side, ao_now, ao_before):
     """TC2 PDF125 expects old-trend AO; PDF131 states absence of that
     context means this is not a countertrend trade. Zero level is not colour.

@@ -3,7 +3,7 @@ package com.williamsbot
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal const val deviceWaveReplayModel="WILLIAMS_H1_ARCHIVE_W3_GLOBAL_LAG_V2"
+internal const val deviceWaveReplayModel="WILLIAMS_H1_ARCHIVE_W3_GLOBAL_LAG_V3"
 internal const val deviceWaveReplayLimit=1800
 
 internal val deviceWaveReplayClockSql="""SELECT open_time+3600000 FROM candles

@@ -32,11 +32,8 @@ internal fun buildWilliamsDecisionTrace(symbol:String,profile:String,input:List<
     if(profile==williamsUnifiedProfile && entries.filter { it.optLong("signal_bar_time_ms")==latest }
         .map { it.optString("direction") }.distinct().size>1) reasons+="OPPOSING_ENTRIES_BEFORE_CONTEXT"
     if(entries.isEmpty()) reasons+="NO_VALID_INITIAL_FORMATION"
-    fun oscillator(i:Int):Double? {
-        if(i<33) return null
-        fun mean(n:Int)=(i-n+1..i).map { (bars[it].h+bars[it].l)/2 }.average()
-        return (mean(5)-mean(34)).takeIf { it.isFinite() }
-    }
+    val oscillatorPoints=exactWaveOscillators(bars)
+    fun oscillator(i:Int):Double? = oscillatorPoints[i].ao.takeIf { it.isFinite() }
     val divergences=JSONArray()
     for(kind in listOf("HIGH","LOW")) {
         val pivots=confirmedWilliamsEditionFractals(bars).filter { it.kind==kind && oscillator(it.center)!=null }.takeLast(2)

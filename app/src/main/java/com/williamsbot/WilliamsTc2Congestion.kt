@@ -177,10 +177,7 @@ internal fun williamsTc2CongestionEvidence(
     val teethCrosses=crossings((start until closedBars.size).map { i ->
         closedBars[i].c-teeth[i]!!
     })
-    val ao=(start until closedBars.size).map { i ->
-        fun mean(n:Int)=mids.subList(i-n+1,i+1).average()
-        mean(5)-mean(34)
-    }
+    val ao=exactWaveOscillators(closedBars).drop(start).map { it.ao }
     if(ao.any { !it.isFinite() }) return result.put("reason_code","AO_HISTORY_UNVERIFIED")
     val aoFlips=crossings(ao)
     val lastEight=phases.takeLast(8)

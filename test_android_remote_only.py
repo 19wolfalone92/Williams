@@ -414,7 +414,15 @@ def test_android_williams_indicator_decisions_use_chart_aligned_alligator_and_ca
     assert "williamsAlligatorLine(candles, 8, 5)" in runtime
     assert "williamsAlligatorLine(candles, 5, 3)" in runtime
     assert "williamsAlligatorCurrentLine" not in runtime
-    assert "val slowValues = medianPrices.subList(index - 33, index + 1)" in runtime
+    # The canonical implementation now delegates to the exact source-price core.
+    # The independent Kotlin host numerical oracle covers its 5/34 windows.
+    assert "exactAoAt(candles, index)" in runtime
+    exact = _read(ANDROID / "java/com/williamsbot/WilliamsExactAo.kt")
+    assert "if (index < 33 || index >= candles.size)" in exact
+    assert "for (i in index - 33..index)" in exact
+    assert "if (i >= index - 4) fast = fast.add(sum)" in exact
+    assert "fast.multiply(BigDecimal.valueOf(34)).subtract(slow.multiply(BigDecimal.valueOf(5)))" in exact
+    assert ".divide(BigDecimal.valueOf(340)" in exact
     assert "medianPrices.subList(index - 34, index + 1).average()" not in runtime
     assert "private fun alligator(" in runtime
     assert "Super AO is independent of WM3/fractals." in runtime

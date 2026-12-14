@@ -58,6 +58,14 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
     var afterSymbolConfig:(()->Unit)?=null
     var queriedStopTransform:((JSONObject)->JSONObject)?=null
     var beforeMarkRead:(()->Unit)?=null
+    // Opt-in R88 fixture only. Default behavior is byte-for-byte unchanged
+    // on all existing test routes. No request can leave this interceptor.
+    var r88QuoteUniverse: List<String>? = null
+    var r88InvalidLtcMark: String? = null
+    private fun r88MarkFor(requested:String):String = if (requested==symbol) mark.toString() else "100"
+    private fun r88RouteSymbol(requested:String?):String = if (r88QuoteUniverse!=null && requested!=null) {
+        require(requested in r88QuoteUniverse.orEmpty()); requested
+    } else symbol
     var loseProtectionReply=false
     var rejectProtectionCode:Int?=null
     var tickOverride: String? = null
@@ -100,26 +108,53 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
                 .put("dualSidePosition", false).put("multiAssetsMargin", false)
             "/fapi/v3/positionRisk" -> positions()
             "/fapi/v1/premiumIndex" -> { beforeMarkRead?.invoke()
-                JSONObject().put("symbol", symbol).put("markPrice", mark.toString()) }
-            "/fapi/v2/ticker/price" -> JSONObject().put("symbol",symbol).put("price",(contract ?: mark).toString())
-            "/fapi/v1/ticker/bookTicker" -> JSONObject().put("symbol",symbol)
-                .put("bidPrice",(contract ?: mark).toString()).put("askPrice",(contract ?: mark).toString())
+                val universe=r88QuoteUniverse
+                if (universe==null) JSONObject().put("symbol", symbol).put("markPrice", mark.toString())
+                else {
+                    val rows=r86PremiumIndexRows(p["symbol"],universe,::r88MarkFor).map { quote ->
+                        JSONObject(quote).apply {
+                            // Inject corruption AFTER the valid fixture projection so the
+                            // real adapter/margin gate sees the malformed HTTP payload.
+                            if (getString("symbol")=="LTCUSDT" && r88InvalidLtcMark!=null)
+                                put("markPrice",r88InvalidLtcMark)
+                        }
+                    }
+                    if (p["symbol"]==null) JSONArray(rows) else rows.single()
+                }
+            }
+            "/fapi/v2/ticker/price" -> {
+                val requested=r88RouteSymbol(p["symbol"])
+                JSONObject().put("symbol",requested).put("price",if(requested==symbol) (contract ?: mark).toString() else r88MarkFor(requested))
+            }
+            "/fapi/v1/ticker/bookTicker" -> {
+                val requested=r88RouteSymbol(p["symbol"])
+                val price=if(requested==symbol) (contract ?: mark).toString() else r88MarkFor(requested)
+                JSONObject().put("symbol",requested).put("bidPrice",price).put("askPrice",price)
+            }
             "/fapi/v1/exchangeInfo" -> JSONObject("""{"symbols":[{"symbol":"$symbol","status":"TRADING","filters":[
                 {"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},
                 {"filterType":"MARKET_LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},
                 {"filterType":"PRICE_FILTER","minPrice":"0.1","maxPrice":"1000000","tickSize":"${tickOverride ?: if(symbol=="ETHUSDT") "0.01" else "0.1"}"},
-                {"filterType":"MIN_NOTIONAL","notional":"5"}]}]}""")
-            "/fapi/v1/leverageBracket" -> JSONObject("""{"symbol":"$symbol","brackets":[
+                {"filterType":"MIN_NOTIONAL","notional":"5"}]}]}""").apply {
+                r88QuoteUniverse?.let { universe ->
+                    val base=getJSONArray("symbols").getJSONObject(0)
+                    put("symbols",JSONArray(universe.map { JSONObject(base.toString()).put("symbol",it) }))
+                }
+            }
+            "/fapi/v1/leverageBracket" -> JSONObject("""{"symbol":"${r88RouteSymbol(p["symbol"])}","brackets":[
                 {"notionalFloor":0,"notionalCap":1000000,"initialLeverage":125,"maintMarginRatio":0.005}]}""")
             "/fapi/v1/marginType" -> JSONObject().put("code", 200)
             "/fapi/v1/leverage" -> {
                 leverage = p.getValue("leverage").toInt()
                 afterLeverage?.invoke()
-                JSONObject().put("symbol", symbol).put("leverage", if (badConfirmation) 1 else leverage)
+                JSONObject().put("symbol", r88RouteSymbol(p["symbol"])).put("leverage", if (badConfirmation) 1 else leverage)
                     .put("maxNotionalValue", "1000000")
             }
-            "/fapi/v1/symbolConfig" -> { afterSymbolConfig?.invoke(); JSONArray().put(JSONObject().put("symbol", symbol)
-                .put("marginType", "ISOLATED").put("leverage", leverage).put("maxNotionalValue", "1000000"))
+            "/fapi/v1/symbolConfig" -> { afterSymbolConfig?.invoke()
+                val requested=if(r88QuoteUniverse!=null && p["symbol"]==null) r88QuoteUniverse.orEmpty()
+                    else listOf(r88RouteSymbol(p["symbol"]))
+                JSONArray(requested.map { JSONObject().put("symbol",it)
+                    .put("marginType", "ISOLATED").put("leverage", leverage).put("maxNotionalValue", "1000000") })
             }
             "/fapi/v1/openOrders" -> JSONArray(orders.values.filter {
                 it.optString("status") in setOf("NEW", "PARTIALLY_FILLED") &&

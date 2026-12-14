@@ -1,4 +1,5 @@
 """Causal decision evidence, separate from exchange admission and execution proof."""
+from williams_exact_oscillators import bar_oscillators
 from math import isfinite
 from williams_edition_rules import TC2,NTD,COURSE,UNIFIED,edition_fractals,valid_edition_bars
 from williams_market_phase import market_phase_context
@@ -18,10 +19,9 @@ def build_decision_trace(symbol,profile,input_bars,now,indicators,signals,hierar
     if not bars or now-bars[-1].t>7_200_000:reasons.append("H1_SNAPSHOT_STALE")
     if profile==UNIFIED and unified_initial_conflict(signals):reasons.append("OPPOSING_ENTRIES_BEFORE_CONTEXT")
     if not any(s.role.value=="ENTRY" and (profile==UNIFIED or s.strategy_profile==profile) for s in signals):reasons.append("NO_VALID_INITIAL_FORMATION")
+    ao=bar_oscillators(bars).ao
     def oscillator(i):
-        if i<33:return None
-        def mean(n):return sum((b.h+b.l)/2 for b in bars[i-n+1:i+1])/n
-        value=mean(5)-mean(34)
+        value=ao[i]
         return value if isfinite(value) else None
     divergences=[]
     for kind in ("HIGH","LOW"):

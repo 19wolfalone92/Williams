@@ -61,6 +61,8 @@ def closed_h1_history_blocker(bars, now):
         return "CLOSED_H1_HISTORY_NOT_PROVEN"
     if any(b.t-a.t!=3_600_000 for a,b in zip(bars,bars[1:])):
         return "H1_HISTORY_GAP"
+    if any(b.t % 3_600_000 != 0 for b in bars):
+        return "H1_OFF_UTC_INTERVAL_GRID"
     return None if 0<=now-(bars[-1].t+3_600_000)<3_600_000 else "H1_SNAPSHOT_STALE"
 
 

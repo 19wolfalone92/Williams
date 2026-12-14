@@ -119,11 +119,8 @@ internal fun williamsTc2SeniorExitContext(
         // candles; compute the last-two slope locally rather than exposing
         // the private wave-lab oscillator implementation.
         val aoMomentumDelta=if(bars.size>=35) {
-            val median=bars.takeLast(35).map { (it.h+it.l)/2.0 }
-            val current=median.takeLast(5).average()-median.takeLast(34).average()
-            val prev=median.dropLast(1).takeLast(5).average()-
-                median.dropLast(1).takeLast(34).average()
-            current-prev
+            val ao=exactWaveOscillators(bars.takeLast(35))
+            ao.last().ao-ao[ao.lastIndex-1].ao
         } else Double.NaN
         val sourceDirection=if(ownerDirection=="LONG") 1.0 else -1.0
         val lastCloseMove=sourceDirection*(bars.last().c-bars[bars.lastIndex-1].c)

@@ -85,8 +85,21 @@ internal fun confirmedBetterFractal(pending:JSONObject, signals:JSONArray, mark:
     if(side!="LONG" && side!="SHORT") return null
     if(pending.optString("signal_type").removePrefix("SHORT_") !in setOf("REVERSAL","SUPER_AO","FRACTAL")) return null
     val oldTime=pending.optLong("signal_bar_time_ms")
-    val oldPivot=if(pending.optString("signal_type").removePrefix("SHORT_")=="FRACTAL")
-        oldTime-7_200_000L else oldTime
+    val oldSetup=when(val value=pending.opt("setup_context")) {
+        is JSONObject -> value
+        is String -> runCatching { JSONObject(value) }.getOrNull()
+        else -> null
+    }
+    // JSON optLong coerces strings and fractional numbers. Source timestamps
+    // must be integral JSON numbers, not lossy reconstructed proof.
+    val oldCenter=when(val value=oldSetup?.opt("fractal_center_time_ms")) {
+        is Long -> value
+        is Int -> value.toLong()
+        else -> null
+    }
+    val oldPivot=provenTc2ReanchorPivot(
+        pending.optString("signal_type").removePrefix("SHORT_")=="FRACTAL",oldTime,
+        oldCenter) ?: return null
     val oldPrice=pending.optString("entry_price").toDoubleOrNull() ?: return null
     if(oldTime<=0 || !oldPrice.isFinite() || oldPrice<=0) return null
     val type=if(side=="LONG") "FRACTAL" else "SHORT_FRACTAL"
@@ -100,7 +113,7 @@ internal fun confirmedBetterFractal(pending:JSONObject, signals:JSONArray, mark:
         s.optString("role")=="ENTRY" && s.optString("execution_semantics")=="STOP_ENTRY" &&
         s.optString("signal_id").isNotBlank() &&
         s.optString("signal_id")!=pending.optString("signal_id") &&
-        at>oldTime && pivot in (oldPivot+1L) until at &&
+        at>oldTime && provenTc2ReanchorPivot(true,at,pivot)?.let { it>oldPivot }==true &&
         now>=at+WILLIAMS_H1_MS &&
         price.isFinite() && stop.isFinite() &&
         (if(side=="LONG") price<oldPrice-tick/2 &&

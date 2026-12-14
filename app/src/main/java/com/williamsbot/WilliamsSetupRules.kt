@@ -11,8 +11,12 @@ internal fun validWilliamsReversalBar(
         bar.l>minOf(bar.o,bar.c) || angulation<=0) return false
     // TC2 PDF122 (figures 9.1/9.2): close must be strictly INSIDE the
     // upper/lower half. An exact midrange close proves neither reversal.
-    return if (direction=="LONG") bar.l<previousExtreme && bar.c>(bar.h+bar.l)/2 && bar.h<mouth.min()
-        else bar.h>previousExtreme && bar.c<(bar.h+bar.l)/2 && bar.l>mouth.max()
+    // A strict comparison on received decimal prices, not a binary64 sum
+    // (44 historical midpoint counterexamples). No market-distance filter.
+    val half=java.math.BigDecimal.valueOf(bar.c).multiply(java.math.BigDecimal.valueOf(2L))
+        .compareTo(java.math.BigDecimal.valueOf(bar.h).add(java.math.BigDecimal.valueOf(bar.l)))
+    return if (direction=="LONG") bar.l<previousExtreme && half>0 && bar.h<mouth.min()
+        else bar.h>previousExtreme && half<0 && bar.l>mouth.max()
 }
 
 internal data class WilliamsPendingFractal(

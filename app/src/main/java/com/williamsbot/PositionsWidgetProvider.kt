@@ -49,8 +49,9 @@ class PositionsWidgetProvider : AppWidgetProvider() {
                 }.getOrNull()
                 val views = RemoteViews(context.packageName, R.layout.widget_positions)
                 val open = status?.optJSONArray("positions")
-                val risk = status?.optDouble("reserved_risk_pct", 0.0) ?: 0.0
-                views.setTextViewText(R.id.widget_risk, String.format(Locale.US, "%.2f%%", risk * 100.0))
+                val risk = status?.optDouble("reserved_risk_pct", Double.NaN) ?: Double.NaN
+                views.setTextViewText(R.id.widget_risk, if(status?.optString("reserved_risk_status")=="KNOWN" && risk.isFinite())
+                    String.format(Locale.US, "%.2f%%", risk * 100.0) else "Не подтверждён")
                 val hasPositions = open != null && open.length() > 0
                 views.setTextViewText(R.id.widget_empty, if (hasPositions) "" else context.getString(R.string.widget_no_positions))
                 views.setViewVisibility(R.id.widget_positions, if (hasPositions) android.view.View.VISIBLE else android.view.View.GONE)

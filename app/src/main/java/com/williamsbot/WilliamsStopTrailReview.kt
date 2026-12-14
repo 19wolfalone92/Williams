@@ -33,28 +33,6 @@ internal data class WilliamsStopTrailReview(
  * cannot establish forecast edge. Confirmed t+2 fractals remain a separate
  * structurally justified exit-protection rule.
  */
-internal data class WilliamsH1ShockVeto(
-    val block: Boolean, val freshCounterExtreme: Boolean,
-    val rangeOverMedian: Double, val closeLocation: Double
-)
-internal fun williamsH1CounterImpulseVeto(
-    direction:String, lastFive:List<WilliamsWaveBar>, lastTwelve:List<WilliamsWaveBar>
-):WilliamsH1ShockVeto {
-    require(direction in setOf("LONG","SHORT") && lastFive.size==5 && lastTwelve.size==12)
-    val recent=lastFive.last()
-    val previous=lastFive.dropLast(1)
-    val ranges=lastTwelve.map { it.h-it.l }.sorted()
-    val median=(ranges[5]+ranges[6])/2.0
-    val range=recent.h-recent.l
-    val closeLocation=if(range>0) ((recent.c-recent.l)/range).coerceIn(0.0,1.0) else 0.5
-    val freshCounterExtreme=if(direction=="LONG") recent.l<previous.minOf { it.l }
-        else recent.h>previous.maxOf { it.h }
-    val ratio=if(median>0) range/median else 0.0
-    return WilliamsH1ShockVeto(freshCounterExtreme && ratio>=1.5 &&
-        (if(direction=="LONG") closeLocation<=0.25 else closeLocation>=0.75),
-        freshCounterExtreme,ratio,closeLocation)
-}
-
 internal fun reviewWilliamsTc2StopTightening(
     direction: String, oldStop: Double, entry: Double, initialStop: Double?,
     mark: Double, tick: Double, openedAtMs: Long, asOfMs: Long,
@@ -129,11 +107,12 @@ internal fun reviewWilliamsTc2StopTightening(
                     h1[(pivotIndex+2).coerceAtMost(h1.lastIndex)].t+WILLIAMS_H1_MS)
         }
     }
-    val fiveAfterEntry=lastFive.all { it.t>=openedAtMs }
+    val filters=tc2StopReviewFilters(direction,openedAtMs,mark,tick,h1,h4,barChoice.window,candidate)
+    val fiveAfterEntry=filters.fiveAfterEntry
     // One cannot use an H1 candle that started before this position was
     // independently approved / observed. A selected three- or four-bar
     // mode needs its OWN full post-entry history; never reuse old bars.
-    val chosenAfterEntry=h1.takeLast(barChoice.window).all { it.t>=openedAtMs }
+    val chosenAfterEntry=filters.chosenAfterEntry
     audit.put("five_full_h1_bars_after_entry",fiveAfterEntry)
         .put("chosen_window_full_h1_bars_after_entry",chosenAfterEntry)
     if(candidate.reason.startsWith("TC2_LAST_") && !chosenAfterEntry)
@@ -145,8 +124,8 @@ internal fun reviewWilliamsTc2StopTightening(
     // lows/lower closes (LONG), or higher highs/higher closes (SHORT), is a
     // plausible developing correction; do not ratchet a discretionary 3/4/5-bar
     // STOP into it before fresh favorable structure is observed.
-    val a=lastH4[0];val b=lastH4[1]
-    val h4Adverse=if(direction=="LONG") b.l<a.l && b.c<a.c else b.h>a.h && b.c>a.c
+    val b=lastH4[1]
+    val h4Adverse=filters.h4Adverse
     audit.put("h4_adverse_price_structure",h4Adverse)
     // The last 12 completed H4 bars describe where current price sits within
     // the *observed* H4 price range. This is a measured retracement proxy,
@@ -178,11 +157,10 @@ internal fun reviewWilliamsTc2StopTightening(
     // a discretionary 3/4/5-bar replacement must retain at least a FULL
     // observed typical H1 range plus 10% uncertainty and two exchange ticks.
     // Confirmed structural fractals remain independently evaluated.
-    val ranges=last12H1.map { it.h-it.l }.sorted()
-    val med=(ranges[5]+ranges[6])/2.0
-    val fullRangeGuard=if(candidate.reason.startsWith("TC2_LAST_")) 1.1 else 0.5
-    val minDistance=max(2.0*tick,med*fullRangeGuard)
-    val distance=if(direction=="LONG") mark-candidate.stop else candidate.stop-mark
+    val med=filters.median
+    val fullRangeGuard=filters.fullRangeGuard
+    val minDistance=filters.minDistance
+    val distance=filters.distance
     audit.put("h1_median_closed_range",med)
         .put("h1_volatility_noise_guard_multiplier",fullRangeGuard)
         .put("h1_noise_guard_engineering_not_book_rule",true)
@@ -190,7 +168,7 @@ internal fun reviewWilliamsTc2StopTightening(
         .put("candidate_mark_gap",distance)
     if(!med.isFinite() || med<=0.0 || distance<=minDistance)
         return refuse("CANDIDATE_STOP_INSIDE_H1_PRICE_NOISE")
-    val h1Shock=williamsH1CounterImpulseVeto(direction,lastFive,last12H1)
+    val h1Shock=filters.shock
     audit.put("h1_fresh_adverse_extreme",h1Shock.freshCounterExtreme)
         .put("h1_last_bar_range_to_median",h1Shock.rangeOverMedian)
         .put("h1_last_bar_close_location",h1Shock.closeLocation)
@@ -203,13 +181,8 @@ internal fun reviewWilliamsTc2StopTightening(
     // or retain the existing signed exchange stop. This does not infer
     // an Elliott wave label and cannot loosen an existing protective STOP.
     if(candidate.reason.startsWith("TC2_LAST_")) {
-        val closeSorted=lastFive.map { it.c }.sorted()
-        val closeMedian=closeSorted[2]
-        val lastClose=lastFive.last().c
-        val priorClose=lastFive[lastFive.lastIndex-1].c
-        val adverseMomentum=if(direction=="LONG")
-            lastClose<=closeMedian && lastClose<priorClose
-        else lastClose>=closeMedian && lastClose>priorClose
+        val closeMedian=filters.closeMedian
+        val adverseMomentum=filters.adverseMomentum
         audit.put("h1_five_closed_bar_close_median",closeMedian)
             .put("h1_recent_close_against_5_bar_context",adverseMomentum)
             .put("h1_correction_guard_engineering_not_book_rule",true)

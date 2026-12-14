@@ -5,6 +5,7 @@ hypotheses: containment is observable, a uniquely correct Elliott count is not.
 No candle interpolation, confidence probability, or order submission lives here.
 """
 from __future__ import annotations
+from williams_exact_oscillators import bar_oscillators
 
 from dataclasses import asdict, dataclass, field
 from math import isfinite
@@ -162,6 +163,8 @@ def closed_wave_bars(bars: Sequence[WaveBar], frame: str, as_of: int) -> list[Wa
                 or min(b.o, b.l, b.c) <= 0 or b.h < max(b.o, b.c, b.l)
                 or b.l > min(b.o, b.c) or b.v < 0):
             raise ValueError("INVALID_OHLCV")
+        if b.t % duration != 0:
+            raise ValueError("OFF_UTC_INTERVAL_GRID")
         if i and b.t - closed[i - 1].t != duration:
             raise ValueError("GAPPED_OR_UNORDERED_HISTORY")
     # The latest fully closed candle must be present. At a new H1/H4
@@ -237,9 +240,7 @@ def wave_leg_observation_start(anchor,frame,frames):
 
 
 def _ao(bars):
-    mid = [(b.h + b.l) / 2 for b in bars]
-    return [ordered_sum(mid[i-4:i+1]) / 5 - ordered_sum(mid[i-33:i+1]) / 34
-            if i >= 33 else float("nan") for i in range(len(mid))]
+    return bar_oscillators(bars).ao
 
 
 def classify_fourth_ao(third_peak: float, fourth_minimum: float, scale_bars: int) -> str:
@@ -286,7 +287,8 @@ def _rhythm(h: WaveHypothesis, frames: Mapping[str, list[WaveBar]]) -> None:
     _, _, frame, indexes = min(options)
     h.scale_frame, h.scale_bars = frame, len(indexes)
     bars = frames[frame]
-    osc = _ao(bars)
+    oscillator_points=bar_oscillators(bars)
+    osc=oscillator_points.ao
     sign = 1 if h.direction == "UP" else -1
     p = h.anchors
 
@@ -308,7 +310,7 @@ def _rhythm(h: WaveHypothesis, frames: Mapping[str, list[WaveBar]]) -> None:
     third_index=unique_price_index(p[3])
     fourth_index=unique_price_index(p[4]) if len(p)>=5 else indexes[-1]
     h.third_momentum=(evaluate_third_momentum(bars,osc,indexes[0],third_index,fourth_index,
-        h.direction,FRAME_MS[frame]) if third_index is not None and fourth_index is not None else
+        h.direction,FRAME_MS[frame],oscillator_points) if third_index is not None and fourth_index is not None else
         third_momentum_unavailable("SCALE_PRICE_EXTREME_MISSING_OR_AMBIGUOUS"))
     # The wrong 100-140 scale is a primary evidence failure, even if the
     # precise price-extreme timestamp is also unknown. No wave-4 minimum.
@@ -396,7 +398,8 @@ def hypotheses_from_anchors(frame: str, bars: list[WaveBar],
                             anchors: Sequence[WaveAnchor]) -> list[WaveHypothesis]:
     """Enumerate both orientations; do not turn the latest eight-bar trend into a count."""
     out = []
-    osc = _ao(bars)
+    oscillator_points = bar_oscillators(bars)
+    osc = oscillator_points.ao
     duration = FRAME_MS[frame]
     for n in range(2, min(9, len(anchors)) + 1):
         p = list(anchors[-n:])
@@ -475,8 +478,7 @@ def hypotheses_from_anchors(frame: str, bars: list[WaveBar],
         if n >= 8 and price[7] >= price[5]:
             h.alternatives.append("IRREGULAR_CORRECTION")
         valid_ao = [v for v in osc[-5:] if isfinite(v)]
-        h.momentum_shift = (len(valid_ao) == 5 and sign * valid_ao[-1] <
-                            sign * ordered_sum(valid_ao) / 5 and
+        h.momentum_shift = (len(valid_ao) == 5 and sign * oscillator_points.ac[-1] < 0 and
                             sign * valid_ao[-1] < sign * valid_ao[-2])
         # TC1 PDF53,82-83 / Course Level III PDF77: an extreme
         # squat is terminal W5 evidence only after SIX causal pivots.

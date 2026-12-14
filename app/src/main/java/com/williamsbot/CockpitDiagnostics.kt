@@ -37,7 +37,8 @@ internal object CockpitDiagnostics {
         // a healthy execution door is necessary but not sufficient for a new order.
         val reservedRisk = status.optDouble("reserved_risk_pct", Double.NaN)
         val totalRiskLimit = status.optDouble("max_total_risk_pct", Double.NaN)
-        val riskBudgetKnown = reservedRisk.isFinite() && totalRiskLimit.isFinite() &&
+        val reserveUnknown=status.optString("reserved_risk_status")=="UNKNOWN"
+        val riskBudgetKnown = !reserveUnknown && reservedRisk.isFinite() && totalRiskLimit.isFinite() &&
             reservedRisk >= 0.0 && totalRiskLimit > 0.0
         val riskBudgetExhausted = riskBudgetKnown && reservedRisk >= totalRiskLimit - 1e-9
         val riskBudgetRemaining = if (riskBudgetKnown) (totalRiskLimit - reservedRisk).coerceAtLeast(0.0)
@@ -49,7 +50,7 @@ internal object CockpitDiagnostics {
         val entries = technical && coordinatorReady &&
             status.optBoolean("execution_enabled") && !status.optBoolean("paused") &&
             !status.optBoolean("reconcile_required", true) && !status.optBoolean("kill_switch_latched") &&
-            !riskBudgetExhausted
+            !riskBudgetExhausted && !reserveUnknown
         val positions = rows(status.optJSONArray("futures_positions"))
         val intents = rows(coordinator.optJSONArray("pending_intent_details"))
         val unprotected = positions.filter { p ->
@@ -105,6 +106,7 @@ internal object CockpitDiagnostics {
                 "не отменяйте стоп открытой позиции. Автоматическая отмена запрещена."
             !coordinatorReady && coordinator.optString("blocker") == "exchange_reconciliation_in_progress" ->
                 "Binance: выполняется текущая сверка позиций и заявок; новые входы временно ожидают проверки"
+            reserveUnknown -> "Резерв риска не подтверждён: "+status.optString("reserved_risk_blocker")+". Новые входы заблокированы; обязательства сохранены."
             !coordinatorReady -> russianExecutionBlocker(coordinator.optString("blocker"))
             // H1 scanner failure/mid-scan is displayed separately. It never
             // overrides the real signed risk/transport admission state.
@@ -126,6 +128,8 @@ internal object CockpitDiagnostics {
             .put("scanner_currently_running",scannerState == "RUNNING")
             .put("execution_door_ready", status.optBoolean("execution_enabled") && coordinatorReady)
             .put("entry_risk_budget_known", riskBudgetKnown)
+            .put("entry_reserved_risk_status",if(reserveUnknown) "UNKNOWN" else if(riskBudgetKnown) "KNOWN" else "UNKNOWN")
+            .put("entry_reserved_risk_blocker",status.opt("reserved_risk_blocker") ?: JSONObject.NULL)
             .put("entry_risk_budget_exhausted", riskBudgetExhausted)
             .put("entry_reserved_risk_pct", if (riskBudgetKnown) reservedRisk else JSONObject.NULL)
             .put("entry_max_total_risk_pct", if (riskBudgetKnown) totalRiskLimit else JSONObject.NULL)
@@ -765,7 +769,7 @@ internal object CockpitDiagnostics {
         val reserved = status.optDouble("reserved_risk_pct")
         val limit = status.optDouble("max_total_risk_pct")
         check("RISK-02", "risk", "Совокупный резерв риска", when {
-            !reserved.isFinite() || !limit.isFinite() || limit <= 0 -> "NOT_VERIFIED"
+            status.optString("reserved_risk_status")=="UNKNOWN" || !reserved.isFinite() || !limit.isFinite() || limit <= 0 -> "NOT_VERIFIED"
             reserved < 0 || reserved > limit + 1e-9 -> "FAIL"
             else -> "PASS"
         }, "Резерв=$reserved; предел=$limit. Фактический риск открытых позиций проверяется RISK-01.")
@@ -962,6 +966,6 @@ internal fun canShutdownFuturesRuntime(cancellationConfirmed: Boolean, positions
         CockpitDiagnostics.rows(positions).all { row ->
             row.optString("positionAmt").toDoubleOrNull()?.let { it.isFinite() && it == 0.0 } == true
         } && CockpitDiagnostics.rows(intents).size == intents.length() &&
-        CockpitDiagnostics.rows(intents).none { isEntryCampaignReserved(it) ||
+        CockpitDiagnostics.rows(intents).none { isEntryCampaignReserved(it,intents) ||
             (it.optString("intent_role", "ENTRY") == "EXIT" && it.optString("exchange_status") != "EXIT_CONFIRMED") }
 

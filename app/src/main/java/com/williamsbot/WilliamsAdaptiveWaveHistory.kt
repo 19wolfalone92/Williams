@@ -145,15 +145,13 @@ internal fun adaptiveWave4AoEvidence(
         ?:return out.put("reason","W3_EXTREME_NOT_PRESENT_ON_SELECTED_FRAME")
     val fourthAt=actualExtreme(p[4])
         ?:return out.put("reason","W4_EXTREME_NOT_PRESENT_ON_SELECTED_FRAME")
-    val mids=rows.map { (it.h+it.l)/2.0 }
-    val ao=rows.indices.map { i -> if(i<33) Double.NaN else
-        (i-4..i).sumOf { mids[it] }/5.0 -
-            (i-33..i).sumOf { mids[it] }/34.0 }
+    val oscillators=exactWaveOscillators(rows)
+    val ao=oscillators.map { it.ao }
     val sign=if(scenario.direction=="UP") 1.0 else -1.0
     val thirdPriceIndex=rows.indexOfFirst { it.t==thirdAt }
     val fourthPriceIndex=rows.indexOfFirst { it.t==fourthAt }
     val momentum=evaluateWilliamsThirdMomentum(rows,ao,rows.indexOfFirst { it.t==cycleAt },
-        thirdPriceIndex,fourthPriceIndex,scenario.direction,ms)
+        thirdPriceIndex,fourthPriceIndex,scenario.direction,ms,oscillators)
     val third=if(momentum.observed) momentum.peakIndex!! else rows.indices.filter {
         rows[it].t>=secondAt && it<=minOf(fourthPriceIndex,thirdPriceIndex+5) &&
         ao[it].isFinite() && sign*ao[it]>0.0 }

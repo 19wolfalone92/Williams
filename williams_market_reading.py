@@ -1,4 +1,5 @@
 """One closed-bar chart reading; oscillator agreement is not a wave count."""
+from williams_exact_oscillators import bar_oscillators
 from math import isfinite
 
 from williams_market_geometry import alligator_phases, angulation_evidence
@@ -39,9 +40,9 @@ def market_reading(bars,phase_context,frame="1h",as_of=None):
         return result | {"state":"STALE_HISTORY"}
     mids=[(b.h+b.l)/2 for b in bars]
     def mean(n,i):return sum(mids[i-n+1:i+1])/n
-    ao=[mean(5,i)-mean(34,i) if i>=33 else float("nan") for i in range(len(bars))]
-    def signal(i):return sum(ao[i-4:i+1])/5
-    current=ao[-1];previous=ao[-2];ac=current-signal(len(bars)-1);prior_ac=previous-signal(len(bars)-2)
+    osc=bar_oscillators(bars);ao=osc.ao
+    def signal(i):return osc.signal[i]
+    current=ao[-1];previous=ao[-2];ac=osc.ac[-1];prior_ac=osc.ac[-2]
     fast,medium,slow=(mean(n,len(bars)-1) for n in (5,13,34))
     direction="UP" if fast>max(medium,slow) else "DOWN" if fast<min(medium,slow) else "NEUTRAL"
     momentum="UP" if current>previous else "DOWN" if current<previous else "NEUTRAL"

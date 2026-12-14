@@ -7,48 +7,22 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.security.MessageDigest
+import java.math.BigDecimal
 
 internal const val WILLIAMS_ALLIGATOR_WARMUP_BARS = 500
 internal fun canonicalAlligatorWarmupReady(closedBars: Int): Boolean =
     closedBars >= WILLIAMS_ALLIGATOR_WARMUP_BARS
 
-internal data class ClosedMedianBar(val openMs:Long,val median:Double)
+internal const val WILLIAMS_MATH_CHECKPOINT_MAX_BYTES = 500_000
+internal data class ClosedMedianBar(val openMs:Long,val median:Double,val high:Double?=null,val low:Double?=null) {
+    fun valid():Boolean = openMs>0L && median.isFinite() && median>0.0 &&
+        ((high==null && low==null) || (high!=null && low!=null && high.isFinite() && low.isFinite() &&
+            high>=low && low>0.0 && (high+low)/2.0==median))
+    fun sourceSum():BigDecimal = if(high==null) BigDecimal.valueOf(median).multiply(BigDecimal.valueOf(2))
+        else BigDecimal.valueOf(high).add(BigDecimal.valueOf(requireNotNull(low)))
+}
 internal data class WilliamsMathPoint(val ao:Double,val ac:Double,
     val jaw:Double?,val teeth:Double?,val lips:Double?)
-
-/** Constant-size sliding windows. Resum the 5/34/5 values in their canonical
- * order, rather than accumulating subtraction rounding drift across years.
- * That preserves the existing exact AO zero/colour comparison semantics. */
-private class ExactRollingWindow(private val length:Int) {
-    private val values=ArrayDeque<Double>(length)
-    fun push(value:Double) {
-        if(values.size==length) values.removeFirst()
-        values.addLast(value)
-    }
-    fun writeTo(out:DataOutputStream) {
-        out.writeInt(values.size)
-        values.forEach { out.writeDouble(it) }
-    }
-    fun readFrom(input:DataInputStream) {
-        val n=input.readInt()
-        require(n in 0..length)
-        values.clear()
-        repeat(n) {
-            val value=input.readDouble()
-            require(!value.isInfinite())
-            values.addLast(value)
-        }
-    }
-    fun mean():Double {
-        if(values.size!=length) return Double.NaN
-        var sum=0.0
-        for(value in values) {
-            if(!value.isFinite()) return Double.NaN
-            sum+=value
-        }
-        return (sum/length).takeIf { it.isFinite() } ?: Double.NaN
-    }
-}
 
 private class ShiftedSmma(private val period:Int,private val displacement:Int) {
     private var count=0
@@ -92,32 +66,28 @@ private class ShiftedSmma(private val period:Int,private val displacement:Int) {
  * look-ahead and no previous point is changed. The seed is the first input
  * bar; a shifted window/correction must explicitly rebuild from its own seed. */
 internal class WilliamsMathAccumulator {
-    private val fast=ExactRollingWindow(5)
-    private val slow=ExactRollingWindow(34)
-    private val acceleration=ExactRollingWindow(5)
+    private val sourceAo=ExactSourceAoWindow()
+    private val acceleration=ExactAcNumeratorWindow()
     private val jaw=ShiftedSmma(13,8)
     private val teeth=ShiftedSmma(8,5)
     private val lips=ShiftedSmma(5,3)
     private var lastOpen=Long.MIN_VALUE
     internal fun writeTo(out:DataOutputStream) {
         out.writeLong(lastOpen)
-        fast.writeTo(out);slow.writeTo(out);acceleration.writeTo(out)
+        sourceAo.writeTo(out);acceleration.writeTo(out)
         jaw.writeTo(out);teeth.writeTo(out);lips.writeTo(out)
     }
     internal fun readFrom(input:DataInputStream,expectedLast:Long) {
         lastOpen=input.readLong()
         require(lastOpen==expectedLast)
-        fast.readFrom(input);slow.readFrom(input);acceleration.readFrom(input)
+        sourceAo.readFrom(input);acceleration.readFrom(input)
         jaw.readFrom(input);teeth.readFrom(input);lips.readFrom(input)
     }
     fun append(bar:ClosedMedianBar):WilliamsMathPoint {
-        require(bar.openMs>lastOpen && bar.median.isFinite() && bar.median>0.0)
+        require(bar.openMs>lastOpen && bar.valid())
         lastOpen=bar.openMs
-        fast.push(bar.median); slow.push(bar.median)
-        val ao=(fast.mean()-slow.mean()).takeIf { it.isFinite() } ?: Double.NaN
-        acceleration.push(ao)
-        val ac=ao-acceleration.mean()
-        return WilliamsMathPoint(ao,ac,jaw.push(bar.median),teeth.push(bar.median),lips.push(bar.median))
+        val osc=acceleration.push(sourceAo.numerator(bar.sourceSum()))
+        return WilliamsMathPoint(osc.ao,osc.ac,jaw.push(bar.median),teeth.push(bar.median),lips.push(bar.median))
     }
 }
 
@@ -148,12 +118,13 @@ internal class IncrementalWilliamsMath {
         if(input.size !in 1..6000 || output.size!=input.size || key.length>512) return null
         val body=ByteArrayOutputStream()
         DataOutputStream(body).use { out ->
-            out.writeInt(1)
+            out.writeInt(3)
             out.writeUTF(key)
             out.writeLong(requireNotNull(seedOpenMs))
             out.writeInt(input.size)
             input.forEachIndexed { i,bar ->
                 out.writeLong(bar.openMs);out.writeDouble(bar.median)
+                out.writeDouble(bar.high ?: Double.NaN);out.writeDouble(bar.low ?: Double.NaN)
                 val p=output[i]
                 out.writeDouble(p.ao);out.writeDouble(p.ac)
                 out.writeDouble(p.jaw ?: Double.NaN)
@@ -168,13 +139,13 @@ internal class IncrementalWilliamsMath {
 
     /** Parse into temporary objects; failure leaves the existing state intact. */
     @Synchronized fun restore(expectedKey:String,checkpoint:ByteArray):Boolean {
-        if(checkpoint.size !in 33..400_000 || expectedKey.length>512) return false
+        if(checkpoint.size !in 33..WILLIAMS_MATH_CHECKPOINT_MAX_BYTES || expectedKey.length>512) return false
         return try {
             val body=checkpoint.copyOfRange(32,checkpoint.size)
             require(MessageDigest.isEqual(checkpoint.copyOfRange(0,32),
                 MessageDigest.getInstance("SHA-256").digest(body)))
             DataInputStream(ByteArrayInputStream(body)).use { data ->
-                require(data.readInt()==1 && data.readUTF()==expectedKey)
+                require(data.readInt()==3 && data.readUTF()==expectedKey)
                 val seed=data.readLong()
                 val n=data.readInt()
                 require(n in 1..6000 && seed>0)
@@ -186,7 +157,8 @@ internal class IncrementalWilliamsMath {
                     val open=data.readLong()
                     val median=readValue()
                     require(open>=seed && open>(bars.lastOrNull()?.openMs ?: 0L) && median.isFinite() && median>0.0)
-                    bars.add(ClosedMedianBar(open,median))
+                    val high=readValue().takeUnless { it.isNaN() }; val low=readValue().takeUnless { it.isNaN() }
+                    val bar=ClosedMedianBar(open,median,high,low); require(bar.valid()); bars.add(bar)
                     points.add(WilliamsMathPoint(readValue(),readValue(),readLine(),readLine(),readLine()))
                 }
                 val state=WilliamsMathAccumulator()
@@ -204,7 +176,7 @@ internal class IncrementalWilliamsMath {
 
     @Synchronized fun update(nextKey:String,bars:List<ClosedMedianBar>):List<WilliamsMathPoint> {
         val next=bars.toList()
-        require(next.all { it.openMs>0L && it.median.isFinite() && it.median>0.0 })
+        require(next.all { it.valid() })
         require(next.zipWithNext().all { (a,b)->b.openMs>a.openMs })
         if(next.isEmpty()) return emptyList()
         if(nextKey==key && next==input) return output
