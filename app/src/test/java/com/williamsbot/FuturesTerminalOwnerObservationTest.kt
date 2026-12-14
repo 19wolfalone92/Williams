@@ -29,28 +29,45 @@ class FuturesTerminalOwnerObservationTest {
     }
     private fun cancellation(dir:NativeFuturesCampaignCoordinator.Direction,case:String,lost:Boolean=false) {
         val s=SettlementTestStore();val e=CoordinatorTestExchange(dir);val c=NativeFuturesCampaignCoordinator(s){e.adapter()}
-        val reads=mutableListOf<String>();var staleInjected=false
+        val reads=mutableListOf<String>();var staleInjected=false;var afterTerminal=false
         e.beforeRequest={req,p->
             if(req.method=="GET" && req.url.encodedPath in setOf("/fapi/v1/algoOrder","/fapi/v1/order","/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders"))
                 reads+="${req.url.encodedPath}:client=${p["clientAlgoId"]?:p["origClientOrderId"]?:""}:order=${p["orderId"]?:""}:signed=${!p["signature"].isNullOrBlank()}"
-            if(case=="STALE_VERSION" && !staleInjected && req.method=="GET" && p["orderId"]=="42") {
+            if(case=="STALE_VERSION" && afterTerminal && !staleInjected && req.method=="GET" && p["orderId"]=="42") {
                 assertTrue(s.writeState(key,s.readState(key)!!));staleInjected=true
             }
         }
         assertTrue(c.reconcile().getBoolean("ok"));assertTrue(c.submitPendingEntry(plan(dir)).getBoolean("accepted"))
-        val p=e.algos.values.single(); e.positionSnapshotTransform={a->if(a.length()==0) SettlementFixture.flat() else a}
+        val p=e.algos.values.single()
+        // Recovery of a previously bound child differs from the V2 negative
+        // case where a child id first appears AFTER an unbound terminal parent.
+        // Build the binding through the real signed cancel/query path; omit
+        // explicit signed flatness so no release receipt can yet be created.
+        val boundRecovery=case in setOf("LATE_ZERO","STALE_VERSION","GUARD_FAIL","NO_SIGNED_FLAT")
+        fun child(q:String,id:String="42")=JSONObject().put("symbol",e.symbol).put("orderId",id)
+            .put("clientOrderId","CHILD_OWNER_OBS_${dir.name}").put("side",p.getString("side")).put("positionSide","BOTH")
+            .put("type","MARKET").put("reduceOnly",false).put("status","CANCELED").put("origQty",p.getString("quantity"))
+            .put("executedQty",q).put("avgPrice",if(q=="0")"0" else "100")
+        if(boundRecovery) {
+            p.put("actualOrderId","42")
+            e.orders["42"]=child("0")
+        } else e.positionSnapshotTransform={a->if(a.length()==0) SettlementFixture.flat() else a}
         if(lost){e.loseCancelReply=true;assertFalse(c.cancelPendingEntries("OUTSIDE_CONFIGURED_ENTRY_TIME").getBoolean("ok"));e.loseCancelReply=false}
         else p.put("algoStatus","CANCELED")
         val terminal=c.cancelPendingEntries("R59_STALE_PENDING_STATE");assertFalse(terminal.getBoolean("ok"))
         assertEquals("CLOSED_OR_STOPPED",campaignLifecycleStatus(owner(s)));assertEquals(1,rows(s,e));assertEquals(0,s.successfulReleaseWrites)
-        report("before_$case",s,e,c,terminal);val n=mutations(e);reads.clear()
+        if(boundRecovery) {
+            assertEquals("42",owner(s).getString("conditional_actual_order_id"))
+            assertEquals("42",owner(s).getString("actual_entry_order_id"))
+            assertEquals("0",owner(s).getString("actual_entry_executed_qty"))
+            e.positionSnapshotTransform={a->if(a.length()==0) SettlementFixture.flat() else a}
+        }
+        val priorObservation=owner(s).optLong("entry_order_observed_at_ms")
+        report("before_$case",s,e,c,terminal);val n=mutations(e);reads.clear();afterTerminal=true
         if(case!="NO_CHILD") {
             p.put("actualOrderId","42")
             val positive=case=="LATE_POSITIVE"
-            e.orders["42"]=JSONObject().put("symbol",e.symbol).put("orderId",if(case=="WRONG_CHILD")"43" else "42")
-                .put("clientOrderId","CHILD_OWNER_OBS_${dir.name}").put("side",p.getString("side")).put("positionSide","BOTH")
-                .put("type","MARKET").put("reduceOnly",false).put("status","CANCELED").put("origQty",p.getString("quantity"))
-                .put("executedQty",if(positive)"0.25" else "0").put("avgPrice",if(positive)"100" else "0")
+            e.orders["42"]=child(if(positive)"0.25" else "0",if(case=="WRONG_CHILD")"43" else "42")
         }
         if(case=="WRONG_ACCOUNT" || case=="OLD_GENERATION" || case=="CONFLICT") {
             val a=JSONArray(s.readState(key));val o=a.getJSONObject(0)
@@ -78,7 +95,11 @@ class FuturesTerminalOwnerObservationTest {
                 assertFalse(reads.any{it.contains("/fapi/v1/order:") && it.contains("order=42:")})
             }
             if(case in setOf("WRONG_ACCOUNT","OLD_GENERATION")) assertFalse(reads.any{it.contains("/fapi/v1/algoOrder:client=W2E_OWNER_OBS_")})
-            if(case=="STALE_VERSION") { assertTrue(staleInjected);assertTrue(owner(s).optString("actual_entry_order_id").isBlank()) }
+            if(case=="STALE_VERSION") {
+                assertTrue(staleInjected);assertEquals("42",owner(s).getString("actual_entry_order_id"))
+                assertEquals(priorObservation,owner(s).optLong("entry_order_observed_at_ms"))
+                assertFalse(owner(s).has(FuturesCampaignSettlement.KEY))
+            }
             if(case=="LATE_POSITIVE") {
                 assertEquals(0,"0.25".toBigDecimal().compareTo(owner(s).getString("actual_entry_executed_qty").toBigDecimal()))
                 // A contradictory later zero response cannot erase the positive fill.
