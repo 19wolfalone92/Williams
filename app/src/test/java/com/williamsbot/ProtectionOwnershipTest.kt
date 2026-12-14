@@ -86,7 +86,10 @@ class ProtectionOwnershipTest {
             .put("order_status", "FILLED")
             .put("campaign_status", "CLOSED_OR_STOPPED")
         assertEquals("CLOSED_OR_STOPPED", campaignLifecycleStatus(closed))
-        assertFalse(isEntryCampaignReserved(closed))
+        // Terminal lifecycle alone no longer proves financial settlement.
+        assertEquals(SettlementRiskState.UNKNOWN, settlementRiskDecision(closed,null).state)
+        assertEquals("SETTLEMENT_LEGACY_RECEIPT_MISSING", settlementRiskDecision(closed,null).reason)
+        assertTrue(isEntryCampaignReserved(closed))
 
         val ambiguousExit = JSONObject()
             .put("intent_role", "EXIT")

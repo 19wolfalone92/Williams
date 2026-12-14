@@ -7965,8 +7965,18 @@ internal class NativeFuturesCampaignCoordinator(
         check(priorStatus !in ENTRY_ORDER_TERMINAL_STATUSES || priorStatus==parentStatus)
         // The zero path is strict and requires independent signed child proof.
         // Positive observations can never produce a zero-cancellation receipt.
-        if(quantity.signum()==0) check(FuturesCampaignSettlement.conditionalZeroIdentity(owner,parent,child))
-        else check(child.optString("status") in setOf("FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH"))
+        if(quantity.signum()==0) {
+            // A child first named only after the terminal parent observation is
+            // not an independently bound zero-exposure identity. Keep its
+            // reservation. A previously bound child may be re-read after a
+            // temporary matching-engine lookup failure. Positive executions
+            // remain eligible for read-only observation, never zero release.
+            check(listOf(owner.optString("conditional_actual_order_id"),
+                owner.optString("actual_entry_order_id")).any { it==actual }) {
+                "TERMINAL_ZERO_CHILD_IDENTITY_NOT_PREVIOUSLY_BOUND"
+            }
+            check(FuturesCampaignSettlement.conditionalZeroIdentity(owner,parent,child))
+        } else check(child.optString("status") in setOf("FILLED","CANCELED","CANCELLED","EXPIRED","EXPIRED_IN_MATCH"))
         val at=clock();check(at>=generation && adapter.entryFinancialAccountFingerprint()==account)
         next.put("conditional_parent_status",parentStatus).put("conditional_actual_order_id",actual)
             .put("order_status",parentStatus).put("exchange_status",parentStatus)

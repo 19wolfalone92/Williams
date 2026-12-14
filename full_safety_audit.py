@@ -549,7 +549,7 @@ tc2_exit_policy = read_text(ROOT / "williams_exit_policy.py")
 finding(
     "PASS" if "plan_williams_stop(" in futures_runtime
     and 'min(b.l for b in bars[-window:]) if long else max(b.h for b in bars[-window:])' in tc2_exit_policy
-    and 'offer(extreme,"CONFIRMED_H1_FRACTAL")' in tc2_exit_policy
+    and 'offer(extreme,"CONFIRMED_H1_FRACTAL", int(bars[i].t))' in tc2_exit_policy
     and "def tc2_exact_structural_stop(" in tc2_exit_policy
     and "source % step != 0" in tc2_exit_policy
     and "Decimal(str(source_extreme))" in tc2_exit_policy
