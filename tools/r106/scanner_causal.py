@@ -75,7 +75,6 @@ def run(root,changes,out,rank_only=False):
                     winner=clean_signal(winner.signal) if winner else None,reason=reason))
                 out.write_text(json.dumps({'manifest':d,'rank_only':rank_only,'results':results},indent=2,allow_nan=False))
                 print(sym,now,len(cs),reason,flush=True)
-        del h1,m5,frames
         out.write_text(json.dumps({'manifest':d,'rank_only':rank_only,'results':results},indent=2,allow_nan=False))
     return results
 if __name__=='__main__':
