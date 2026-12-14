@@ -562,7 +562,13 @@ def test_android_campaign_lifecycle_is_separate_from_exchange_order_status():
     assert 'intent.optString("campaign_status")' in coordinator
     assert 'intent.optString("order_status")' in coordinator
     assert '"FILL_CONFIRMATION_PENDING"' in coordinator
-    assert "isEntryCampaignReserved(intent)" in coordinator
+    # Reservation decisions now require the paired journal context. A terminal
+    # lifecycle status alone never proves that the financial reserve is released.
+    assert "isEntryCampaignReserved(intent,intents)" in coordinator
+    assert "settlementRiskDecision(intent,all).state!=SettlementRiskState.RELEASED" in coordinator
+    settlement = _read(ANDROID / "java/com/williamsbot/FuturesReservationJournal.kt")
+    assert 'SETTLEMENT_LEGACY_RECEIPT_MISSING' in settlement
+    assert 'SETTLEMENT_PAIRED_READ_UNAVAILABLE' in settlement
     assert "futuresPositionSlotBlocker(" in coordinator
     assert "maxPositions = MAX_FUTURES_CAMPAIGNS" in coordinator
     assert "latestEntryIntentIndex(intents, symbol)" in coordinator
@@ -643,7 +649,12 @@ def test_android_entry_cancellation_rechecks_order_and_partial_fill_before_retir
     assert "cancel_prior_order_status" in cancel
     assert 'campaignStatus = "FILL_CONFIRMATION_PENDING"' not in cancel
     assert 'exchangeStatus in setOf("FILLED", "FINISHED") || reportedExecuted' in cancel
-    assert 'futuresTerminalEntryProvenUnfilled(intent, confirmedOrder)' in cancel
+    # Conditional orders can spawn an exchange child: prove the actual child
+    # identity and signed zero execution before atomic cancellation settlement.
+    assert 'futuresTerminalEntryProvenUnfilled(intent, confirmedOrder,signedChild)' in cancel
+    assert 'FuturesCampaignSettlement.conditionalZeroIdentity(intent,confirmedOrder,child)' in cancel
+    assert 'commitZeroCancellation(adapter,intent,confirmedOrder,signedChild)' in cancel
+    assert 'zeroExecuted(child, true)' in coordinator
     assert 'ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN' in cancel
     assert 'pendingFillReconciliation' in cancel
     assert 'futuresTerminalEntryProvenUnfilled(intent, order, child)' in coordinator

@@ -437,7 +437,19 @@ def main() -> None:
     teeth_source=read("app/src/main/java/com/williamsbot/WilliamsBookH1EntryPolicy.kt")
     must(teeth_source, "if(entry>teeth)", "WM3 actual LONG breakout beyond current Teeth")
     must(teeth_source, "if(entry<teeth)", "WM3 actual SHORT breakout beyond current Teeth")
-    must(runtime_source, "val slowValues = medianPrices.subList(index - 33, index + 1)", "StandaloneRuntime.kt")
+    # R104/R105 moved the exact AO arithmetic to a shared core. Verify
+    # both production delegation and the original 5/34-window semantics.
+    must(runtime_source, "return exactMedianAoAt(medianPrices,index)", "StandaloneRuntime.kt median AO delegation")
+    must(runtime_source, "exactAoAt(candles, index)", "StandaloneRuntime.kt source AO delegation")
+    exact_ao = read("app/src/main/java/com/williamsbot/WilliamsExactAo.kt")
+    for needle in ("if (index < 33 || index >= candles.size)",
+                   "for (i in index - 33..index)",
+                   "if (i >= index - 4) fast = fast.add(sum)",
+                   "fast.multiply(BigDecimal.valueOf(34)).subtract(slow.multiply(BigDecimal.valueOf(5)))",
+                   ".divide(BigDecimal.valueOf(340)",
+                   "val window=values.subList(index-33,index+1)",
+                   "window.takeLast(5)"):
+        must(exact_ao, needle, "Canonical exact AO 5/34 period contract")
     must_not(runtime_source, "medians.subList(index - 34, index + 1).average()", "StandaloneRuntime.kt")
     indicator_test = read("app/src/test/java/com/williamsbot/WilliamsIndicatorParityTest.kt")
     for needle in (
@@ -451,8 +463,14 @@ def main() -> None:
     hierarchy_source = read("app/src/main/java/com/williamsbot/WilliamsWaveHierarchy.kt")
     must(hierarchy_source, 'williamsRequiredWaveFrames = listOf("1d", "4h", "1h", "15m")',
          "Wave hierarchy must require all D1/H4/H1/M15 market degrees")
-    must(hierarchy_source, 'asOf - (closed.last().t + duration) < duration',
+    must(hierarchy_source, "closedWilliamsWaveBars(frames[frame].orEmpty(),frame,asOf)",
+         "Every wave passport delegates to the canonical closed-bar policy")
+    closed_bar_policy = read("app/src/main/java/com/williamsbot/WilliamsClosedBarPolicy.kt")
+    must(closed_bar_policy, "val closed = bars.filter { it.t <= asOf - duration }",
+         "Every wave passport excludes unclosed bars")
+    must(closed_bar_policy, 'asOf - (closed.last().t + duration) < duration',
          "Every wave passport must use latest genuinely closed bar")
+    must(closed_bar_policy, '"STALE_CLOSED_HISTORY"', "Missing latest closed bar is rejected")
     must(runtime_source,'for (frame in (williamsRequiredWaveFrames + "6h").distinct())',
          "Preserve 6h as independent context, not 4h parent")
     must(runtime_source,'.put("wm1_ao_color_is_mandatory",true)',
@@ -486,17 +504,27 @@ def main() -> None:
     # last-H1 shock into a same-candle trailing STOP. Audit must remain durable.
     for needle in (
         "UNCONFIRMED_H1_COUNTER_IMPULSE_RETAIN_SIGNED_STOP",
-        "williamsH1CounterImpulseVeto(",
-        "val minDistance=max(2.0*tick,med*fullRangeGuard)",
-        "val fullRangeGuard=if(candidate.reason.startsWith(\"TC2_LAST_\")) 1.1 else 0.5",
         "H1_ADVERSE_FIVE_BAR_CORRECTION_RETAIN_SIGNED_STOP",
         "h1_full_closed_source",
         "h4_full_closed_source",
         "full_source_is_exclusively_closed_at_asof",
     ):
         must(trail_review, needle, "TC2 causal H1 stop quality gate")
-    must_not(trail_review, "minOf(med*0.5, mark*0.0015)",
-             "Unsafe 0.15% cap on H1 noise guard")
+    # The numerical filters were extracted into Tc2StopDecisionCore. The
+    # same multipliers, two-tick floor and shock veto must remain operative.
+    stop_core = read("app/src/main/java/com/williamsbot/Tc2StopDecisionCore.kt")
+    for needle in ('val bar=candidate.reason.startsWith("TC2_LAST_")',
+                   "val fullRangeGuard=if(bar) 1.1 else 0.5",
+                   "max(2.0*tick,med*fullRangeGuard)",
+                   "williamsH1CounterImpulseVeto(direction,lastFive,last12H1)"):
+        must(stop_core, needle, "TC2 causal H1 stop quality gate: shared core")
+    for needle in ("val filters=tc2StopReviewFilters(direction,openedAtMs,mark,tick,h1,h4,barChoice.window,candidate)",
+                   "val minDistance=filters.minDistance", "val h1Shock=filters.shock",
+                   "distance<=minDistance", "h1Shock.block"):
+        must(trail_review, needle, "TC2 causal H1 stop quality gate: production delegation")
+    for source in (trail_review, stop_core):
+        must_not(source, "minOf(med*0.5, mark*0.0015)",
+                 "Unsafe 0.15% cap on H1 noise guard")
     for needle in (
         "auditStore.recordStopTrailDecision(",
         "\"PROPOSED_BEFORE_MUTATION\"",
@@ -529,11 +557,13 @@ def main() -> None:
          "window !in listOf(3,4,5)",
          "TC2 live stop executor must NEVER silently veto four-bar book method")
     adaptive_selector = read("app/src/main/java/com/williamsbot/Tc2AdaptiveBarChoice.kt")
+    adaptive_core = read("app/src/main/java/com/williamsbot/Tc2AdaptiveBarChoiceCore.kt")
     for needle in ("chooseTc2AdaptiveBarWindow(", "STRONG_ORDERLY_H1_H4_IMPULSE_USE_THREE",
                    "MODERATE_ORDERLY_H1_H4_IMPULSE_USE_FOUR",
-                   "UNCONFIRMED_OR_CORRECTING_MOMENTUM_KEEP_FIVE",
-                   "automatic_window_selection_is_engineering_not_book_quote"):
-        must(adaptive_selector, needle, "TC2 adaptive 3/4/5 closed H1 bar policy")
+                   "UNCONFIRMED_OR_CORRECTING_MOMENTUM_KEEP_FIVE"):
+        must(adaptive_core, needle, "TC2 adaptive 3/4/5 closed H1 bar policy")
+    must(adaptive_selector, "automatic_window_selection_is_engineering_not_book_quote",
+         "TC2 adaptive selection evidence is not a book quote")
     for needle in ("val barChoice=chooseTc2AdaptiveBarWindow(",
                    "window=barChoice.window",
                    "tc2_live_345_bar_choice",
