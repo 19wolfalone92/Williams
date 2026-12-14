@@ -620,7 +620,7 @@ class NativeFuturesCoordinatorLifecycleTest {
     @Test fun durableEntryDispatchFenceSeparatesPreparedAndUncertainAcrossCoordinatorRestart() {
         for (direction in NativeFuturesCampaignCoordinator.Direction.entries)
         for (phase in listOf("PREPARED_NO_DISPATCH_V1","DISPATCH_ARMED_V1","ACKNOWLEDGED_V1")) {
-            val journal=Journal()
+            val journal=Journal(qualifiedSettlement=true)
             val exchange=Exchange(direction)
             val signal="R57-${direction.name}-${phase}"
             val planned=plan(direction).copy(signalId=signal)
@@ -652,13 +652,13 @@ class NativeFuturesCoordinatorLifecycleTest {
                 assertEquals(deletes, exchange.requests.count { it.method == "DELETE" })
             }
             val checked=restarted.reconcile()
-            val after=restarted.intentsSnapshot().getJSONObject(0)
+            val view=restarted.intentsSnapshot();val after=view.getJSONObject(0)
             assertEquals(posts,exchange.posts("/fapi/v1/algoOrder"))
             when(phase) {
                 "PREPARED_NO_DISPATCH_V1" -> {
                     assertTrue(checked.toString(),checked.getBoolean("ok"))
                     assertTrue(futuresEntryNeverDispatched(after,recovered=true))
-                    assertFalse(isEntryCampaignReserved(after))
+                    assertFalse(isEntryCampaignReserved(after,view))
                     assertEquals(1,williamsBookH1RetryGeneration(restarted.intentsSnapshot(),signal))
                 }
                 "DISPATCH_ARMED_V1" -> {
@@ -1041,7 +1041,10 @@ class NativeFuturesCoordinatorLifecycleTest {
         val exchange = Exchange(NativeFuturesCampaignCoordinator.Direction.LONG)
         val coordinator = NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
         val result = coordinator.reconcile()
-        assertTrue(result.toString(), result.getBoolean("ok"))
+        // Legacy rows have no settlement proof: performance and cleanup
+        // must not establish entry readiness by themselves.
+        assertFalse(result.toString(), result.getBoolean("ok"))
+        assertTrue(result.toString(),result.optString("actual_risk_audit_blocker").contains("SETTLEMENT_LEGACY_RECEIPT_MISSING"))
         val after = JSONArray(journal.readState("futures_campaign_intents_v2"))
         assertEquals(80, after.length())
         // One final durable batch commit preserves legacy migrations, but
@@ -1051,7 +1054,7 @@ class NativeFuturesCoordinatorLifecycleTest {
             journal.intentsWriteCount - before <= 8)
         assertEquals("CLOSED_OR_STOPPED", after.getJSONObject(0).getString("campaign_status"))
         assertFalse(exchange.requests.any { it.method != "GET" })
-        assertTrue(coordinator.status().getBoolean("ready_for_new_entry"))
+        assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
     }
 
     @Test fun archivedOwnersWithRememberedStopsReuseSignedSnapshotsWithoutRepeatedJournalWrites() {
@@ -1072,8 +1075,11 @@ class NativeFuturesCoordinatorLifecycleTest {
         val exchange = Exchange(NativeFuturesCampaignCoordinator.Direction.LONG)
         val coordinator = NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
         val result = coordinator.reconcile()
-        assertTrue(result.toString(), result.getBoolean("ok"))
-        assertTrue(coordinator.status().getBoolean("ready_for_new_entry"))
+        // Legacy rows have no settlement proof: performance and cleanup
+        // must not establish entry readiness by themselves.
+        assertFalse(result.toString(), result.getBoolean("ok"))
+        assertTrue(result.toString(),result.optString("actual_risk_audit_blocker").contains("SETTLEMENT_LEGACY_RECEIPT_MISSING"))
+        assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
         // One account-wide GET + a per-symbol GET + a final signed GET,
         // NOT one REST request for each of 80 former campaigns.
         val algoGets = exchange.requests.count { it.method == "GET" &&
@@ -1150,7 +1156,7 @@ class NativeFuturesCoordinatorLifecycleTest {
         assertFalse(result.getBoolean("ready_for_new_entry"))
         assertTrue(exchange.requests.isEmpty())
     }
-    private class Journal : FuturesCampaignStateStore {
+    private class Journal(private val qualifiedSettlement:Boolean=false) : FuturesCampaignStateStore {
         private val values = mutableMapOf<String, String>()
         private val revisions = mutableMapOf<String, Long>()
         var rejectWrites = false
@@ -1166,8 +1172,20 @@ class NativeFuturesCoordinatorLifecycleTest {
             if (!writeState(key,value)) return null
             return FuturesStateSnapshot(value,next)
         }
+        @Synchronized override fun readVersionedPair(journalKey:String,ledgerKey:String):FuturesStatePair? =
+            if(qualifiedSettlement) FuturesStatePair(readVersionedState(journalKey),readVersionedState(ledgerKey)) else null
+        @Synchronized override fun compareAndSwapStateWithGuard(key:String,expected:FuturesStateSnapshot,value:String,
+            guardKey:String,guard:FuturesStateSnapshot):FuturesStateSnapshot? {
+            if(!qualifiedSettlement || rejectWrites || readVersionedState(key)!=expected || readVersionedState(guardKey)!=guard) return null
+            if(key!=SettlementFixture.key || !FuturesCampaignSettlement.journalWriteAllowed(expected.value,value,expected.revision!!,
+                    if(guardKey==FUTURES_ENTRY_FINANCIAL_LEDGER_KEY) guard.revision else null)) return null
+            values[key]=value;revisions[key]=expected.revision+1;intentsWriteCount++
+            afterWrite?.invoke(key,value)
+            return readVersionedState(key)
+        }
         @Synchronized override fun writeState(key: String, value: String): Boolean {
             if (rejectWrites || rejectDecisionWrites && key.startsWith("decision_execution_")) return false
+            if(qualifiedSettlement && key==SettlementFixture.key && !FuturesCampaignSettlement.journalWriteAllowed(values[key],value,revisions[key]?:0L)) return false
             values[key] = value
             revisions[key] = (revisions[key] ?: 0L) + 1L
             if (key == "futures_campaign_intents_v2") intentsWriteCount++
@@ -1775,11 +1793,21 @@ class NativeFuturesCoordinatorLifecycleTest {
         assertEquals(0,exchange.posts("/fapi/v1/algoOrder"))
         assertEquals("REJECTED",coordinator.intentsSnapshot().getJSONObject(0).getString("order_status"))
     }
+    private fun bindCanceledZeroChild(exchange:Exchange,parent:JSONObject) {
+        parent.put("actualOrderId","42")
+        exchange.orders["42"]=JSONObject().put("symbol",exchange.symbol).put("orderId","42")
+            .put("clientOrderId","MODELED_ZERO_CHILD").put("side",parent.getString("side"))
+            .put("positionSide","BOTH").put("type","MARKET").put("reduceOnly",false)
+            .put("status","CANCELED").put("origQty",parent.getString("quantity"))
+            .put("executedQty","0").put("avgPrice","0")
+        exchange.positionSnapshotTransform={a->if(a.length()==0) SettlementFixture.flat() else a}
+    }
+
     @Test fun closedPolicyStillAllowsCancellationRecoveryAndFillProtection() {
         for(filled in listOf(false,true)) {
             val now=java.time.Instant.parse("2026-10-19T21:00:00Z").toEpochMilli()
             val exchange=Exchange(NativeFuturesCampaignCoordinator.Direction.LONG);var policy=WilliamsEntryTimePolicy()
-            val coordinator=NativeFuturesCampaignCoordinator(Journal(),clock={now}) { exchange.adapter() }
+            val coordinator=NativeFuturesCampaignCoordinator(SettlementTestStore(),clock={now}) { exchange.adapter() }
             coordinator.setEntryTimePolicyProvider { policy };coordinator.reconcile()
             assertTrue(coordinator.submitPendingEntry(plan(NativeFuturesCampaignCoordinator.Direction.LONG)).getBoolean("accepted"))
             policy=WilliamsEntryTimePolicy("UTC_WINDOW","08:00","20:00")
@@ -1788,6 +1816,7 @@ class NativeFuturesCoordinatorLifecycleTest {
                 assertEquals("OPEN_PROTECTED",coordinator.state.name)
                 assertTrue(exchange.algos.values.any { it.optString("closePosition")=="true" && it.optString("algoStatus")=="NEW" })
             } else {
+                exchange.afterAlgoMutation={req,parent -> if(req.method=="DELETE") bindCanceledZeroChild(exchange,parent) }
                 exchange.loseCancelReply=true
                 assertFalse(coordinator.cancelPendingEntries("OUTSIDE_CONFIGURED_ENTRY_TIME").getBoolean("ok"))
                 assertEquals("CANCEL_SUBMISSION_UNKNOWN",coordinator.intentsSnapshot().getJSONObject(0).getString("order_status"))
@@ -1838,7 +1867,7 @@ class NativeFuturesCoordinatorLifecycleTest {
         for(direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             for(scenario in listOf("FILLED", "FINISHED", "CANCELED_WITH_CHILD", "CANCELED_MISSING_CHILD_FIELD", "CANCELED_ZERO_PROVEN")) {
                 val exchange=Exchange(direction)
-                val journal=Journal()
+                val journal=SettlementTestStore()
                 val coordinator=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
                 assertTrue(coordinator.reconcile().getBoolean("ok"))
                 assertTrue(coordinator.submitPendingEntry(plan(direction)).getBoolean("accepted"))
@@ -1847,14 +1876,14 @@ class NativeFuturesCoordinatorLifecycleTest {
                     "FILLED", "FINISHED" -> parent.put("algoStatus",scenario)
                     "CANCELED_WITH_CHILD" -> parent.put("algoStatus","CANCELED").put("actualOrderId","42")
                     "CANCELED_MISSING_CHILD_FIELD" -> { parent.put("algoStatus","CANCELED"); parent.remove("actualOrderId") }
-                    else -> parent.put("algoStatus","CANCELED")
+                    else -> { parent.put("algoStatus","CANCELED");bindCanceledZeroChild(exchange,parent) }
                 }
                 val deletes=exchange.requests.count { it.method=="DELETE" }
                 val outcome=coordinator.cancelPendingEntries("R59_STALE_PENDING_STATE")
-                val intent=coordinator.intentsSnapshot().getJSONObject(0)
+                val view=coordinator.intentsSnapshot();val intent=view.getJSONObject(0)
                 assertEquals(scenario,deletes,exchange.requests.count { it.method=="DELETE" })
                 assertEquals(scenario,scenario=="CANCELED_ZERO_PROVEN",outcome.getBoolean("ok"))
-                assertEquals(scenario,scenario!="CANCELED_ZERO_PROVEN",isEntryCampaignReserved(intent))
+                assertEquals(scenario,scenario!="CANCELED_ZERO_PROVEN",isEntryCampaignReserved(intent,view))
                 if(scenario!="CANCELED_ZERO_PROVEN") assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
                 if(scenario=="CANCELED_WITH_CHILD" || scenario=="CANCELED_MISSING_CHILD_FIELD") {
                     val restart=NativeFuturesCampaignCoordinator(journal) { exchange.adapter() }
@@ -1923,14 +1952,18 @@ class NativeFuturesCoordinatorLifecycleTest {
     @Test fun confirmedUnfilledH1CancellationAllowsOneNewAttemptWithANewId() {
         for(direction in NativeFuturesCampaignCoordinator.Direction.entries) {
             val exchange=Exchange(direction)
-            val coordinator=NativeFuturesCampaignCoordinator(Journal()) { exchange.adapter() }
+            val coordinator=NativeFuturesCampaignCoordinator(SettlementTestStore()) { exchange.adapter() }
             assertTrue(coordinator.reconcile().getBoolean("ok"))
             val parent="BTCUSDT:1h:${direction.name}:FRACTAL"
             val first=plan(direction).copy(clientId=williamsBookH1ClientId("BTCUSDT",parent),signalId=parent)
             assertTrue(coordinator.submitPendingEntry(first).getBoolean("accepted"))
+            exchange.afterAlgoMutation={req,p -> if(req.method=="DELETE") bindCanceledZeroChild(exchange,p) }
             assertTrue(coordinator.cancelPendingEntries("TEST_TEETH_INVALIDATED","BTCUSDT").getBoolean("ok"))
             assertTrue(coordinator.reconcile().getBoolean("ok"))
-            val generation=williamsBookH1RetryGeneration(coordinator.intentsSnapshot(),parent)
+            val view=coordinator.intentsSnapshot()
+            assertEquals(SettlementRiskState.RELEASED,settlementRiskDecision(view.getJSONObject(0),view).state)
+            assertNull(williamsBookH1RetryGeneration(JSONArray(view.toString()),parent)) // unbound receipt
+            val generation=williamsBookH1RetryGeneration(view,parent)
             assertEquals(1,generation)
             val retry=first.copy(clientId=williamsBookH1ClientId("BTCUSDT",parent,requireNotNull(generation)))
             val admitted=coordinator.submitPendingEntry(retry)
@@ -2808,7 +2841,7 @@ class NativeFuturesCoordinatorLifecycleTest {
         }
     }
 
-    private fun persistReversalSignal(coordinator:NativeFuturesCampaignCoordinator,journal:Journal,
+    private fun persistReversalSignal(coordinator:NativeFuturesCampaignCoordinator,journal:FuturesCampaignStateStore,
         direction:NativeFuturesCampaignCoordinator.Direction,now:Long) {
         val owner=coordinator.intentsSnapshot().getJSONObject(0)
         val opposite=if(direction.name=="LONG") "SHORT" else "LONG"
@@ -2849,7 +2882,7 @@ class NativeFuturesCoordinatorLifecycleTest {
         val h=3_600_000L
         for(direction in NativeFuturesCampaignCoordinator.Direction.entries) for(lostReply in listOf(false,true)) {
             var now=System.currentTimeMillis()-4*h
-            val journal=Journal();val (coordinator,exchange)=open(direction,journal=journal,clock={now})
+            val journal=SettlementTestStore();val (coordinator,exchange)=open(direction,journal=journal,clock={now},settlementQualified=true)
             now+=4*h;persistReversalSignal(coordinator,journal,direction,now)
             val ownerId=coordinator.intentsSnapshot().getJSONObject(0).getString("client_id")
             val oldStop=coordinator.intentsSnapshot().getJSONObject(0).getString("protection_client_id")
@@ -4312,7 +4345,12 @@ class NativeFuturesCoordinatorLifecycleTest {
             val original = exchange.algos.values.single { it.optString("closePosition") == "true" }
             exchange.quantity = 0.0
             val result = coordinator.reconcile()
-            assertTrue(result.toString(), result.getBoolean("ok"))
+            // Flat/STOP cleanup without a signed exit is not settlement.
+            assertFalse(result.toString(),result.getBoolean("ok"))
+            assertTrue(result.toString(),result.optString("actual_risk_audit_blocker").contains("SETTLEMENT_LEGACY_RECEIPT_MISSING"))
+            assertFalse(coordinator.status().getBoolean("ready_for_new_entry"))
+            val view=coordinator.intentsSnapshot()
+            assertTrue(isEntryCampaignReserved(view.getJSONObject(0),view))
             assertEquals("CANCELED", original.getString("algoStatus"))
             assertEquals(1, exchange.requests.count {
                 it.method == "DELETE" && it.url.encodedPath == "/fapi/v1/algoOrder"

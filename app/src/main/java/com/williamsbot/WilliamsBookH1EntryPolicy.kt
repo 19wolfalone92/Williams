@@ -58,6 +58,17 @@ internal fun williamsBookH1RetryGeneration(intents:JSONArray,parentId:String):In
         // Not a fabricated exchange cancellation: a new client generation
         // may be considered only after the durable no-dispatch recovery.
         // All ordinary scanner/receipt/risk/transport gates still apply.
+        // The current settlement contract can prove zero exposure even
+        // when a conditional parent had a signed matching-engine child.
+        // A receipt alone is not sufficient: the exact paired journal and
+        // ledger view must validate it, and executed/invalidated signals
+        // were already rejected above. Transport gates still recheck risk.
+        if (row.has(FuturesCampaignSettlement.KEY)) {
+            if (settlementRiskDecision(row,intents).state!=SettlementRiskState.RELEASED) return@any true
+            if (FuturesCampaignSettlement.isNonExposure(row) &&
+                row.optJSONObject(FuturesCampaignSettlement.KEY)?.optJSONObject("proof")?.optString("kind")==
+                FuturesCampaignSettlement.NonExposureKind.ZERO_CANCELLATION.name) return@any false
+        }
         if (futuresEntryNeverDispatched(row, recovered=true)) return@any false
         val child=row.optString("conditional_actual_order_id")
         campaignLifecycleStatus(row)!="CLOSED_OR_STOPPED" ||
