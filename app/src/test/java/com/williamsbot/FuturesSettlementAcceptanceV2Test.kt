@@ -91,6 +91,31 @@ class FuturesSettlementAcceptanceV2Test {
         assertState("positive_exit_parent_legacy_status_unproven",s,e,c,SettlementRiskState.UNKNOWN,1,false)
         assertEquals(1,e.posts("/fapi/v1/order"));assertEquals(0,s.successfulReleaseWrites)
     }
+    // R62 writer's exact positive control: independently modeled MARKET
+    // child, signed page and explicit zero position. Keep the missing-type
+    // negative control above unchanged.
+    @Test fun conditionalPositiveExitWithExactMarketChildAndPairedProofReleases() {
+        for (dir in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val s=SettlementTestStore();val e=CoordinatorTestExchange(dir)
+            val c=NativeFuturesCampaignCoordinator(s){e.adapter()}
+            assertTrue(c.reconcile().getBoolean("ok"))
+            assertTrue(c.submitPendingEntry(plan(dir)).getBoolean("accepted"))
+            e.fill(childClientId="R62_CHILD_"+dir.name)
+            e.orders.getValue("42").put("type","MARKET")
+            assertTrue(c.reconcile().getBoolean("ok"))
+            e.positionSnapshotTransform={a->if(e.quantity==0.0 && a.length()==0) SettlementFixture.flat() else a}
+            val result=c.closePosition("BTCUSDT",dir,"1","W2X_R62_"+dir.name,"MANUAL_EXIT")
+            assertTrue(result.toString(),result.optBoolean("ok"))
+            assertTrue(result.optBoolean("flat_confirmed"));assertTrue(result.optBoolean("reduction_confirmed"))
+            assertState("R62_exact_market_child_"+dir.name,s,e,c,SettlementRiskState.RELEASED,0)
+            val v=view(s,e);assertTrue(isEntryCampaignReserved(v.getJSONObject(0)))
+            assertEquals(1,s.successfulReleaseWrites);assertEquals(1,e.posts("/fapi/v1/order"))
+            val restarted=NativeFuturesCampaignCoordinator(s){e.adapter()}
+            assertTrue(restarted.reconcile().getBoolean("ok"))
+            assertState("R62_exact_restart_"+dir.name,s,e,restarted,SettlementRiskState.RELEASED,0)
+            assertEquals(1,e.posts("/fapi/v1/order"))
+        }
+    }
     @Test fun explicitPositiveSettlementProofAndLedgerRevocationUnitControl() {
         // Existing isolated settlement fixture builds signed-shaped local order
         // receipts and financial ledger from synthetic pages; not HTTP caller proof.

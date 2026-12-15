@@ -1,7 +1,7 @@
 """Run the actual NativeEngine historical scanner in disposable Android processes.
 
 Original R54 recovery data/manifest, no Python scanner or expected signal labels
-are sent to the device. Host shards follow the existing API 33-36 matrix.
+are sent to the device. Host shards preserve the API 33-36 matrix; API 37 repeats shard 0 as an additional independent device check.
 Offline read-only scope: no signed account or final admission qualification.
 """
 from __future__ import annotations
@@ -190,7 +190,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--root",type=Path,default=Path("research/r54"))
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--api",type=int,choices=[33,34,35,36],default=35)
+    p.add_argument("--api",type=int,choices=[33,34,35,36,37],default=35)
     p.add_argument("--apk",type=Path)
     p.add_argument("--head",default="")
     p.add_argument("--prepare-only",action="store_true")
@@ -203,7 +203,12 @@ def main():
         print("Original fixture cases:",len(cases),"H1 rows:",sum(len(c["frames"]["1h"]) for c in cases))
         return
     assert args.apk and len(args.head)==40
-    run(args,[c for i,c in enumerate(cases) if i%4==args.api-33])
+    # Do not silently run an empty shard on API 37 or redistribute the
+    # existing 198 observations across earlier Android versions.
+    shard = 0 if args.api == 37 else args.api - 33
+    selected = [c for i,c in enumerate(cases) if i%4 == shard]
+    assert selected
+    run(args,selected)
 
 if __name__=="__main__":
     main()

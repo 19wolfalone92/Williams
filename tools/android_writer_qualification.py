@@ -74,6 +74,13 @@ def run(api: int, output: Path, expected_version: str) -> None:
             marker = ("R62_NATIVE_WRITER_PASS " + direction).encode()
             proof["marker"] = call.returncode == 0 and marker in call.stdout.splitlines()
             if not proof["marker"]:
+                # Preserve the last stage of the actual journal and peer even
+                # on a negative marker; this is diagnostic, never acceptance.
+                remote = adb("shell", "run-as", PACKAGE, "cat", "files/r62-writer.json", check=False)
+                if remote.returncode == 0:
+                    (output / (label + "-incomplete.json")).write_bytes(remote.stdout)
+                else:
+                    (output / (label + "-retrieve-error.log")).write_bytes(remote.stdout + remote.stderr)
                 raise RuntimeError("Writer instrumentation did not confirm success")
             proof["phase"] = "retrieve"
             data = retrieve(direction, label)
@@ -154,7 +161,7 @@ def run(api: int, output: Path, expected_version: str) -> None:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--api", type=int, choices=(33, 34, 35, 36), required=True)
+    p.add_argument("--api", type=int, choices=(33, 34, 35, 36, 37), required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--version", required=True)
     args = p.parse_args()

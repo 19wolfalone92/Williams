@@ -69,7 +69,7 @@ jobs:
           git read-tree HEAD
           git update-index --cacheinfo 100644,69f61c046acbdb4eae4a40be318b00134ae769df,.github/workflows/android-apk.yml
           product_tree=$(git write-tree)
-          test "$product_tree" = 071d649a4847406e93b6fc937dc5bd8147411e5e
+          test "$product_tree" = 3f2fbb4d2b3b3b73ca51c5414fc839336ed95a3e
           echo "RELEASE_FIRST_V1_PRODUCT_AND_CONTRACT_TREE=$product_tree"
       - name: Archive exact source tree and R62 patch
         run: |
@@ -333,10 +333,28 @@ jobs:
           SMOKE_ANDROID_API: ${{ matrix.api }}
         run: |
           set -euo pipefail
-          sdkmanager "emulator" "platform-tools" "system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64"
-          echo no | avdmanager create avd --force --name williams-smoke --package "system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64" --device pixel
           mkdir -p build/emulator-smoke
-          "$ANDROID_HOME/emulator/emulator" -avd williams-smoke -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > build/emulator-smoke/emulator.log 2>&1 &
+          sdkmanager "emulator" "platform-tools"
+          image="system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64"
+          memory=()
+          if [ "$SMOKE_ANDROID_API" = 37 ]; then
+            # Android 17 uses major.minor package IDs; confirm an exact
+            # API 37.0 stable SDK listing before installing. Never use API 36.
+            sdkmanager --list --channel=0 > build/emulator-smoke/sdk-list.txt
+            image=""
+            for candidate in 'system-images;android-37.0;google_apis;x86_64' 'system-images;android-37.0;google_apis_ps16k;x86_64' 'system-images;android-37;google_apis;x86_64'; do
+              if awk -v path="$candidate" '$1==path {found=1} END{exit !found}' build/emulator-smoke/sdk-list.txt; then
+                image="$candidate"
+                break
+              fi
+            done
+            test -n "$image" || { echo 'API 37.0 official Google APIs x86_64 image unavailable'; exit 1; }
+            memory=(-memory 4096)
+          fi
+          printf '%s\n' "$image" > build/emulator-smoke/sdk-image.txt
+          sdkmanager "$image"
+          echo no | avdmanager create avd --force --name williams-smoke --package "$image" --device pixel
+          "$ANDROID_HOME/emulator/emulator" -avd williams-smoke -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect "${memory[@]}" > build/emulator-smoke/emulator.log 2>&1 &
           timeout 180 adb wait-for-device
           booted=false
           for attempt in $(seq 1 90); do
@@ -347,6 +365,7 @@ jobs:
             sleep 2
           done
           test "$booted" = true
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$SMOKE_ANDROID_API"
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
@@ -467,7 +486,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Preserve exact original archive and field-by-field conflict
-        run: python3 tools/r71_long_source_diagnostic.py --output build/r71-long-source --download-public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/r71-long-source
+          gh run download 47380492643 --repo "$GITHUB_REPOSITORY" --name williams-causal-lifecycle-R44-125-5502 --dir restored-long-source
+          cp restored-long-source/r70-public/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-10.zip build/r71-long-source/
+          python3 tools/r71_long_source_diagnostic.py --output build/r71-long-source
       - name: Upload source diagnostic, not source acceptance
         if: always()
         uses: actions/upload-artifact@v7
@@ -512,17 +538,32 @@ jobs:
         timeout-minutes: 35
         run: |
           set -euo pipefail
-          mkdir -p build/causal-lifecycle/input data/original
-          for symbol in BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT DOGEUSDT ADAUSDT LINKUSDT AVAXUSDT LTCUSDT SUIUSDT NEARUSDT DOTUSDT TRXUSDT BCHUSDT; do
-            target="data/original/portfolio-archives-${symbol}"
-            mkdir -p "$target"
-            gh run download 45633468011 --repo "$GITHUB_REPOSITORY" --name "portfolio-archives-${symbol}" --dir "$target"
-          done
-          # Preserve the exact downloaded original, even if an overlap fails.
-          status=0
-          python3 tools/r70_extended_fixture.py --data-root data --output build/causal-lifecycle/input --case ${{ matrix.case_id }} --download-public || status=$?
-          if [ -d data/r70-public ]; then cp -a data/r70-public build/causal-lifecycle/; fi
-          exit "$status"
+          mkdir -p build/causal-lifecycle/input
+          case_id='${{ matrix.case_id }}'
+          # These are the surviving original R85 artifacts. R44-053 input
+          # was independently rebuilt offline from the 60 exact November
+          # and 15 exact October archives preserved in owner storage. All
+          # four input payloads AND the source receipt matched byte-for-byte.
+          gh run download 47380492643 --repo "$GITHUB_REPOSITORY" --name "williams-causal-lifecycle-${case_id}-5502" --dir restored-causal-source
+          cp -a restored-causal-source/input/. build/causal-lifecycle/input/
+          if [ "$case_id" = R44-053 ]; then
+            echo 'de6ebd70225cde87ce50d3e7f12fc9c432678deb8e1fa18ea2798463c419ded0  build/causal-lifecycle/input/r70-input-receipt.json' | sha256sum -c -
+            python3 -c 'from pathlib import Path; from tools.android_causal_lifecycle import load_extended_input; _,_,r=load_extended_input(Path("build/causal-lifecycle/input"),"R44-053"); print("R44-053 ORIGINAL INPUT VERIFIED", len(r["sources"]), r["m1_m5_matches"])'
+          else
+            # The preserved LONG artifact is a verified source conflict, not
+            # a valid tape. Reproduce the original comparison; do not choose
+            # between the conflicting archive and API history or run on a
+            # replacement source. The mandatory preflight must remain red.
+            cp -a restored-causal-source/r70-public build/causal-lifecycle/
+            echo 'b42f5f2e31cf9e60b74ab035eaba612f47251e81cbe4830ca1625a7aef99640b  build/causal-lifecycle/input/BTCUSDT-source-conflict.json' | sha256sum -c -
+            mkdir -p build/causal-lifecycle/source-diagnostic
+            cp restored-causal-source/r70-public/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-10.zip build/causal-lifecycle/source-diagnostic/
+            python3 tools/r71_long_source_diagnostic.py --output build/causal-lifecycle/source-diagnostic
+            python3 -c 'import json; from pathlib import Path; r=json.loads(Path("build/causal-lifecycle/source-diagnostic/source-comparison.json").read_text()); assert r["source_qualification"] == "PASS", "R44-125 ORIGINAL SOURCE CONFLICT: " + str(r["meaningful_conflict_count"])'
+            # Even a resolved diagnostic is insufficient without a complete
+            # new validated input receipt; never run using missing inputs.
+            python3 -c 'from pathlib import Path; from tools.android_causal_lifecycle import load_extended_input; load_extended_input(Path("build/causal-lifecycle/input"),"R44-125")'
+          fi
       - name: Enable disposable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

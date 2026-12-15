@@ -194,19 +194,26 @@ internal class OutboxCrashQualification(private val app: Context, args: Bundle) 
             2 -> {
                 check(resolved.getBoolean("ok"))
                 check(futuresEntryNeverDispatched(checkNotNull(intent),recovered=true))
-                check(!isEntryCampaignReserved(intent))
+                // The recovered row alone is not financial proof. The actual
+                // coordinator snapshot contains the version-bound journal/ledger pair.
+                check(after is FuturesReservationJournal)
+                check(settlementRiskDecision(intent,after).state==SettlementRiskState.RELEASED) {
+                    settlementRiskDecision(intent,after).toString()
+                }
+                check(!isEntryCampaignReserved(intent,after))
+                check(isEntryCampaignReserved(intent)) { "Unpaired receipt must remain fail-closed" }
                 check(entryPosts==0)
             }
             3,4 -> {
                 check(!resolved.getBoolean("ok"))
-                check(isEntryCampaignReserved(checkNotNull(intent)))
+                check(isEntryCampaignReserved(checkNotNull(intent),after))
                 check(intent.getString("order_status")=="SUBMISSION_UNKNOWN")
                 check(futuresQuoteRiskDecimal(intent)?.compareTo(BigDecimal("20"))==0)
                 check(!coordinator.status().getBoolean("ready_for_new_entry"))
             }
             5,6,7 -> {
                 check(resolved.getBoolean("ok")) { resolved.toString() }
-                check(isEntryCampaignReserved(checkNotNull(intent)))
+                check(isEntryCampaignReserved(checkNotNull(intent),after))
                 check(intent.getString("order_status")=="NEW")
                 check(futuresQuoteRiskDecimal(intent)?.compareTo(BigDecimal("20"))==0)
                 check(entryPosts==1)
