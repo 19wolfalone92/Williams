@@ -2376,11 +2376,14 @@ internal class NativeFuturesCampaignCoordinator(
                             // requires the durable child receipt, current financial ledger,
                             // signed explicit flat and both empty books. Never replay DELETE.
                             if (role == "ENTRY" && priorOrderStatus == "CANCEL_SUBMISSION_UNKNOWN" &&
-                                child != null && symbol !in symbolResolutionFailures &&
-                                intent.optString("entry_dispatch_account") == adapter.entryFinancialAccountFingerprint() &&
-                                FuturesCampaignSettlement.conditionalZeroIdentity(intent, order, child)) {
-                                intent.put("cancel_reconciled_status", exchangeStatus)
-                                    .put("cancel_reconciled_at_ms", entryOrderObservedAt)
+                                symbol !in symbolResolutionFailures &&
+                                intent.optString("entry_dispatch_account") == adapter.entryFinancialAccountFingerprint()) {
+                                val untriggered=child==null && FuturesCampaignSettlement.conditionalUntriggeredZeroIdentity(intent,order)
+                                if(untriggered || (child!=null && FuturesCampaignSettlement.conditionalZeroIdentity(intent,order,child))) {
+                                    intent.put("cancel_reconciled_status", exchangeStatus)
+                                        .put("cancel_reconciled_at_ms", entryOrderObservedAt)
+                                    if(untriggered) intent.put("untriggered_cancel_observed_v1",true)
+                                }
                             }
                         } else {
                             intent.put("order_status", "CANCEL_SUBMISSION_UNKNOWN")
@@ -4422,10 +4425,19 @@ internal class NativeFuturesCampaignCoordinator(
                             if(!owner.has("settlement_zero_entry_proof_v1")) null
                             else commitZeroCancellation(adapter,owner,adapter.order(symbol,id))
                         } else {
-                            val observation=refreshTerminalConditionalOwner(adapter,persisted,owner) ?: return@runCatching null
-                            if(FuturesCampaignSettlement.conditionalZeroIdentity(owner,observation.first,observation.second))
-                                commitZeroCancellation(adapter,owner,observation.first,observation.second)
-                            else null
+                            // A previously observed never-triggered parent needs a new exact signed GET,
+                            // no child lookup or order mutation. Incomplete evidence stays reserved.
+                            if(owner.optBoolean("untriggered_cancel_observed_v1",false) &&
+                                owner.optString("entry_dispatch_account")==adapter.entryFinancialAccountFingerprint()) {
+                                val signed=adapter.queryAlgoOrder(symbol,id)
+                                if(FuturesCampaignSettlement.conditionalUntriggeredZeroIdentity(owner,signed))
+                                    commitZeroCancellation(adapter,owner,signed) else null
+                            } else {
+                                val observation=refreshTerminalConditionalOwner(adapter,persisted,owner) ?: return@runCatching null
+                                if(FuturesCampaignSettlement.conditionalZeroIdentity(owner,observation.first,observation.second))
+                                    commitZeroCancellation(adapter,owner,observation.first,observation.second)
+                                else null
+                            }
                         }
                     }.getOrNull()
                     if(closed!=null) replaceIntentFromDurable(owner,closed)
@@ -5680,10 +5692,14 @@ internal class NativeFuturesCampaignCoordinator(
                 }
                 if (campaignStatus == "CLOSED_OR_STOPPED") intent.put("closed_observed_at_ms", nowMs)
                 if (resultJson != null) intent.put("cancel_result", resultJson)
+                if(!isAddon && campaignStatus=="CLOSED_OR_STOPPED" && confirmedOrder!=null && signedChild==null &&
+                    FuturesCampaignSettlement.conditionalUntriggeredZeroIdentity(intent,confirmedOrder))
+                    intent.put("untriggered_cancel_observed_v1",true)
                 saveIntents(all)
                 confirmedTerminalObservations++
                 if(!isAddon && campaignStatus=="CLOSED_OR_STOPPED" && confirmedOrder!=null &&
-                    (intent.optString("kind") in setOf("LIMIT","MARKET") || signedChild!=null)) {
+                    (intent.optString("kind") in setOf("LIMIT","MARKET") || signedChild!=null ||
+                        intent.optBoolean("untriggered_cancel_observed_v1",false))) {
                     val closed=commitZeroCancellation(adapter,intent,confirmedOrder,signedChild)
                     if(closed!=null) replaceIntentFromDurable(intent,closed)
                     else pendingFillReconciliation=true
@@ -8149,13 +8165,22 @@ internal class NativeFuturesCampaignCoordinator(
     private fun commitZeroCancellation(adapter:BinanceUsdMFuturesTestnetAdapter,intent:JSONObject,order:JSONObject,child:JSONObject?=null):JSONObject? = runCatching {
         val expected=executionStore.readVersionedState(intentsKey)
         val account=adapter.entryFinancialAccountFingerprint();val symbol=intent.getString("symbol")
+        val untriggered=child==null && intent.optBoolean("untriggered_cancel_observed_v1",false) &&
+            FuturesCampaignSettlement.conditionalUntriggeredZeroIdentity(intent,order)
+        val fence=synchronized(lock) { reconciliationFenceRevision }
+        val signedOrder=if(untriggered) adapter.queryAlgoOrder(symbol,intent.getString("client_id")) else order
+        if(untriggered) check(FuturesCampaignSettlement.conditionalUntriggeredZeroIdentity(intent,signedOrder))
         val standard=adapter.openOrders(symbol);val algos=adapter.openAlgoOrders(symbol)
         val positions=adapter.positions()
         check(account==adapter.entryFinancialAccountFingerprint())
-        FuturesCampaignSettlement.commitNonExposure(executionStore,intentsKey,expected,intent,account,
-            FuturesCampaignSettlement.NonExposureKind.ZERO_CANCELLATION,clock(),
-            JSONObject().put("signed_order",order).put("positions_after",positions).put("standard",standard).put("algos",algos)
-                .apply { if(child!=null) put("signed_child",child) })
+        val kind=if(untriggered) FuturesCampaignSettlement.NonExposureKind.UNTRIGGERED_CONDITIONAL_CANCELLATION
+            else FuturesCampaignSettlement.NonExposureKind.ZERO_CANCELLATION
+        val evidence=JSONObject().put("signed_order",signedOrder).put("positions_after",positions).put("standard",standard).put("algos",algos)
+            .apply { if(child!=null) put("signed_child",child) }
+        if(untriggered) synchronized(lock) {
+            check(reconciliationFenceRevision==fence) { "UNTRIGGERED_CANCEL_RECONCILIATION_FENCE_CHANGED" }
+            FuturesCampaignSettlement.commitNonExposure(executionStore,intentsKey,expected,intent,account,kind,clock(),evidence)
+        } else FuturesCampaignSettlement.commitNonExposure(executionStore,intentsKey,expected,intent,account,kind,clock(),evidence)
     }.getOrNull()
 
     private fun replaceIntentFromDurable(target:JSONObject,durable:JSONObject) {

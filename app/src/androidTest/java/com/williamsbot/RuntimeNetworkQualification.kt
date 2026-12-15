@@ -463,6 +463,21 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             if(lifecycle)row.put("http_status",200).put("projection_response",data)
                             return@synchronized reply(r,data)
                         }
+                        if(tape!=null && !lifecycle && path=="/fapi/v3/positionRisk") {
+                            // Explicit zero rows only for modeled never-triggered canceled parents.
+                            // The isolated model owns the underlying ledger, not the live exchange.
+                            val model=checkNotNull(pendingPeer)
+                            val live=model.positions(now())
+                            val present=live.map { it.getValue("symbol") }.toSet()
+                            val canceled=model.all().filter { it["algoStatus"]=="CANCELED" &&
+                                it["actualOrderId"]=="" && it["triggerTime"]==0L &&
+                                it["executedQty"].toString().toBigDecimalOrNull()?.signum()==0 }
+                                .map { it.getValue("symbol").toString() }.distinct().filter { it !in present }
+                            val data=JSONArray(live.map{JSONObject(it)})
+                            canceled.forEach { data.put(JSONObject().put("symbol",it).put("positionSide","BOTH").put("positionAmt","0")) }
+                            row.put("http_status",200).put("projection_response",data)
+                            return@synchronized reply(r,data)
+                        }
                         if(lifecycle) {
                             val model=checkNotNull(pendingPeer)
                             val start=p["startTime"]?.toLongOrNull() ?: 0L

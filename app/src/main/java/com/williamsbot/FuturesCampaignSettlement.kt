@@ -213,7 +213,7 @@ internal object FuturesCampaignSettlement {
     // It is not a positive campaign close, and cannot retire a child or EXIT.
     private const val noExposureSchema = "ENTRY_NON_EXPOSURE_V1"
     fun isNonExposure(owner:JSONObject):Boolean = owner.optJSONObject(KEY)?.optString("schema")==noExposureSchema
-    enum class NonExposureKind { PREPARED_RECOVERY, PRE_TRANSPORT_NOT_SENT, ARMED_TRANSPORT_NOT_SENT, ZERO_CANCELLATION }
+    enum class NonExposureKind { PREPARED_RECOVERY, PRE_TRANSPORT_NOT_SENT, ARMED_TRANSPORT_NOT_SENT, ZERO_CANCELLATION, UNTRIGGERED_CONDITIONAL_CANCELLATION }
     private fun independentOwner(all:JSONArray,row:JSONObject) {
         val id=text(row,"client_id")
         check(row.optString("intent_role")=="ENTRY" && rows(all).count { it.optString("client_id")==id }==1 &&
@@ -256,6 +256,40 @@ internal object FuturesCampaignSettlement {
             child.optString("reduceOnly")=="false" && text(child,"status") in setOf("CANCELED","CANCELLED") &&
             qty(child,"origQty",true).compareTo(qty(row,"quantity",true))==0 && qty(child,"executedQty").signum()==0 &&
             futuresTerminalEntryProvenUnfilled(row,parent,child))
+        true
+    }.getOrDefault(false)
+    /** Explicit never-triggered parent proof, distinct from a zero executed child.
+     * Missing or null actualOrderId, an absent trigger/quantity field, a prior
+     * child binding or any nonzero execution remains UNKNOWN. No child is invented.
+     * This identity predicate is not a release; the paired ledger and signed flat
+     * and empty order books are independently required by nonExposureTransition.
+     */
+    fun conditionalUntriggeredZeroIdentity(row:JSONObject,parent:JSONObject):Boolean = runCatching {
+        val kind=text(row,"kind");val symbol=text(row,"symbol")
+        val side=when(text(row,"direction")){"LONG"->"BUY";"SHORT"->"SELL";else->error("DIRECTION")}
+        val expectedType=when(kind){"STOP"->"STOP_MARKET";"TAKE_PROFIT"->"TAKE_PROFIT_MARKET";else->error("CONDITIONAL_KIND")}
+        check(row.optString("intent_role")=="ENTRY" && row.optBoolean("strategy_ownership_verified",false) &&
+            row.optString("entry_dispatch_phase")=="ACKNOWLEDGED_V1" &&
+            row.optLong("created_at_ms")>0 && parent.optString("algoStatus") in setOf("CANCELED","CANCELLED") &&
+            text(parent,"symbol")==symbol && text(parent,"clientAlgoId")==text(row,"client_id") &&
+            exactId(parent,"algoId")==text(row,"exchange_order_id") && text(parent,"side")==side &&
+            text(parent,"positionSide")=="BOTH" && text(parent,"algoType")=="CONDITIONAL" &&
+            text(parent,"workingType")=="CONTRACT_PRICE" && text(parent,"orderType")==expectedType &&
+            parent.optString("reduceOnly")=="false" && parent.optString("closePosition")=="false" &&
+            qty(parent,"quantity",true).compareTo(qty(row,"quantity",true))==0 &&
+            qty(parent,"triggerPrice",true).compareTo(qty(row,"entry_price",true))==0 &&
+            parent.has("actualOrderId") && !parent.isNull("actualOrderId") && parent.opt("actualOrderId")=="" &&
+            parent.has("triggerTime") && parent.optString("triggerTime").toLongOrNull()==0L &&
+            parent.has("executedQty") && qty(parent,"executedQty").signum()==0 &&
+            listOf("cumQty","cumBase","filledQty","actualPrice").filter { parent.has(it) }.all { qty(parent,it).signum()==0 } &&
+            listOf("conditional_actual_order_id","actual_entry_order_id","actual_entry_order_status").all { row.optString(it).isBlank() } &&
+            !row.has("entry_fill_observation_receipt") && !row.has("settlement_zero_entry_proof_v1") &&
+            (row.optJSONArray("entry_fill_observation_history") ?: JSONArray()).length()==0 &&
+            listOf("fill_observed_at_ms","position_open_observed_at_ms").none { row.has(it) } &&
+            listOf("executed_qty","actual_entry_executed_qty","confirmed_position_qty").filter { row.has(it) }.all { qty(row,it).signum()==0 } &&
+            row.optString("conditional_parent_status") in setOf("","NEW","PENDING","WORKING","ACCEPTED","CANCELED","CANCELLED") &&
+            row.optString("cancel_prior_order_status") in setOf("","NEW","PENDING","WORKING","ACCEPTED","CANCELED","CANCELLED") &&
+            futuresTerminalEntryProvenUnfilled(row,parent))
         true
     }.getOrDefault(false)
     private fun nonExposureTransition(before:JSONObject,proof:JSONObject):JSONObject {
@@ -304,6 +338,19 @@ internal object FuturesCampaignSettlement {
                         .put("error",text(proof,"error"))
                 }
                 result.put("entry_submission_attempted",false).put("executed_qty","0").put("campaign_status","CLOSED_OR_STOPPED")
+            }
+            NonExposureKind.UNTRIGGERED_CONDITIONAL_CANCELLATION -> {
+                val parent=proof.getJSONObject("signed_order")
+                check(!proof.has("signed_child") && before.optBoolean("untriggered_cancel_observed_v1",false) &&
+                    campaignLifecycleStatus(before)=="CLOSED_OR_STOPPED" &&
+                    before.optLong("cancel_reconciled_at_ms")>0 && at>=before.optLong("cancel_reconciled_at_ms") &&
+                    exchangeOrderStatus(before)==text(parent,"algoStatus") &&
+                    before.optString("cancel_reconciled_status")==text(parent,"algoStatus") &&
+                    conditionalUntriggeredZeroIdentity(before,parent) &&
+                    noPosition(proof.getJSONArray("positions_after"),symbol,true) &&
+                    proof.getJSONArray("standard").length()==0 && proof.getJSONArray("algos").length()==0) {
+                    "UNTRIGGERED_CONDITIONAL_SIGNED_PROOF_UNPROVEN"
+                }
             }
             NonExposureKind.ZERO_CANCELLATION -> {
                 check(campaignLifecycleStatus(before)=="CLOSED_OR_STOPPED" && before.optLong("cancel_reconciled_at_ms")>0 &&
@@ -401,6 +448,11 @@ internal object FuturesCampaignSettlement {
         val proof=r.getJSONObject("proof");check(r.optString("account")==proof.optString("account") && r.optString("owner")==text(owner,"client_id") && r.getLong("generation")==generation(owner))
         val prior=r.getJSONObject("prior")
         val expected=nonExposureTransition(prior,proof)
+        if(proof.optString("kind")==NonExposureKind.UNTRIGGERED_CONDITIONAL_CANCELLATION.name) {
+            val parentId=text(owner,"exchange_order_id")
+            check(rows(all).none { it!==owner && it.optString("symbol")==owner.optString("symbol") &&
+                it.optString("kind") in setOf("STOP","TAKE_PROFIT") && it.optString("exchange_order_id")==parentId })
+        }
         val order=owner.optString("actual_entry_order_id")
         if(order.isNotBlank()) check(rows(all).none { it!==owner && it.optString("symbol")==owner.optString("symbol") &&
             (it.optString("actual_entry_order_id")==order || it.optString("exchange_order_id")==order) })

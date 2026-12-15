@@ -23,6 +23,47 @@ class FuturesSettlementAcceptanceV2Test {
         assertEquals(label,expected,d.state);assertEquals(label,expectedRows,risk.size)
         assertEquals(expectedRows>0,isEntryCampaignReserved(owner,v));if(expectedReady!=null) assertEquals(expectedReady,ready)
     }
+    @Test fun untriggeredCancellationWithoutInventedChild() {
+        for (dir in NativeFuturesCampaignCoordinator.Direction.entries) {
+            val s=SettlementTestStore();val e=CoordinatorTestExchange(dir)
+            val c=NativeFuturesCampaignCoordinator(s){e.adapter()}
+            assertTrue(c.reconcile().getBoolean("ok"))
+            assertTrue(c.submitPendingEntry(plan(dir)).getBoolean("accepted"))
+            e.algos.values.single().put("actualOrderId","").put("triggerTime",0L).put("executedQty","0")
+            e.positionSnapshotTransform={a->if(a.length()==0) SettlementFixture.flat() else a}
+            val r=c.cancelPendingEntries("R65_UNTRIGGERED_TEST")
+            assertTrue(r.toString(),r.optBoolean("ok"))
+            assertState("R65_explicit_never_triggered_"+dir.name,s,e,c,SettlementRiskState.RELEASED,0)
+            val proof=view(s,e).getJSONObject(0).getJSONObject(FuturesCampaignSettlement.KEY).getJSONObject("proof")
+            assertEquals("UNTRIGGERED_CONDITIONAL_CANCELLATION",proof.getString("kind"))
+            assertFalse(proof.has("signed_child"));assertEquals(0,e.posts("/fapi/v1/order"));assertEquals(1,s.successfulReleaseWrites)
+            val deletes=e.requests.count{it.method=="DELETE"}
+            val restarted=NativeFuturesCampaignCoordinator(s){e.adapter()}
+            assertTrue(restarted.reconcile().getBoolean("ok"))
+            assertState("R65_restart_"+dir.name,s,e,restarted,SettlementRiskState.RELEASED,0)
+            assertEquals(deletes,e.requests.count{it.method=="DELETE"});assertEquals(1,s.successfulReleaseWrites)
+        }
+    }
+    @Test fun untriggeredCancellationMissingOrConflictingEvidenceRetains() {
+        for (fault in listOf("trigger_missing","trigger_positive","qty_missing","qty_positive","flat_missing","cas_rejected")) {
+            val s=SettlementTestStore();val e=CoordinatorTestExchange(NativeFuturesCampaignCoordinator.Direction.LONG)
+            val c=NativeFuturesCampaignCoordinator(s){e.adapter()}
+            assertTrue(c.reconcile().getBoolean("ok"));assertTrue(c.submitPendingEntry(plan(e.direction)).getBoolean("accepted"))
+            val a=e.algos.values.single().put("actualOrderId","").put("triggerTime",0L).put("executedQty","0")
+            when(fault) {
+                "trigger_missing"->a.remove("triggerTime")
+                "trigger_positive"->a.put("triggerTime",1L)
+                "qty_missing"->a.remove("executedQty")
+                "qty_positive"->a.put("executedQty","0.1")
+                "cas_rejected"->s.fault="before"
+            }
+            if(fault!="flat_missing")e.positionSnapshotTransform={r->if(r.length()==0) SettlementFixture.flat() else r}
+            c.cancelPendingEntries("R65_NEGATIVE_"+fault)
+            val all=view(s,e);val owner=all.getJSONObject(0)
+            assertTrue(fault,isEntryCampaignReserved(owner,all));assertFalse(fault,owner.has(FuturesCampaignSettlement.KEY))
+            assertEquals(fault,0,s.successfulReleaseWrites);assertEquals(0,e.posts("/fapi/v1/order"))
+        }
+    }
     @Test fun historicalProtectionOwnershipNoContextIsUnknownNotRelease() {
         val legacy=JSONObject().put("exchange_status","FILLED").put("order_status","FILLED").put("campaign_status","CLOSED_OR_STOPPED")
         val d=settlementRiskDecision(legacy,null);assertEquals(SettlementRiskState.UNKNOWN,d.state)
