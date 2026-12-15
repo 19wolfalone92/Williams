@@ -69,7 +69,7 @@ jobs:
           git read-tree HEAD
           git update-index --cacheinfo 100644,69f61c046acbdb4eae4a40be318b00134ae769df,.github/workflows/android-apk.yml
           product_tree=$(git write-tree)
-          test "$product_tree" = 3f2fbb4d2b3b3b73ca51c5414fc839336ed95a3e
+          test "$product_tree" = 0896671ce0de9af163005f166407981adea6b61d
           echo "RELEASE_FIRST_V1_PRODUCT_AND_CONTRACT_TREE=$product_tree"
       - name: Archive exact source tree and R62 patch
         run: |

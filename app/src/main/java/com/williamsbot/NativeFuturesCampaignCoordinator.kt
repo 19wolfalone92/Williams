@@ -6562,7 +6562,8 @@ internal class NativeFuturesCampaignCoordinator(
             state = if (remainingProtectedPositions > 0) State.OPEN_PROTECTED else State.READY
             lastBlocker = null
             JSONObject().put("ok", true).put("state", state.name).put("order", result)
-                .put("flat_confirmed", true).put("open_positions_remaining", remainingProtectedPositions)
+                .put("flat_confirmed", true).put("reduction_confirmed", true)
+                .put("open_positions_remaining", remainingProtectedPositions)
                 .put("reason", reason)
         } catch (failure: Exception) {
             // Preserve the known flat/exit result if only protective-order cleanup

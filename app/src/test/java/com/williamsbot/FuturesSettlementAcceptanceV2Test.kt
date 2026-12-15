@@ -86,7 +86,7 @@ class FuturesSettlementAcceptanceV2Test {
         val result=c.closePosition("BTCUSDT",e.direction,"1","W2X_ACCEPT_V2","MANUAL_EXIT")
         entryTrace("after_close")
         println("POSITIVE_EXIT_V2 ok=${result.optBoolean("ok")} blocker=${result.optString("blocker")} flat=${result.optBoolean("flat_confirmed")}")
-        assertFalse(result.optBoolean("ok"));assertTrue(result.optBoolean("flat_confirmed"));assertTrue(result.optBoolean("reduction_confirmed"))
+        assertFalse(result.optBoolean("ok"));assertTrue(result.toString(),result.optBoolean("flat_confirmed"));assertTrue(result.toString(),result.optBoolean("reduction_confirmed"))
         assertTrue(result.optString("blocker").contains("SETTLEMENT_ENTRY_FILL_UNPROVEN"))
         assertState("positive_exit_parent_legacy_status_unproven",s,e,c,SettlementRiskState.UNKNOWN,1,false)
         assertEquals(1,e.posts("/fapi/v1/order"));assertEquals(0,s.successfulReleaseWrites)
@@ -106,7 +106,7 @@ class FuturesSettlementAcceptanceV2Test {
             e.positionSnapshotTransform={a->if(e.quantity==0.0 && a.length()==0) SettlementFixture.flat() else a}
             val result=c.closePosition("BTCUSDT",dir,"1","W2X_R62_"+dir.name,"MANUAL_EXIT")
             assertTrue(result.toString(),result.optBoolean("ok"))
-            assertTrue(result.optBoolean("flat_confirmed"));assertTrue(result.optBoolean("reduction_confirmed"))
+            assertTrue(result.toString(),result.optBoolean("flat_confirmed"));assertTrue(result.toString(),result.optBoolean("reduction_confirmed"))
             assertState("R62_exact_market_child_"+dir.name,s,e,c,SettlementRiskState.RELEASED,0)
             val v=view(s,e);assertTrue(isEntryCampaignReserved(v.getJSONObject(0)))
             assertEquals(1,s.successfulReleaseWrites);assertEquals(1,e.posts("/fapi/v1/order"))
