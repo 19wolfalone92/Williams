@@ -322,7 +322,8 @@ internal data class FuturesActualPositionRiskCheck(
     val estimatedFeesAndSlippageUsdt: Double = 0.0,
     val estimatedAllInLossUsdt: Double = 0.0,
     val actualAllInRiskPct: Double = 0.0,
-    val reservedRiskUsdt: Double = 0.0
+    val reservedRiskUsdt: Double = 0.0,
+    val exactAllInLossUsdt: BigDecimal? = null
 )
 
 /**
@@ -358,7 +359,8 @@ internal fun assessActualFuturesPositionRisk(
     equityUsdt: Double,
     reservedRiskPct: Double,
     feeBufferPerSidePct: Double = 0.001,
-    maxSlippagePct: Double = 0.0015
+    maxSlippagePct: Double = 0.0015,
+    exactMoney: FuturesActualRiskMoney? = null
 ): FuturesActualPositionRiskCheck {
     fun blocked(reason: String) = FuturesActualPositionRiskCheck(blocker = reason)
     if (direction !in setOf("LONG", "SHORT")) return blocked("Actual Futures risk direction is invalid")
@@ -370,7 +372,7 @@ internal fun assessActualFuturesPositionRisk(
         return blocked("Actual Futures equity is unavailable; risk cannot be reconciled")
     }
     if (!reservedRiskPct.isFinite() || reservedRiskPct <= 0.0 ||
-        reservedRiskPct > FUTURES_MAX_ENTRY_RISK_PCT
+        (exactMoney == null && reservedRiskPct > FUTURES_MAX_ENTRY_RISK_PCT)
     ) return blocked("Persisted Futures risk reservation is missing, invalid, or exceeds the 0.25% cap")
     if (!feeBufferPerSidePct.isFinite() || feeBufferPerSidePct < 0.0 ||
         !maxSlippagePct.isFinite() || maxSlippagePct < 0.0
@@ -382,12 +384,20 @@ internal fun assessActualFuturesPositionRisk(
         return blocked("SHORT original structural stop is not above actual exchange entry")
     }
 
-    val notional = quantity * actualEntryPrice
-    val grossStopLoss = quantity * kotlin.math.abs(actualEntryPrice - originalStructuralStop)
-    val feesAndSlippage = notional * (2.0 * feeBufferPerSidePct + maxSlippagePct)
-    val allInLoss = grossStopLoss + feesAndSlippage
-    val actualRiskPct = allInLoss / equityUsdt
-    val reservedRiskUsdt = equityUsdt * reservedRiskPct
+    val money = exactMoney ?: FuturesActualRiskMoney(quantity.toBigDecimal(), actualEntryPrice.toBigDecimal(),
+        originalStructuralStop.toBigDecimal(), equityUsdt.toBigDecimal(), equityUsdt.toBigDecimal()*reservedRiskPct.toBigDecimal())
+    if (!money.valid() || money.reservation > money.equity * FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal() ||
+        (direction == "LONG" && money.stop >= money.entry) || (direction == "SHORT" && money.stop <= money.entry))
+        return blocked("Actual Futures exact monetary risk inputs are invalid or exceed the 0.25% cap")
+    val grossQuote = money.quantity * (money.entry - money.stop).abs()
+    val feeQuote = money.quantity * money.entry * (feeBufferPerSidePct.toBigDecimal()*BigDecimal("2") + maxSlippagePct.toBigDecimal())
+    val lossQuote = grossQuote + feeQuote
+    val notional = (money.quantity * money.entry).toDouble()
+    val grossStopLoss = grossQuote.toDouble()
+    val feesAndSlippage = feeQuote.toDouble()
+    val allInLoss = lossQuote.toDouble()
+    val actualRiskPct = allInLoss / money.equity.toDouble()
+    val reservedRiskUsdt = money.reservation.toDouble()
     if (listOf(notional, grossStopLoss, feesAndSlippage, allInLoss, actualRiskPct, reservedRiskUsdt)
             .any { !it.isFinite() || it < 0.0 }
     ) return blocked("Actual Futures risk arithmetic became invalid")
@@ -397,9 +407,10 @@ internal fun assessActualFuturesPositionRisk(
         estimatedFeesAndSlippageUsdt = feesAndSlippage,
         estimatedAllInLossUsdt = allInLoss,
         actualAllInRiskPct = actualRiskPct,
-        reservedRiskUsdt = reservedRiskUsdt
+        reservedRiskUsdt = reservedRiskUsdt,
+        exactAllInLossUsdt = lossQuote
     )
-    if (allInLoss > reservedRiskUsdt + 1e-9) {
+    if (lossQuote > money.reservation) {
         return result.copy(
             blocker = "ACTUAL_FUTURES_RISK_EXCEEDS_RESERVATION: " +
                 "actual stop+fee+slippage loss ${allInLoss} USDT exceeds reserved ${reservedRiskUsdt} USDT"
@@ -610,15 +621,22 @@ internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equi
 }
 
 internal fun assessActualFuturesCampaignRisk(direction:String,quantity:Double,entry:Double,stop:Double,
-    equity:Double,reserved:Double):FuturesActualPositionRiskCheck {
-    if(direction !in setOf("LONG","SHORT") || listOf(quantity,entry,stop,equity,reserved).any { !it.isFinite() || it<=0 } || reserved>.006)
+    equity:Double,reserved:Double,exactMoney:FuturesActualRiskMoney?=null):FuturesActualPositionRiskCheck {
+    if(direction !in setOf("LONG","SHORT") || listOf(quantity,entry,stop,equity,reserved).any { !it.isFinite() || it<=0 } || (exactMoney==null && reserved>.006))
         return FuturesActualPositionRiskCheck(blocker="Invalid aggregate campaign risk inputs")
-    val gross=quantity*maxOf(0.0,if(direction=="LONG") entry-stop else stop-entry)
-    val fees=quantity*entry*.0035;val loss=gross+fees;val risk=loss/equity;val budget=equity*reserved
-    return FuturesActualPositionRiskCheck(
-        blocker=if(loss>budget+1e-9) "ACTUAL_FUTURES_CAMPAIGN_RISK_EXCEEDS_RESERVATION" else null,
-        grossStopLossUsdt=gross,estimatedFeesAndSlippageUsdt=fees,estimatedAllInLossUsdt=loss,
-        actualAllInRiskPct=risk,reservedRiskUsdt=budget)
+    val money=exactMoney ?: FuturesActualRiskMoney(quantity.toBigDecimal(),entry.toBigDecimal(),stop.toBigDecimal(),
+        equity.toBigDecimal(),equity.toBigDecimal()*reserved.toBigDecimal())
+    if(!money.valid() || money.reservation>money.equity*BigDecimal("0.006"))
+        return FuturesActualPositionRiskCheck(blocker="Invalid aggregate exact monetary risk inputs")
+    val gross=money.quantity*maxOf(BigDecimal.ZERO,if(direction=="LONG") money.entry-money.stop else money.stop-money.entry)
+    val fees=money.quantity*money.entry*BigDecimal("0.0035"); val loss=gross+fees
+    val result=FuturesActualPositionRiskCheck(
+        blocker=if(loss>money.reservation) "ACTUAL_FUTURES_CAMPAIGN_RISK_EXCEEDS_RESERVATION" else null,
+        grossStopLossUsdt=gross.toDouble(),estimatedFeesAndSlippageUsdt=fees.toDouble(),estimatedAllInLossUsdt=loss.toDouble(),
+        actualAllInRiskPct=loss.toDouble()/money.equity.toDouble(),reservedRiskUsdt=money.reservation.toDouble(),exactAllInLossUsdt=loss)
+    if(listOf(result.grossStopLossUsdt,result.estimatedFeesAndSlippageUsdt,result.estimatedAllInLossUsdt,result.actualAllInRiskPct,result.reservedRiskUsdt).any { !it.isFinite() })
+        return FuturesActualPositionRiskCheck(blocker="Invalid aggregate campaign risk arithmetic")
+    return result
 }
 
 /** Structural H1 recovery result for a known bot-owned position whose stop journal is missing. */
@@ -3771,27 +3789,36 @@ internal class NativeFuturesCampaignCoordinator(
                     } else {
                         val additions=(0 until persisted.length()).mapNotNull { persisted.optJSONObject(it) }
                             .filter { it.optString("intent_role")=="ADD_ON" && it.optString("entry_client_id")==matchingIntent.optString("client_id") }
-                        val quotePct = futuresCampaignQuoteRiskComponents(matchingIntent,persisted,actualRiskAccount.equityUsdt).sum()
-                        // Existing orphan recovery may not yet have a monetary
-                        // basis; its legacy percent is diagnostic until signed
-                        // actual loss is recorded. New entries cannot use it.
-                        val reservedPct = if(quotePct.isFinite() && quotePct>0) quotePct
-                            else futuresCampaignReservedRisk(matchingIntent,persisted)
-                        val riskAudit = if(additions.any { it.optString("executed_qty","0").toDoubleOrNull()?.let { q -> q>0 }==true })
-                            assessActualFuturesCampaignRisk(direction,positionQty,positionEntry,
-                                matchingIntent.getString("protective_stop").toDouble(),actualRiskAccount.equityUsdt,reservedPct)
+                        val quotes = futuresCampaignRiskRows(matchingIntent,persisted).map(::futuresQuoteRiskDecimal)
+                        val reservedQuote = quotes.takeIf { it.isNotEmpty() && it.all { q -> q != null } }
+                            ?.filterNotNull()?.fold(BigDecimal.ZERO,BigDecimal::add)
+                        val reservedPct = reservedQuote?.toDouble()?.div(actualRiskAccount.equityUsdt)
+                            ?: futuresCampaignReservedRisk(matchingIntent,persisted)
+                        val aggregated = additions.any { it.optString("executed_qty","0").toDoubleOrNull()?.let { q -> q>0 }==true }
+                        // Legacy percent remains diagnostic only for an owner without
+                        // monetary evidence. Never round a stored monetary reservation
+                        // through a percentage before comparing actual filled liability.
+                        val exactMoney = futuresActualRiskMoneyFromRaw(position.optString("positionAmt"),position.optString("entryPrice"),
+                            matchingIntent.optString(if(aggregated) "protective_stop" else "initial_protective_stop"),
+                            actualRiskEquity, reservedQuote ?: actualRiskEquity?.let { equity ->
+                                reservedPct.takeIf { it.isFinite() && it>0 }?.toBigDecimal()?.multiply(equity)
+                            })
+                        val riskAudit = if(exactMoney==null) FuturesActualPositionRiskCheck(blocker="Actual Futures exact monetary risk evidence is unavailable")
+                        else if(aggregated) assessActualFuturesCampaignRisk(direction,positionQty,positionEntry,
+                                matchingIntent.getString("protective_stop").toDouble(),actualRiskAccount.equityUsdt,reservedPct,exactMoney)
                         else assessActualFuturesPositionRisk(
                             direction = direction,
                             quantity = positionQty,
                             actualEntryPrice = positionEntry,
                             originalStructuralStop = originalStop,
                             equityUsdt = actualRiskAccount.equityUsdt,
-                            reservedRiskPct = reservedPct
+                            reservedRiskPct = reservedPct,
+                            exactMoney = exactMoney
                         )
                         matchingIntent
                             .put("actual_gross_stop_loss_usdt", riskAudit.grossStopLossUsdt)
                             .put("actual_fee_slippage_allowance_usdt", riskAudit.estimatedFeesAndSlippageUsdt)
-                            .put("actual_all_in_stop_loss_usdt", riskAudit.estimatedAllInLossUsdt)
+                            .put("actual_all_in_stop_loss_usdt", riskAudit.exactAllInLossUsdt ?: riskAudit.estimatedAllInLossUsdt)
                             .put("actual_all_in_risk_pct", riskAudit.actualAllInRiskPct)
                             .put("actual_risk_equity_snapshot_usdt", actualRiskAccount.equityUsdt)
                             .put("actual_risk_audited_at_ms", confirmedAt)
@@ -3804,7 +3831,7 @@ internal class NativeFuturesCampaignCoordinator(
                                 if(other.optString("intent_role","ENTRY")=="ENTRY" && other.optString("client_id")!=currentClientIdForRiskAudit &&
                                     isEntryCampaignReserved(other,persisted)) futuresCampaignRiskRows(other,persisted).map(::futuresQuoteRiskDecimal) else emptyList()
                             }
-                            val measuredQuote = riskAudit.estimatedAllInLossUsdt.takeIf { it.isFinite() }?.toBigDecimal()
+                            val measuredQuote = riskAudit.exactAllInLossUsdt
                             val adjustmentBlocker = actualRiskReservationAdjustmentQuoteBlocker(
                                 measuredQuote, otherActiveQuotes, actualRiskEquity
                             )
@@ -3849,9 +3876,13 @@ internal class NativeFuturesCampaignCoordinator(
                         val execution=entryExecutions[child.optString("client_id")] ?: continue
                         val quantity=execution.optString("executedQty","0").toDoubleOrNull() ?: continue
                         if(quantity<=0) continue
-                        val check=assessActualFuturesPositionRisk(direction,quantity,execution.getString("avgPrice").toDouble(),
+                        val childMoney=futuresActualRiskMoneyFromRaw(execution.optString("executedQty"),execution.optString("avgPrice"),
+                            child.optString("initial_protective_stop"),child.optString("risk_equity_snapshot_usdt").toBigDecimalOrNull(),
+                            futuresQuoteRiskDecimal(child))
+                        val check=if(childMoney==null) FuturesActualPositionRiskCheck(blocker="Addition exact monetary risk evidence is unavailable")
+                            else assessActualFuturesPositionRisk(direction,quantity,execution.getString("avgPrice").toDouble(),
                             child.getString("initial_protective_stop").toDouble(),child.optDouble("risk_equity_snapshot_usdt",Double.NaN),
-                            child.optDouble("risk_pct",Double.NaN))
+                            child.optDouble("risk_pct",Double.NaN),exactMoney=childMoney)
                         child.put("actual_risk_audit_status",if(check.blocker==null) "PASS" else "BLOCKED")
                             .put("actual_all_in_risk_pct",check.actualAllInRiskPct)
                         if(check.blocker!=null) {

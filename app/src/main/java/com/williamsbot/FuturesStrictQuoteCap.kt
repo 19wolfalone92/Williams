@@ -46,3 +46,17 @@ internal fun actualRiskReservationAdjustmentQuoteBlocker(
         else -> "ACTUAL_FUTURES_RISK_ADJUSTMENT_BLOCKED: $blocker"
     }
 }
+
+/** Exact signed position geometry and the original stored monetary reservation. */
+internal data class FuturesActualRiskMoney(val quantity:BigDecimal,val entry:BigDecimal,val stop:BigDecimal,
+    val equity:BigDecimal,val reservation:BigDecimal) {
+    fun valid():Boolean = listOf(quantity,entry,stop,equity,reservation).all {
+        it.signum()>0 && it.precision()<=256 && it.scale() in -256..256 && it.toDouble().isFinite() && it.toDouble()>0
+    }
+}
+internal fun futuresActualRiskMoneyFromRaw(quantity:String,entry:String,stop:String,equity:BigDecimal?,reservation:BigDecimal?):FuturesActualRiskMoney? {
+    val q=quantity.toBigDecimalOrNull()?.abs() ?: return null
+    val p=entry.toBigDecimalOrNull() ?: return null
+    val s=stop.toBigDecimalOrNull() ?: return null
+    return FuturesActualRiskMoney(q,p,s,equity ?: return null,reservation ?: return null).takeIf { it.valid() }
+}

@@ -65,4 +65,28 @@ class FuturesActualPositionRiskReservationTest {
         assertNotNull(actualRiskReservationAdjustmentQuoteBlocker(bd("10"), listOf(null), bd("5000")))
         assertNotNull(actualRiskReservationAdjustmentQuoteBlocker(bd("10"), emptyList(), null))
     }
+    @Test
+    fun actualFilledPositionHasNoPositiveMonetaryTolerance() {
+        val boundary=assessActualFuturesPositionRisk("LONG",1.0,100.0,99.0,540.0,0.0025)
+        assertNull(boundary.blocker)
+        val excess=assessActualFuturesPositionRisk("LONG",1.0000000001,100.0,99.0,540.0,0.0025)
+        assertNotNull(excess.blocker)
+        assertNotNull(actualRiskReservationAdjustmentQuoteBlocker(excess.exactAllInLossUsdt, emptyList(), "540".toBigDecimal()))
+    }
+
+    @Test
+    fun actualAggregateRiskHasNoPositiveMonetaryTolerance() {
+        assertNull(assessActualFuturesCampaignRisk("LONG",1.0,100.0,99.0,225.0,0.006).blocker)
+        assertNotNull(assessActualFuturesCampaignRisk("LONG",1.0000000001,100.0,99.0,225.0,0.006).blocker)
+    }
+
+    @Test
+    fun signedDecimalsAndStoredReservationAreNotRebasedThroughDouble() {
+        val exact=futuresActualRiskMoneyFromRaw("-1.0000000000000000001","100","101", "540".toBigDecimal(), "1.35".toBigDecimal())!!
+        val check=assessActualFuturesPositionRisk("SHORT",1.0,100.0,101.0,540.0,0.0025,exactMoney=exact)
+        assertNotNull(check.blocker)
+        assertNotNull(actualRiskReservationAdjustmentQuoteBlocker(check.exactAllInLossUsdt, emptyList(), exact.equity))
+        assertNull(futuresActualRiskMoneyFromRaw("NaN","100","101",exact.equity,exact.reservation))
+        assertNull(futuresActualRiskMoneyFromRaw("1","100","101",exact.equity,null))
+    }
 }
