@@ -44,6 +44,33 @@ internal object FuturesExitFinancialProof {
                 (it.optString("intent_role")=="EXIT" && it.optString("exchange_order_id")==orderId)) }) return null
         return parent
     }
+    // A native bridge child is a real signed standard order, but its authority
+    // is the separately persisted exact conditional parent, never a MARKET POST.
+    private fun protectiveChildBindingValid(parent:JSONObject,exit:JSONObject,account:String,orderId:String?):Boolean {
+        val proof=exit.optJSONObject("exit_protective_child_observation_v1")
+        if(proof==null) return exit.optString("exit_authority")!="SIGNED_PROTECTIVE_CHILD" &&
+            !exit.has("exit_protective_child_observation_v1") && exit.optString("reason")!="NATIVE_TEMPORARY_STOP_FILLED"
+        val tx=parent.optJSONObject("last_native_stop_replacement") ?: return false
+        return exit.optString("exit_authority")=="SIGNED_PROTECTIVE_CHILD" &&
+            exit.optString("reason")=="NATIVE_TEMPORARY_STOP_FILLED" &&
+            parent.optBoolean("strategy_ownership_verified",false) && parent.optString("entry_dispatch_account")==account &&
+            proof.optString("source")=="SIGNED_NATIVE_BRIDGE_CHILD_GET_V1" && proof.optString("account")==account &&
+            proof.optString("owner")==parent.optString("client_id") && proof.optLong("owner_generation")>0 &&
+            proof.optLong("owner_generation")==parent.optLong("created_at_ms") &&
+            tx.optString("phase")=="FLAT_CLEANUP_COMPLETED" && tx.optString("bridge_account")==account &&
+            tx.optLong("bridge_owner_generation")==proof.optLong("owner_generation") &&
+            tx.optString("bridge_outcome") in setOf("SUBMISSION_UNKNOWN","ACKNOWLEDGED") &&
+            proof.optString("bridge_id").isNotBlank() && proof.optString("bridge_id")==tx.optString("bridge_id") &&
+            proof.optLong("algo_id")>0 && proof.optString("order_id")==orderId &&
+            proof.optString("child_client_id")==exit.optString("client_id") &&
+            proof.optLong("bridge_attempt_at_ms")==tx.optLong("bridge_attempt_at_ms") &&
+            proof.optLong("bridge_attempt_at_ms")>=tx.optLong("created_at_ms") &&
+            tx.optLong("created_at_ms")>=parent.optLong("created_at_ms") &&
+            exit.optLong("created_at_ms")>=proof.optLong("bridge_attempt_at_ms") &&
+            proof.optString("trigger")==tx.optString("new_stop") &&
+            qty(proof,"quantity")?.let { q -> q.signum()>0 &&
+                listOf(qty(exit,"quantity"),qty(exit,"position_before_qty"),qty(tx,"quantity")).all { it!=null && q.compareTo(it)==0 } }==true
+    }
     private fun unknown(reason:String)=ExitFinancialDecision(ExitFinancialEvidenceKind.UNKNOWN,reason=reason)
 
     // Emergency execution authority is independent of financial finality. Bind
@@ -69,6 +96,7 @@ internal object FuturesExitFinancialProof {
         if(!accountPattern.matches(account)) return unknown("EXIT_FINANCIAL_ACCOUNT_UNPROVEN")
         val parent=knownOwner(rows,exit) ?: return unknown("EXIT_FINANCIAL_OWNER_UNPROVEN")
         emergencyOwnerBindingBlocker(parent,exit,account)?.let { return unknown(it) }
+        if(!protectiveChildBindingValid(parent,exit,account,id(exit,"exchange_order_id"))) return unknown("EXIT_FINANCIAL_PROTECTIVE_CHILD_UNPROVEN")
         if(!runCatching { parentProven(parent) }.getOrDefault(false)) return unknown("EXIT_FINANCIAL_PARENT_ACCOUNT_UNPROVEN")
         val bound=text(exit,"exit_financial_account")
         if(exit.has("exit_financial_account") && bound!=account) return unknown("EXIT_FINANCIAL_ACCOUNT_UNPROVEN")
@@ -128,6 +156,8 @@ internal object FuturesExitFinancialProof {
         check(accountPattern.matches(account) && (!exit.has("exit_financial_account") || bound==account))
         check(symbol==order.optString("symbol") && client==order.optString("clientOrderId") && expectedSide==order.optString("side"))
         val orderId=FuturesEntryFinancial.id(order.optString("orderId"),true)
+        if(parent!=null) check(protectiveChildBindingValid(parent,exit,account,orderId))
+        else check(!exit.has("exit_protective_child_observation_v1") && exit.optString("exit_authority")!="SIGNED_PROTECTIVE_CHILD")
         check(all.none { it!==exit && it.optString("symbol")==symbol &&
             (it.optString("actual_entry_order_id")==orderId ||
                 (it.optString("intent_role")=="EXIT" && it.optString("exchange_order_id")==orderId)) })

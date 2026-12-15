@@ -40,7 +40,7 @@ internal object FuturesCampaignSettlement {
         "quantity","executed_qty","actual_entry_order_id","actual_entry_executed_qty","actual_entry_order_status",
         "conditional_actual_order_id","conditional_parent_status","entry_fill_observation_receipt","entry_fill_observation_blocker",
         "settlement_zero_entry_proof_v1","exchange_order_id","exit_financial_account","exit_financial_receipt",
-        "exit_owner_account_at_dispatch","exit_owner_generation_at_dispatch",
+        "exit_owner_account_at_dispatch","exit_owner_generation_at_dispatch","exit_protective_child_observation_v1",
         "exit_financial_observation_blocker","order_status","position_before_qty","partial_reduction",
         "rejection_before_post_receipt","rejection_http_status","exchange_rejection_code")
     private fun binding(linked:List<JSONObject>):String = sha(canonical(JSONArray().apply {

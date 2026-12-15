@@ -294,6 +294,27 @@ internal class CoordinatorTestExchange(val direction: NativeFuturesCampaignCoord
             .put("side", pending.getString("side")).put("avgPrice", entry.toString()).put("reduceOnly",false).put("positionSide","BOTH")
         recordExecution(orders.getValue(childOrderId))
     }
+    /** The modeled exchange executes the already-armed temporary STOP once.
+     * Its child order and trade page are emitted at execution, never on a GET. */
+    fun triggerTemporaryStop(childOrderId:String="701") {
+        val bridge=algos.values.single { it.optString("reduceOnly")=="true" && it.optString("algoStatus")=="NEW" }
+        val q=bridge.getString("quantity").toBigDecimal()
+        val price=bridge.getString("triggerPrice").toBigDecimal()
+        val sign=if(quantity>0) BigDecimal.ONE else BigDecimal.ONE.negate()
+        check(q.signum()>0 && q.compareTo(quantity.toString().toBigDecimal().abs())==0 &&
+            bridge.getString("side")==if(quantity>0) "SELL" else "BUY")
+        check(childOrderId !in orders)
+        val child=JSONObject().put("symbol",symbol).put("orderId",childOrderId)
+            .put("clientOrderId",bridge.getString("clientAlgoId")).put("status","FILLED")
+            .put("side",bridge.getString("side")).put("positionSide","BOTH").put("type","MARKET")
+            .put("reduceOnly",true).put("executedQty",q.toPlainString()).put("origQty",q.toPlainString())
+            .put("avgPrice",price.toPlainString())
+        bridge.put("algoStatus","FINISHED").put("actualOrderId",childOrderId)
+        orders[childOrderId]=child
+        recordExecution(child,q*(price-entry.toString().toBigDecimal())*sign)
+        quantity=0.0
+    }
+
     fun fillAddition(clientId:String) {
         val parent=algos.values.single { it.optString("clientAlgoId")==clientId }
         val qty=parent.getString("quantity").toDouble();val price=parent.getString("triggerPrice").toDouble()

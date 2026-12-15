@@ -680,6 +680,20 @@ internal fun futuresPredispatchRejectionResult(state:String,blocker:String,detai
         .put("settlement_blocker",if(released) JSONObject.NULL else "NO_DISPATCH_DURABLE_PROOF_UNRESOLVED")
         .put("reconcile_required",true).put("retry_permitted",false)
 
+/** Recover a local record generation only from its existing observation time.
+ * Does not establish original exchange entry time or strategy ownership. */
+internal fun restoreRecoveredPositionGeneration(owner:JSONObject,now:Long):Boolean {
+    if(owner.optString("intent_role")!="ENTRY" || owner.optString("kind")!="RECOVERED_EXCHANGE_POSITION" ||
+        owner.optBoolean("strategy_ownership_verified",false) || owner.has("created_at_ms")) return false
+    val observed=when(val value=owner.opt("recovered_position_at_ms")) {
+        is Byte,is Short,is Int,is Long,is String -> value.toString().toLongOrNull()
+        else -> null
+    } ?: return false
+    if(observed<=0 || observed>now) return false
+    owner.put("created_at_ms",observed).put("generation_source","LOCAL_RECOVERY_OBSERVATION_V1")
+    return true
+}
+
 private const val ENTRY_PREPARED = "PREPARED_NO_DISPATCH_V1"
 private const val ENTRY_ARMED = "DISPATCH_ARMED_V1"
 private const val ENTRY_RECOVERED = "NEVER_DISPATCHED_RECOVERED_V1"
@@ -1523,10 +1537,12 @@ internal class NativeFuturesCampaignCoordinator(
             val persisted = intents()
             // Migrate legacy snapshots conservatively. Actual order state and campaign
             // lifecycle must be stored separately: FILLED does not mean a campaign is flat.
+            var generationMigrated=false
             for (i in 0 until persisted.length()) {
                 val item = persisted.optJSONObject(i)
                     ?: throw IllegalStateException("Persisted Futures intent is malformed")
                 if (item.optString("intent_role", "ENTRY") != "ENTRY") continue
+                if (restoreRecoveredPositionGeneration(item, clock())) generationMigrated = true
                 val legacy = item.optString("exchange_status").uppercase(Locale.US)
                 if (item.optString("campaign_status").isBlank()) {
                     when {
@@ -1540,6 +1556,7 @@ internal class NativeFuturesCampaignCoordinator(
                     "ENTRY_PENDING", "FILL_CONFIRMATION_PENDING", "EXIT_PENDING"
                 ) && legacy.isNotBlank()) item.put("order_status", legacy)
             }
+            if(generationMigrated) saveIntents(persisted)
             val latestEntryIndexBySymbol = mutableMapOf<String, Int>()
             for (i in 0 until persisted.length()) {
                 val item = persisted.optJSONObject(i)
@@ -2913,7 +2930,9 @@ internal class NativeFuturesCampaignCoordinator(
                         lastBlocker = "$symbol has an exchange position without a recoverable protective H1 stop; manual close remains available, new entries blocked"
                         continue
                     }
-                    val recoveryClientId = "W2E_RECOVER_${symbol.take(6)}_${clock().toString(16).takeLast(8)}"
+                    // This is the local journal generation, not Binance entry time.
+                    val recoveredAt = clock()
+                    val recoveryClientId = "W2E_RECOVER_${symbol.take(6)}_${recoveredAt.toString(16).takeLast(8)}"
                     matchingIntent = JSONObject()
                         .put("intent_role", "ENTRY")
                         .put("symbol", symbol)
@@ -2930,7 +2949,9 @@ internal class NativeFuturesCampaignCoordinator(
                         .put("protection_status", "NOT_SUBMITTED")
                         .put("recovery_source", "EXCHANGE_POSITION_PLUS_FIVE_CLOSED_H1_BARS")
                         .put("strategy_ownership_verified", false)
-                        .put("recovered_position_at_ms", clock())
+                        .put("recovered_position_at_ms", recoveredAt)
+                        .put("created_at_ms", recoveredAt)
+                        .put("generation_source", "LOCAL_RECOVERY_OBSERVATION_V1")
                     if (symbol in reversedCampaignSymbols) {
                         matchingIntent.put("recovery_origin", "OPPOSITE_SIDE_POSITION_QUARANTINE")
                             .put("quarantined_old_campaign_id",
@@ -4304,11 +4325,6 @@ internal class NativeFuturesCampaignCoordinator(
                 it.optString("intent_role","ENTRY")=="ENTRY" && campaignLifecycleStatus(it)=="CLOSED_OR_STOPPED" &&
                     !it.has(FuturesCampaignSettlement.KEY) && latestEntryIntentIndex(persisted,it.optString("symbol"))?.let { i -> persisted.getJSONObject(i)===it }==true
             }) {
-                val boundExits=(0 until persisted.length()).map { persisted.getJSONObject(it) }.filter {
-                    it.optString("intent_role")=="EXIT" && it.optString("entry_client_id")==owner.optString("client_id") &&
-                        it.optJSONObject("exit_financial_receipt")?.optString("account")==adapter.entryFinancialAccountFingerprint() &&
-                        it.optString("order_status")=="FILLED" && it.optString("executed_qty").toBigDecimalOrNull()?.signum()==1
-                }
                 // A live position conflicts with terminal ownership. Preserve the
                 // OBSERVE_ONLY protection audit and the admission fence, but do not
                 // strand a newly visible matching-engine child behind that conflict.
@@ -4330,6 +4346,18 @@ internal class NativeFuturesCampaignCoordinator(
                         refreshTerminalConditionalOwner(adapter,persisted,owner,positiveOnly=true)
                     }
                     continue
+                }
+                // STOP cleanup is not financial settlement. A completed native
+                // replacement can have a real positive reduce-only bridge child.
+                // Recover its exact signed identity/page before attempting CAS.
+                runCatching { observeNativeBridgeExit(adapter,persisted,owner) }
+                    .getOrElse { "NATIVE_BRIDGE_EXIT_PROOF_UNAVAILABLE" }?.let {
+                        actualRiskAuditBlocked=true; if(actualRiskAuditBlocker==null) actualRiskAuditBlocker=it
+                    }
+                val boundExits=(0 until persisted.length()).map { persisted.getJSONObject(it) }.filter {
+                    it.optString("intent_role")=="EXIT" && it.optString("entry_client_id")==owner.optString("client_id") &&
+                        it.optJSONObject("exit_financial_receipt")?.optString("account")==adapter.entryFinancialAccountFingerprint() &&
+                        it.optString("order_status")=="FILLED" && it.optString("executed_qty").toBigDecimalOrNull()?.signum()==1
                 }
                 if(owner.has(FuturesCampaignSettlement.NO_DISPATCH_OBSERVATION)) {
                     val recovered=FuturesCampaignSettlement.resumePredispatchStop(executionStore,intentsKey,owner,
@@ -5870,6 +5898,8 @@ internal class NativeFuturesCampaignCoordinator(
             .put("phase", "PREPARED").put("old_id", currentProtectionId).put("old_stop", oldStop.toPlainString())
             .put("new_id", clientAlgoId).put("new_stop", proposed.stripTrailingZeros().toPlainString())
             .put("bridge_id", bridgeId).put("quantity", intent.getString("confirmed_position_qty"))
+            .put("bridge_account", adapter.entryFinancialAccountFingerprint())
+            .put("bridge_owner_generation", intent.optLong("created_at_ms"))
             .put("entry_price", intent.getString("actual_entry_price"))
             .put("bridge_outcome", "NOT_SUBMITTED").put("final_outcome", "NOT_SUBMITTED")
             .put("reason", safeDiagnosticText(reason).take(240)).put("created_at_ms", clock()))
@@ -6151,6 +6181,9 @@ internal class NativeFuturesCampaignCoordinator(
             return@synchronized JSONObject().put("ok", false).put("state", state.name)
                 .put("blocker", lastBlocker)
         }
+        // A legacy recovered record can use its own recorded local observation,
+        // never the current clock as an invented historical creation time.
+        if (managedEntry != null && restoreRecoveredPositionGeneration(managedEntry, clock())) saveIntents(intents)
         // MANUAL_EXIT is the explicit operator's risk-reducing override. If the
         // campaign journal is missing, continue only to the live Binance position
         // and exact quantity/direction checks below; never use this path for entries.
@@ -7664,6 +7697,71 @@ internal class NativeFuturesCampaignCoordinator(
         } }
         val reason=entryFinancialLedger.record(scope,rows,raw.toString())
         return reason.takeIf { it.isNotEmpty() } ?: if(entryFinancialLedger.proven(scope)) null else "EXIT_TRADE_PAGE_CHANGED"
+    }
+
+    /** Read-only recovery of the fixed-quantity bridge's actual matching-engine
+     * child. Never submits a close order, never infers an execution from flatness,
+     * and never creates a settlement receipt directly. The ordinary guarded
+     * campaign settlement still requires both financial pages and fresh flat/books. */
+    private fun observeNativeBridgeExit(adapter:BinanceUsdMFuturesTestnetAdapter,rows:JSONArray,owner:JSONObject):String? {
+        val tx=owner.optJSONObject("last_native_stop_replacement") ?: return null
+        if(tx.optString("phase")!="FLAT_CLEANUP_COMPLETED") return null
+        val symbol=owner.getString("symbol");val direction=owner.getString("direction")
+        val account=adapter.entryFinancialAccountFingerprint()
+        val id=tx.getString("bridge_id")
+        val algo=conditionalOrderOrNull(adapter,symbol,id) ?: return null
+        if(algo.optString("algoStatus")!="FINISHED") return null
+        val childId=algo.optString("actualOrderId")
+        check(childId.toLongOrNull()?.let { it>0L }==true)
+        val quantity=tx.getString("quantity").toBigDecimal()
+        check(owner.optBoolean("strategy_ownership_verified",false) && owner.optString("entry_dispatch_account")==account &&
+            tx.optString("bridge_account")==account && tx.optLong("bridge_owner_generation")>0 &&
+            tx.optLong("bridge_owner_generation")==owner.optLong("created_at_ms") &&
+            tx.optLong("bridge_attempt_at_ms")>=tx.optLong("created_at_ms") &&
+            tx.optLong("created_at_ms")>=owner.optLong("created_at_ms") &&
+            tx.optString("bridge_outcome") in setOf("SUBMISSION_UNKNOWN","ACKNOWLEDGED") &&
+            quantity.signum()>0 && owner.optString("confirmed_position_qty").toBigDecimalOrNull()?.compareTo(quantity)==0 &&
+            nativeReplacementStopMatchesSignedExchangeRow(JSONObject(algo.toString()).put("algoStatus","NEW"),
+                symbol,direction,id,tx.getString("new_stop"),quantity))
+        val child=adapter.orderById(symbol,childId)
+        val client=child.optString("clientOrderId")
+        check(client.isNotBlank() && child.optString("status")=="FILLED" &&
+            child.optString("executedQty").toBigDecimalOrNull()?.compareTo(quantity)==0 &&
+            adapter.entryFinancialAccountFingerprint()==account)
+        val binding=JSONObject().put("source","SIGNED_NATIVE_BRIDGE_CHILD_GET_V1")
+            .put("account",account).put("owner",owner.getString("client_id"))
+            .put("owner_generation",owner.getLong("created_at_ms"))
+            .put("bridge_id",id).put("algo_id",algo.getString("algoId"))
+            .put("order_id",childId).put("child_client_id",client)
+            .put("quantity",quantity.toPlainString()).put("trigger",tx.getString("new_stop"))
+            .put("bridge_attempt_at_ms",tx.getLong("bridge_attempt_at_ms"))
+        val existing=(0 until rows.length()).map { rows.getJSONObject(it) }.filter {
+            it.optString("client_id")==client || (it.optString("symbol")==symbol && it.optString("exchange_order_id")==childId)
+        }
+        val exit=if(existing.isNotEmpty()) {
+            check(existing.size==1)
+            existing.single().also {
+                check(it.optString("intent_role")=="EXIT" && it.optString("entry_client_id")==owner.getString("client_id") &&
+                    FuturesCampaignSettlement.sameProof(it.getJSONObject("exit_protective_child_observation_v1"),binding))
+            }
+        } else {
+            val observedAt=clock()
+            check(observedAt>=tx.optLong("bridge_attempt_at_ms"))
+            val candidate=JSONObject().put("intent_role","EXIT").put("kind","MARKET_REDUCE_ONLY")
+                .put("symbol",symbol).put("direction",direction).put("client_id",client)
+                .put("entry_client_id",owner.getString("client_id")).put("created_at_ms",observedAt)
+                .put("quantity",quantity.toPlainString()).put("position_before_qty",quantity.toPlainString())
+                .put("partial_reduction",false).put("reason","NATIVE_TEMPORARY_STOP_FILLED")
+                .put("exit_authority","SIGNED_PROTECTIVE_CHILD").put("exit_financial_account",account)
+                .put("exit_protective_child_observation_v1",binding)
+            // Validate against an isolated journal before persisting a new EXIT.
+            val proposed=JSONArray(rows.toString()).put(candidate)
+            val receipt=FuturesExitFinancialProof.signedReceipt(proposed,candidate,child,account)
+            candidate.put("exit_financial_receipt",receipt).put("executed_qty",receipt.getString("quantity"))
+                .put("exchange_order_id",childId).put("order_status","FILLED").put("exchange_status","EXIT_CONFIRMED")
+            rows.put(candidate);saveIntents(rows);candidate
+        }
+        return certifyExitFinancialPage(adapter,rows,exit)
     }
 
     private fun needsEntryFinancialProof(owner:JSONObject):Boolean {
