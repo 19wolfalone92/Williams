@@ -1,0 +1,117 @@
+name: WB-P26 R58 and R65 isolated Android
+on:
+  push:
+    branches: [qualification/wb-p26-android-20261216]
+    paths: ['.github/workflows/wb-p26-r58-r65.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime:
+    name: R58 and R65 on API ${{ matrix.api }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ['33', '34', '36', '37']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: qualification
+      - uses: actions/checkout@v5
+        with:
+          ref: 8353e5a9759639defdca1197c69c521b16e70167
+          persist-credentials: false
+          path: original
+      - name: Fetch and verify exact original CI artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wb-input"
+          gh api repos/19wolfalone92/Williams/actions/artifacts/16960723279/zip > "$RUNNER_TEMP/wb-input/app.zip"
+          gh api repos/19wolfalone92/Williams/actions/artifacts/16961152748/zip > "$RUNNER_TEMP/wb-input/test.zip"
+          cd "$RUNNER_TEMP/wb-input"
+          sha256sum -c <<'HASHES'
+          ff75bc1133a29cff2fcb48fa9461470fdafa6e96720eca913977a70a1bc79932  app.zip
+          da564c7734ebb8543ec665e852ad151b6f8a810b3b2a3c74fcb285873bae5c70  test.zip
+          HASHES
+      - uses: android-actions/setup-android@v4
+      - name: Provision exact Android image
+        env:
+          WB_API: ${{ matrix.api }}
+        run: |
+          set -euo pipefail
+          sdkmanager emulator platform-tools "build-tools;36.0.0"
+          image="system-images;android-${WB_API};google_apis;x86_64"
+          if [ "$WB_API" = 37 ]; then
+            sdkmanager --list --channel=0 > "$RUNNER_TEMP/wb-sdk-list.txt"
+            image=""
+            for candidate in 'system-images;android-37.0;google_apis;x86_64' 'system-images;android-37.0;google_apis_ps16k;x86_64' 'system-images;android-37;google_apis;x86_64'; do
+              if awk -v p="$candidate" '$1==p {found=1} END{exit !found}' "$RUNNER_TEMP/wb-sdk-list.txt"; then
+                image="$candidate"
+                break
+              fi
+            done
+            test -n "$image"
+          fi
+          sdkmanager "$image"
+          avdmanager create avd --force --name wb-exact --package "$image" --device pixel <<< no
+          printf 'Official SDK image: %s\n' "$image"
+      - name: Run exact original harness with no external network
+        env:
+          WB_API: ${{ matrix.api }}
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          ns="wb-test-${GITHUB_RUN_ID}"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns pids "$ns" | xargs -r sudo kill -TERM || true; sudo ip netns del "$ns" || true' EXIT
+          sudo ip -n "$ns" link set lo up
+          sudo ip -n "$ns" -o link show | awk -F': ' '$2!="lo"{bad=1} END{exit bad || NR!=1}'
+          test -z "$(sudo ip -n "$ns" -4 route show)"
+          test -z "$(sudo ip -n "$ns" -6 route show default)"
+          sudo ip netns exec "$ns" runuser -u "$(id -un)" -- env -i \
+            HOME="$HOME" PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/36.0.0:/usr/bin:/bin" \
+            ANDROID_HOME="$ANDROID_HOME" WB_API="$WB_API" JOB_TMP="$RUNNER_TEMP" ROOT="$GITHUB_WORKSPACE" bash -s <<'TEST'
+          set -euo pipefail
+          unset ADB_SERVER_SOCKET ANDROID_SERIAL
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd wb-exact -accel on -memory 4096 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > "$JOB_TMP/wb-emulator.log" 2>&1 &
+          timeout 180 adb wait-for-device
+          for i in $(seq 1 90); do
+            [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" != 1 ] || break
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$WB_API"
+          adb shell wm dismiss-keyguard
+          for name in app test; do
+            apkname=app-debug.apk
+            [ "$name" != test ] || apkname=app-debug-androidTest.apk
+            unzip -p "$JOB_TMP/wb-input/$name.zip" "$apkname" > "$JOB_TMP/wb-input/verify-$name.apk"
+            apksigner verify --print-certs "$JOB_TMP/wb-input/verify-$name.apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9'
+          done
+          bash "$ROOT/qualification/.github/wb-p26/run-r58-r65-original.sh" --execute "$WB_API" "$ROOT/original" "$JOB_TMP/wb-input/app.zip" "$JOB_TMP/wb-input/test.zip" "$JOB_TMP/wb-result"
+          TEST
+      - name: Preserve original synthetic test receipts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wb-r58-r65-api-${{ matrix.api }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/wb-result/scope-result.json
+            ${{ runner.temp }}/wb-result/r58-outbox/summary.json
+            ${{ runner.temp }}/wb-result/r65-R44-079.json
+            ${{ runner.temp }}/wb-result/r65-R44-119.json
+            ${{ runner.temp }}/wb-result/r65-R44-079.log
+            ${{ runner.temp }}/wb-result/r65-R44-119.log
