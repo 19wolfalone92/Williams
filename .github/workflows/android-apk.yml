@@ -69,7 +69,7 @@ jobs:
           git read-tree HEAD
           git update-index --cacheinfo 100644,69f61c046acbdb4eae4a40be318b00134ae769df,.github/workflows/android-apk.yml
           product_tree=$(git write-tree)
-          test "$product_tree" = 4d245d1d984e4d7177f65bf696b9af5940b926cd
+          test "$product_tree" = 73f86d6814b1af688ea81ef01134ceafc4dc3d3a
           echo "RELEASE_FIRST_V1_PRODUCT_AND_CONTRACT_TREE=$product_tree"
       - name: Archive exact source tree and R62 patch
         run: |
@@ -564,6 +564,11 @@ jobs:
             # new validated input receipt; never run using missing inputs.
             python3 -c 'from pathlib import Path; from tools.android_causal_lifecycle import load_extended_input; load_extended_input(Path("build/causal-lifecycle/input"),"R44-125")'
           fi
+      - name: Preserve R44-053 unresolved lifecycle gate without duplicate runtime
+        if: matrix.case_id == 'R44-053'
+        run: |
+          echo '::error::R44-053 remains NOT QUALIFIED: CI 5512 job 152890889833 reached the full horizon without a completed SHORT campaign; do not repeat until the causal window is qualified.'
+          exit 1
       - name: Enable disposable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
