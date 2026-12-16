@@ -60,3 +60,16 @@ internal fun futuresActualRiskMoneyFromRaw(quantity:String,entry:String,stop:Str
     val s=stop.toBigDecimalOrNull() ?: return null
     return FuturesActualRiskMoney(q,p,s,equity ?: return null,reservation ?: return null).takeIf { it.valid() }
 }
+
+/** Existing monetary obligations: an external equity change may create a breach.
+ * Fence new exposure; never release money, place an exit or round away excess. */
+internal fun futuresContinuousQuoteCapBlocker(money: List<BigDecimal?>, equity: BigDecimal?): String? {
+    if (money.isEmpty()) return null
+    if (equity == null || equity.signum() <= 0 || equity.precision() > 128 || equity.scale() !in -128..128)
+        return "QUOTE_RISK_LEDGER_EQUITY_UNKNOWN"
+    if (money.any { it == null || it.signum() <= 0 || it.precision() > 256 || it.scale() !in -256..256 })
+        return "QUOTE_RISK_LEDGER_RESERVATION_UNKNOWN"
+    if (money.filterNotNull().fold(BigDecimal.ZERO, BigDecimal::add) > equity * BigDecimal("0.006"))
+        return "ACTUAL_FUTURES_RISK_EXCEEDS_PORTFOLIO_CAP: retained monetary risk exceeds 0.60% of confirmed equity"
+    return null
+}

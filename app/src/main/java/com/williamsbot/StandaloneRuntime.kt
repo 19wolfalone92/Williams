@@ -6948,7 +6948,13 @@ private class NativeEngine(
                     proposePendingRiskRemediation(
                         scannerError.orEmpty(),
                         futuresCampaignCoordinator.positionsSnapshot(),
-                        futuresCampaignCoordinator.intentsSnapshot()
+                        futuresCampaignCoordinator.riskRemediationSnapshot(),
+                        reconciliation.optString("continuous_risk_equity_usdt").toBigDecimalOrNull()?.takeIf {
+                            val observed = reconciliation.optLong("continuous_risk_observed_at_ms", 0L)
+                            val now = System.currentTimeMillis()
+                            reconciliation.optBoolean("exchange_snapshot_complete") && observed > 0L &&
+                                now >= observed && now - observed <= 30_000L
+                        }
                     )
                 }.getOrNull()
                 if(candidate!=null) {

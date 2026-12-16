@@ -620,6 +620,25 @@ internal fun futuresQuoteRiskTransportBlocker(all:JSONArray,clientId:String,equi
         FUTURES_MAX_ENTRY_RISK_PCT.toBigDecimal(), FUTURES_MAX_PORTFOLIO_RISK_PCT.toBigDecimal())
 }
 
+/** Same paired financial ledger as admission; existing exposure is never released by an equity refresh. */
+internal fun futuresContinuousQuoteRiskRows(all: JSONArray): List<JSONObject>? {
+    val journal = (0 until all.length()).map { all.optJSONObject(it) ?: return null }
+    if (futuresSettlementUnknownBlocker(all) != null) return null
+    val owners = journal.filter { it.optString("intent_role", "ENTRY") == "ENTRY" }
+    if (owners.any { it.optString("client_id").isBlank() } ||
+        owners.map { it.optString("client_id") }.distinct().size != owners.size) return null
+    for (child in journal.filter { it.optString("intent_role") == "ADD_ON" && futuresAddonRetainsRisk(it) }) {
+        val owner = owners.singleOrNull { it.optString("client_id") == child.optString("entry_client_id") } ?: return null
+        if (listOf("symbol", "direction").any { k -> child.optString(k).isNotBlank() && child.optString(k) != owner.optString(k) } ||
+            (!isEntryCampaignReserved(owner,all) && (exchangeOrderStatus(child) !in ENTRY_ORDER_TERMINAL_STATUSES ||
+                campaignLifecycleStatus(child) == "FILL_CONFIRMATION_PENDING"))) return null
+    }
+    val active = owners.flatMap { futuresCampaignRiskRows(it, all) }
+    if (active.any { it.optString("client_id").isBlank() || it.optString("entry_fill_observation_blocker").isNotBlank() } ||
+        active.map { it.optString("client_id") }.distinct().size != active.size) return null
+    return active
+}
+
 internal fun assessActualFuturesCampaignRisk(direction:String,quantity:Double,entry:Double,stop:Double,
     equity:Double,reserved:Double,exactMoney:FuturesActualRiskMoney?=null):FuturesActualPositionRiskCheck {
     if(direction !in setOf("LONG","SHORT") || listOf(quantity,entry,stop,equity,reserved).any { !it.isFinite() || it<=0 } || (exactMoney==null && reserved>.006))
@@ -1398,6 +1417,7 @@ internal class NativeFuturesCampaignCoordinator(
     // signed-reconciliation observer read. The caller still receives an
     // isolated mutable snapshot, never the coordinator's in-flight object.
     fun intentsSnapshot(): JSONArray = intents()
+    internal fun riskRemediationSnapshot(): JSONArray = riskJournal(intents().toString())
 
     /** Persist the outcome of read-only trade-stat reconstruction; never alters exchange state. */
     fun markTradeJournalStatus(clientId: String, status: String, detail: String? = null): Boolean =
@@ -4444,9 +4464,34 @@ internal class NativeFuturesCampaignCoordinator(
                 }
             }
             externalProtectionObservationsJson=protectionObservations.toString()
-            entryFinancialAdmissionBlocker(riskJournal(persisted.toString(),adapter.entryFinancialAccountFingerprint()),adapter)?.let {
+            val continuousView = riskJournal(persisted.toString(),adapter.entryFinancialAccountFingerprint())
+            entryFinancialAdmissionBlocker(continuousView,adapter)?.let {
                 actualRiskAuditBlocked=true
                 if(actualRiskAuditBlocker==null) actualRiskAuditBlocker=it
+            }
+            val continuousRows = futuresContinuousQuoteRiskRows(continuousView)
+            var continuousEquity: BigDecimal? = null
+            var continuousObservedAt = 0L
+            val continuousBlocker = when {
+                continuousRows == null -> "QUOTE_RISK_LEDGER_RECONCILIATION_REQUIRED"
+                continuousRows.isEmpty() -> null
+                else -> {
+                    val started = clock()
+                    val raw = runCatching { adapter.account() }.getOrNull()
+                    val finished = clock()
+                    if (raw != null && parseFuturesAccountSnapshot(raw) != null &&
+                        started > 0L && finished >= started && finished - started <= 30_000L &&
+                        (if (continuousView.financialSnapshot()!=null) continuousView.stillCurrent(executionStore,intentsKey)
+                         else intents().toString()==continuousView.toString())) {
+                        continuousEquity = raw.optString("totalMarginBalance").toBigDecimalOrNull()
+                        continuousObservedAt = started
+                    }
+                    futuresContinuousQuoteCapBlocker(continuousRows.map(::futuresQuoteRiskDecimal), continuousEquity)
+                }
+            }
+            if (continuousBlocker != null) {
+                actualRiskAuditBlocked = true
+                if (actualRiskAuditBlocker == null) actualRiskAuditBlocker = continuousBlocker
             }
             // Existing unknown orders block NEW risk, but must not freeze
             // stop-tightening for a DIFFERENT, completely verified campaign.
@@ -4541,6 +4586,9 @@ internal class NativeFuturesCampaignCoordinator(
                 .put("verified_external_stop_management_at_ms",
                     externalStopManagementVerifiedAtMs)
                 .put("actual_risk_audit_blocked", actualRiskAuditBlocked)
+                .put("continuous_risk_blocker", continuousBlocker ?: JSONObject.NULL)
+                .put("continuous_risk_equity_usdt", if (fenceChanged) JSONObject.NULL else continuousEquity?.toPlainString() ?: JSONObject.NULL)
+                .put("continuous_risk_observed_at_ms", if (fenceChanged) 0L else continuousObservedAt)
                 .put("protected_over_cap_management_allowed", verifiedOverCap && !fenceChanged)
                 .put("actual_risk_audit_blocker", actualRiskAuditBlocker ?: JSONObject.NULL)
                 .put("required_safety_exits", requiredSafetyExits)
