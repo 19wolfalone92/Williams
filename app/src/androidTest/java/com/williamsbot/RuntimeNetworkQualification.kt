@@ -39,7 +39,7 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false, private val extendedDigests:Map<String,String>?=null) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false, private val extendedDigests:Map<String,String>?=null, private val extendedRuntime:Boolean=false) {
     private val app = instrumentation.targetContext
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
@@ -121,6 +121,8 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val unsupported = AtomicInteger()
     private val connected = ConcurrentHashMap<String,WebSocket>()
     private val socketLifecycle = Any()
+    private val extendedPrivateRejectUntil=java.util.concurrent.atomic.AtomicLong(0L)
+    private val extendedPrivateRejected=AtomicInteger(0)
     private var socketShutdown = false
     private val connects = ConcurrentHashMap<String,AtomicInteger>()
     private val frames = JSONObject(File(app.filesDir,"r63-original-history.json").readText())
@@ -327,6 +329,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(wallStart in epoch..epoch+15_000L) { "R67_DISPOSABLE_EMULATOR_UTC_NOT_ALIGNED" }
             check(observationMs in 1_000L..86_400_000L)
         }
+        check(!extendedRuntime || (!lifecycle && tape==null && observationMs==180_000L))
         check(symbols.size==15 && symbols.all { frames.getJSONArray("$it:1h").length()>=500 })
         val cert=HeldCertificate.Builder().commonName("R63 loopback").addSubjectAlternativeName("localhost").build()
         val serverTls=HandshakeCertificates.Builder().heldCertificate(cert).build()
@@ -353,6 +356,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 if(!valid || request.getHeader("Upgrade")?.lowercase()!="websocket") {
                     forbidden.incrementAndGet()
                     return MockResponse().setResponseCode(403)
+                }
+                if(extendedRuntime && stream=="private" && SystemClock.elapsedRealtime()<extendedPrivateRejectUntil.get()) {
+                    extendedPrivateRejected.incrementAndGet()
+                    return MockResponse().setResponseCode(503)
                 }
                 synchronized(lock) { recordRequest(JSONObject().put("method","WS_UPGRADE").put("path",path).put("at",now())) }
                 return MockResponse().withWebSocketUpgrade(streamListener(stream))
@@ -385,9 +392,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         .put("interval",p["interval"] ?: JSONObject.NULL)
                     beginRequest(row)
                     try {
+                    val response = run observedResponse@{
                     if(r.url.host!="demo-fapi.binance.com" || r.url.scheme!="https") {
                         forbidden.incrementAndGet()
-                        return@synchronized reply(r,JSONObject().put("msg","host denied"),403)
+                        return@observedResponse reply(r,JSONObject().put("msg","host denied"),403)
                     }
                     val signedRoutes=setOf("/fapi/v1/positionSide/dual","/fapi/v3/account","/fapi/v1/accountConfig",
                         "/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders",
@@ -395,45 +403,45 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                     if(path=="/fapi/v1/listenKey" && r.method in setOf("POST","PUT") &&
                         r.header("X-MBX-APIKEY")==fakeKey) {
                         row.put("listen_key_control_only",true)
-                        return@synchronized reply(r,JSONObject().put("listenKey",listen))
+                        return@observedResponse reply(r,JSONObject().put("listenKey",listen))
                     }
                     if(tape!=null && r.method=="POST" && path in setOf("/fapi/v1/marginType","/fapi/v1/leverage")) {
                         val authenticated=signed(r,p)
                         row.put("signature_verified",authenticated).put("isolated_configuration_only",true)
-                        if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
+                        if(!authenticated) { forbidden.incrementAndGet();return@observedResponse reply(r,JSONObject().put("msg","HMAC denied"),403) }
                         val symbol=p["symbol"]
-                        if(symbol !in symbols) return@synchronized reply(r,JSONObject().put("code",-1121),400)
+                        if(symbol !in symbols) return@observedResponse reply(r,JSONObject().put("code",-1121),400)
                         if(path=="/fapi/v1/marginType") {
-                            if(p["marginType"]!="ISOLATED") return@synchronized reply(r,JSONObject().put("code",-4046),400)
-                            return@synchronized reply(r,JSONObject().put("code",200))
+                            if(p["marginType"]!="ISOLATED") return@observedResponse reply(r,JSONObject().put("code",-4046),400)
+                            return@observedResponse reply(r,JSONObject().put("code",200))
                         }
                         val leverage=p["leverage"]?.toIntOrNull()
-                        if(leverage==null || leverage !in 1..125) return@synchronized reply(r,JSONObject().put("code",-4028),400)
+                        if(leverage==null || leverage !in 1..125) return@observedResponse reply(r,JSONObject().put("code",-4028),400)
                         val configuredSymbol=checkNotNull(symbol)
                         pendingPeer!!.leverage(configuredSymbol,leverage,now())
                         modeledLeverage[configuredSymbol]=leverage
-                        return@synchronized reply(r,JSONObject().put("symbol",symbol).put("leverage",leverage).put("maxNotionalValue","1000000"))
+                        return@observedResponse reply(r,JSONObject().put("symbol",symbol).put("leverage",leverage).put("maxNotionalValue","1000000"))
                     }
                     if(tape!=null && path=="/fapi/v1/algoOrder" && r.method in setOf("POST","GET","DELETE")) {
                         val authenticated=signed(r,p)
                         row.put("signature_verified",authenticated)
                             .put("order_parameters",JSONObject(p.filterKeys { it in setOf("symbol","side","type","algoType","quantity","triggerPrice","workingType","clientAlgoId","algoId","positionSide","reduceOnly","closePosition","priceProtect","timeInForce") }))
-                        if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
+                        if(!authenticated) { forbidden.incrementAndGet();return@observedResponse reply(r,JSONObject().put("msg","HMAC denied"),403) }
                         val result=if(lifecycle) checkNotNull(session).order(r.method,p) else pendingPeer!!.order(r.method,p,now())
                         flushPrivate()
                         if(result.code!=200 && r.method!="GET") deniedMutations.incrementAndGet()
                         row.put("http_status",result.code).put("order_response",JSONObject(result.body))
-                        return@synchronized reply(r,JSONObject(result.body),result.code)
+                        return@observedResponse reply(r,JSONObject(result.body),result.code)
                     }
                     if(lifecycle && path=="/fapi/v1/order" && r.method in setOf("POST","GET")) {
                         val authenticated=signed(r,p);row.put("signature_verified",authenticated)
                             .put("order_parameters",JSONObject(p.filterKeys{it in setOf("symbol","side","type","quantity","newClientOrderId","origClientOrderId","orderId","reduceOnly","positionSide","newOrderRespType")}))
-                        if(!authenticated) { forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403) }
+                        if(!authenticated) { forbidden.incrementAndGet();return@observedResponse reply(r,JSONObject().put("msg","HMAC denied"),403) }
                         val result=checkNotNull(session).standardOrder(r.method,p)
                         flushPrivate()
                         if(result.code!=200 && r.method!="GET")deniedMutations.incrementAndGet()
                         row.put("http_status",result.code).put("order_response",JSONObject(result.body))
-                        return@synchronized reply(r,JSONObject(result.body),result.code)
+                        return@observedResponse reply(r,JSONObject(result.body),result.code)
                     }
                     if(r.method!="GET") {
                         deniedMutations.incrementAndGet()
@@ -445,23 +453,23 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             // Sanitize the observation. Never record a signature, credential, or listen key.
                             row.put("order_parameters",JSONObject(p.filterKeys { it in setOf("symbol","side","type","algoType","quantity","triggerPrice","workingType","clientAlgoId","newClientOrderId","reduceOnly","closePosition","leverage","marginType") }))
                         }
-                        return@synchronized reply(r,JSONObject().put("code",-1).put("msg","R63 trading mutation denied"),403)
+                        return@observedResponse reply(r,JSONObject().put("code",-1).put("msg","R63 trading mutation denied"),403)
                     }
                     if(path in signedRoutes || (tape!=null && path in setOf("/fapi/v1/order","/fapi/v1/algoOrder"))) {
                         val ok=signed(r,p)
                         row.put("signature_verified",ok)
-                        if(!ok){forbidden.incrementAndGet();return@synchronized reply(r,JSONObject().put("msg","HMAC denied"),403)}
+                        if(!ok){forbidden.incrementAndGet();return@observedResponse reply(r,JSONObject().put("msg","HMAC denied"),403)}
                         if(tape!=null && path=="/fapi/v1/order")
-                            return@synchronized reply(r,JSONObject().put("code",-2013).put("msg","Order does not exist."),400)
+                            return@observedResponse reply(r,JSONObject().put("code",-2013).put("msg","Order does not exist."),400)
                         if(tape!=null && path=="/fapi/v1/openAlgoOrders") {
                             val data=JSONArray(pendingPeer!!.open(p["symbol"],now()).map{JSONObject(it)})
                             if(lifecycle)row.put("http_status",200).put("projection_response",data)
-                            return@synchronized reply(r,data)
+                            return@observedResponse reply(r,data)
                         }
                         if(tape!=null && path=="/fapi/v3/account") {
                             val data=JSONObject(pendingPeer!!.account(now()))
                             if(lifecycle)row.put("http_status",200).put("projection_response",data)
-                            return@synchronized reply(r,data)
+                            return@observedResponse reply(r,data)
                         }
                         if(tape!=null && !lifecycle && path=="/fapi/v3/positionRisk") {
                             // Explicit zero rows only for modeled never-triggered canceled parents.
@@ -476,7 +484,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             val data=JSONArray(live.map{JSONObject(it)})
                             canceled.forEach { data.put(JSONObject().put("symbol",it).put("positionSide","BOTH").put("positionAmt","0")) }
                             row.put("http_status",200).put("projection_response",data)
-                            return@synchronized reply(r,data)
+                            return@observedResponse reply(r,data)
                         }
                         if(lifecycle) {
                             val model=checkNotNull(pendingPeer)
@@ -493,23 +501,23 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             if(projection!=null) {
                                 val data=JSONArray(projection.map{JSONObject(it)})
                                 row.put("http_status",200).put("projection_response",data)
-                                return@synchronized reply(r,data)
+                                return@observedResponse reply(r,data)
                             }
                         }
                         if(path in setOf("/fapi/v1/income","/fapi/v1/userTrades"))
-                            return@synchronized reply(r,JSONArray())
+                            return@observedResponse reply(r,JSONArray())
                         if(path=="/fapi/v1/symbolConfig")
-                            return@synchronized reply(r,JSONArray(symbols.filter{p["symbol"]==null||it==p["symbol"]}.map {
+                            return@observedResponse reply(r,JSONArray(symbols.filter{p["symbol"]==null||it==p["symbol"]}.map {
                                 JSONObject().put("symbol",it).put("marginType","ISOLATED").put("leverage",modeledLeverage[it] ?: 2).put("maxNotionalValue","1000000")
                             }))
                         if(path=="/fapi/v1/leverageBracket")
-                            return@synchronized reply(r,JSONObject().put("symbol",p["symbol"]).put("brackets",
+                            return@observedResponse reply(r,JSONObject().put("symbol",p["symbol"]).put("brackets",
                                 JSONArray().put(JSONObject().put("notionalFloor",0).put("notionalCap",1000000).put("initialLeverage",125).put("maintMarginRatio",0.005))))
-                        return@synchronized peer.client.newCall(r).execute()
+                        return@observedResponse peer.client.newCall(r).execute()
                     }
                     if(r.header("X-MBX-APIKEY")!=null || p.containsKey("signature")) {
                         forbidden.incrementAndGet()
-                        return@synchronized reply(r,JSONObject().put("msg","unapproved signed route"),403)
+                        return@observedResponse reply(r,JSONObject().put("msg","unapproved signed route"),403)
                     }
                     val s=p["symbol"]
                     when(path) {
@@ -583,6 +591,15 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         }
                         else -> { unsupported.incrementAndGet();row.put("unsupported",true);reply(r,JSONObject().put("msg","no original fixture for route"),400) }
                     }
+                    }
+                    try {
+                        R131FinancialResponseReceipt.capture(row, r, response, fakeKey)
+                    } catch (failure: Throwable) {
+                        // The caller never received this response; close it on evidence failure.
+                        runCatching { response.close() }
+                        throw failure
+                    }
+                    response
                     } finally { endRequest() }
                 }
             }.build()
@@ -673,6 +690,144 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(hh.getJSONObject("android_runtime").optBoolean("foreground_service_active"))
             check(hh.optBoolean("websocket") && hh.optBoolean("public_websocket") && hh.optBoolean("user_stream_connected")){hh.toString()}
             check(!hh.optBoolean("execution_ready")) // explicit operator pause remains authoritative
+            // Separate test-only mode. Remain operator-paused throughout; no resume or financial mutations.
+            if(extendedRuntime) {
+                val dbFile=app.getDatabasePath("williams_trading_audit.db")
+                val account=futuresApiKeyFingerprint(fakeKey)
+                fun receipt(payload:String):JSONObject? {
+                    check(dbFile.isFile)
+                    val fingerprint=privateUserEventFingerprint(payload)
+                    return android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath,null,
+                        android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { db ->
+                        db.rawQuery("SELECT i.event_id,i.status,i.attempt_count,i.processed_at_ms,e.raw_json FROM private_user_event_inbox i JOIN events e ON e.id=i.event_id WHERE i.account_fingerprint=? AND i.event_key=?",arrayOf(account,fingerprint)).use { c ->
+                            if(!c.moveToFirst()) null else {
+                                val value=JSONObject().put("id",c.getLong(0)).put("status",c.getString(1))
+                                    .put("attempts",c.getInt(2)).put("processed_at_ms",c.getLong(3))
+                                    .put("raw_matches",c.getString(4)==payload)
+                                check(!c.moveToNext()) { "R63_DUPLICATE_INBOX_ROW" }
+                                value
+                            }
+                        }
+                    }
+                }
+                // Read-only observation of the original engine's durable-receipt counter.
+                // Do not assign fields or call any event handler directly.
+                val nativeEngine=checkNotNull(engine.get(server))
+                val receiptGeneration=nativeEngine.javaClass.getDeclaredField("privateEventReceiveGeneration").apply{isAccessible=true}
+                    .get(nativeEngine) as java.util.concurrent.atomic.AtomicLong
+                fun send(payload:String) {
+                    val previous=receiptGeneration.get()
+                    check(checkNotNull(connected["private"]).send(payload))
+                    val until=SystemClock.elapsedRealtime()+15_000L
+                    while(receiptGeneration.get()==previous && SystemClock.elapsedRealtime()<until) Thread.sleep(100L)
+                    check(receiptGeneration.get()==previous+1L) { "R63_PRIVATE_RECEIVE_COUNT_MISMATCH" }
+                }
+                fun event():String = JSONObject().put("e","ACCOUNT_UPDATE").put("E",now()).put("T",now())
+                    .put("a",JSONObject().put("m","ORDER").put("B",JSONArray()).put("P",JSONArray())).toString()
+                fun awaitProcessed(payload:String):JSONObject {
+                    val until=SystemClock.elapsedRealtime()+30_000L
+                    do {
+                        pulse()
+                        val r=receipt(payload)
+                        if(r!=null && r.optString("status")=="PROCESSED") {
+                            check(r.optBoolean("raw_matches") && r.optInt("attempts")==0 && r.optLong("processed_at_ms")>0)
+                            return r
+                        }
+                        Thread.sleep(250L)
+                    } while(SystemClock.elapsedRealtime()<until)
+                    error("R63_PRIVATE_EVENT_NOT_PROCESSED")
+                }
+                fun safeExtended(row:JSONObject):Boolean {
+                    val h=row.getJSONObject("health")
+                    check(row.optBoolean("worker_alive") && row.optBoolean("running") && row.optBoolean("paused") &&
+                        h.has("execution_ready") && !h.optBoolean("execution_ready") &&
+                        row.optLong("generation")==first.optLong("generation")) { "R63_EXTENDED_SAFETY_STATE" }
+                    return true
+                }
+                fun healthy(row:JSONObject):Boolean {
+                    val h=row.getJSONObject("health")
+                    return safeExtended(row) && h.optBoolean("user_stream_connected") &&
+                        h.has("user_stream_sync_required") && !h.optBoolean("user_stream_sync_required") && h.optBoolean("history_ready")
+                }
+                safeExtended(first)
+                synchronized(lock) {
+                    observationStartElapsed=SystemClock.elapsedRealtime(); observationStartMarket=now()
+                    terminationReason="OBSERVING"
+                }
+                val deadline=checkNotNull(observationStartElapsed)+observationMs
+                val before=event(); send(before); val beforeReceipt=awaitProcessed(before)
+                check(healthy(await("extended_before_disconnect",30_000L,::healthy)))
+                val initialGeneration=health().optLong("user_stream_connection_generation")
+                val socket=checkNotNull(connected["private"])
+                // Measure the actual observed disconnected interval, not time since requesting close.
+                // Reject every private upgrade until the last disconnected sample is recorded.
+                extendedPrivateRejectUntil.set(Long.MAX_VALUE)
+                check(socket.close(1000,"R63 qualification disconnect"))
+                val disconnected=await("extended_disconnect_pending",15_000L) {
+                    safeExtended(it) && it.getJSONObject("health").has("user_stream_connected") &&
+                        !it.getJSONObject("health").optBoolean("user_stream_connected")
+                }
+                check(safeExtended(disconnected) && !disconnected.getJSONObject("health").getBoolean("user_stream_connected"))
+                var outageFirst:Long?=null
+                var outageLast:Long
+                do {
+                    pulse()
+                    val row=observe("extended_private_outage")
+                    check(safeExtended(row) && !row.getJSONObject("health").getBoolean("user_stream_connected")) { "R63_PRIVATE_OUTAGE_INTERRUPTED" }
+                    outageLast=row.getLong("elapsed_ms")
+                    if(outageFirst==null) outageFirst=outageLast
+                    if(outageLast-checkNotNull(outageFirst)>=30_000L) break
+                    Thread.sleep(500L)
+                } while(true)
+                val outageObservedMs=outageLast-checkNotNull(outageFirst)
+                extendedPrivateRejectUntil.set(0L)
+                val disconnectedObserved=true
+                val restored=await("extended_private_reconnect",60_000L) {
+                    healthy(it) && it.getJSONObject("health").optLong("user_stream_connection_generation")>initialGeneration
+                }
+                check(healthy(restored))
+                val restoredGeneration=restored.getJSONObject("health").optLong("user_stream_connection_generation")
+                check(restoredGeneration>initialGeneration)
+                val after=event(); check(after!=before); send(after); val afterReceipt=awaitProcessed(after)
+                check(beforeReceipt.optLong("id")!=afterReceipt.optLong("id"))
+                // Duplicate delivery across a new connection. A durable receipt is not a trade-fill proof.
+                val beforeDuplicates=receiptGeneration.get()
+                send(before); send(after)
+                val afterDuplicates=receiptGeneration.get()
+                check(afterDuplicates-beforeDuplicates==2L)
+                val duplicate=await("extended_duplicate_resync",30_000L,::healthy)
+                check(healthy(duplicate))
+                do {
+                    pulse()
+                    val row=observe("extended_sustained_observation")
+                    check(row.optBoolean("running") && row.optBoolean("worker_alive") && row.optBoolean("paused"))
+                    check(!row.getJSONObject("health").optBoolean("execution_ready"))
+                    check(row.optLong("generation")==first.optLong("generation")) { "R63_WORKER_GENERATION_CHANGED" }
+                    if(SystemClock.elapsedRealtime()>=deadline) break
+                    Thread.sleep(1000L)
+                } while(true)
+                check(healthy(await("extended_terminal_resync",30_000L,::healthy)))
+                val beforeFinal=checkNotNull(receipt(before)); val afterFinal=checkNotNull(receipt(after))
+                check(beforeFinal.toString()==beforeReceipt.toString() && afterFinal.toString()==afterReceipt.toString())
+                finishObservation("R63_FULL_HORIZON_OBSERVED")
+                check(checkNotNull(observationEndElapsed)-checkNotNull(observationStartElapsed)>=observationMs)
+                check(forbidden.get()==0 && deniedMutations.get()==0)
+                recordSnapshot(JSONObject().put("stage","r63_extended_receipts")
+                    .put("unique_account_events",2).put("duplicate_send_attempts",2)
+                    .put("duplicate_durable_receives",afterDuplicates-beforeDuplicates)
+                    .put("outage_observed_ms",outageObservedMs).put("private_upgrade_rejections",extendedPrivateRejected.get())
+                    .put("disconnected_observed",disconnectedObserved)
+                    .put("before",beforeReceipt).put("after",afterReceipt)
+                    .put("before_final",beforeFinal).put("after_final",afterFinal)
+                    .put("outage_first_elapsed_ms",checkNotNull(outageFirst)).put("outage_last_elapsed_ms",outageLast)
+                    .put("initial_generation",initialGeneration).put("restored_generation",restoredGeneration)
+                    .put("scope","EXACT_PAYLOAD_INBOX_RECEIPTS_ONLY; no fill or missing exchange event proof"))
+                val stop=command("/api/v1/control/shutdown")
+                recordSnapshot(JSONObject().put("stage","shutdown").put("result",stop))
+                check(stop.optBoolean("stopped")); runtimeStopped=true
+                app.stopService(Intent(app,TradingForegroundService::class.java))
+                return
+            }
             // Close a real private socket; require a new generation and signed resync.
             val generation=hh.optLong("user_stream_connection_generation")
             connected["private"]?.send(JSONObject().put("e","listenKeyExpired").put("E",now()).toString())

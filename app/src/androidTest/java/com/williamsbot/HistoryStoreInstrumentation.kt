@@ -49,6 +49,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK,result)
                 return
             }
+            if (testArguments.getString("r63_mode") == "runtime_extended") {
+                RuntimeNetworkQualification(this,extendedRuntime=true).run()
+                result.putString("stream", "\nR63_EXTENDED_RUNTIME_OBSERVED\n")
+                finish(Activity.RESULT_OK,result)
+                return
+            }
             if (testArguments.getString("r63_mode") == "runtime") {
                 RuntimeNetworkQualification(this).run()
                 result.putString("stream", "\nR63_RUNTIME_NETWORK_OBSERVED\n")
