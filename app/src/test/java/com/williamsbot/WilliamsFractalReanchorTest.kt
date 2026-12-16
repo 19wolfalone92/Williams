@@ -14,6 +14,7 @@ class WilliamsFractalReanchorTest {
         .put("direction",side).put("strategy_profile",williamsTc2Profile)
         .put("signal_type",if(side=="LONG") "FRACTAL" else "SHORT_FRACTAL")
         .put("signal_id","old").put("signal_bar_time_ms",now-9_000_000L)
+        .put("setup_context",JSONObject().put("fractal_center_time_ms",now-16_200_000L).toString())
         .put("entry_price",price.toString()).put("client_id","old-client")
     private fun signal(side:String,trigger:Double,stop:Double)=JSONObject()
         .put("signal_id","new-h1-fractal").put("type",if(side=="LONG") "FRACTAL" else "SHORT_FRACTAL")
@@ -97,6 +98,20 @@ class WilliamsFractalReanchorTest {
         assertNull(find(pending("LONG",105.0).put("signal_type","REVERSAL"),
             signal("LONG",101.0,96.0),98.0))
     }
+    @Test fun missingOldSourceOrLaterConfirmationOfEarlierExtendedPivotRetainsRestingOrder() {
+        for (side in listOf("LONG","SHORT")) {
+            val long=side=="LONG"
+            val p=pending(side,if(long)105.0 else 95.0)
+            val s=signal(side,if(long)101.0 else 97.0,if(long)96.0 else 105.0)
+            val mark=if(long)98.0 else 100.0
+            assertNotNull(find(p,s,mark))
+            assertNull(find(JSONObject(p.toString()).apply { remove("setup_context") },s,mark))
+            assertNull(find(JSONObject(p.toString()).put("setup_context",JSONObject().put("fractal_center_time_ms",(now-16_200_000L).toString()).toString()),s,mark))
+            assertNull(find(p,JSONObject(s.toString()).put("formation_at_ms",now-18_400_000L),mark))
+            assertNull(find(p,JSONObject(s.toString()).put("formation_at_ms",now-7_600_000L),mark))
+        }
+    }
+
     @Test fun missingConfirmationOrWrongSourceOrSideNeverPasses() {
         assertNull(find(pending("LONG",105.0),signal("LONG",101.0,96.0).put("strategy_profile",williamsNtdProfile),98.0))
         assertNull(find(pending("LONG",105.0),signal("SHORT",101.0,110.0),98.0))

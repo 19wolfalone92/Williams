@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT=Path(__file__).parent
 RUNTIME=(ROOT/"app/src/main/java/com/williamsbot/StandaloneRuntime.kt").read_text(encoding="utf-8")
 COORDINATOR=(ROOT/"app/src/main/java/com/williamsbot/NativeFuturesCampaignCoordinator.kt").read_text(encoding="utf-8")
+JOURNAL=(ROOT/"app/src/main/java/com/williamsbot/FuturesReservationJournal.kt").read_text(encoding="utf-8")
 AUDIT=(ROOT/"app/src/main/java/com/williamsbot/TradingAuditStore.kt").read_text(encoding="utf-8")
 
 
@@ -27,7 +28,11 @@ def test_native_intents_snapshot_is_already_isolated_and_never_stringified_twice
     assert 'fun intentsSnapshot(): JSONArray = intents()' in COORDINATOR
     assert 'fun intentsSnapshot(): JSONArray = JSONArray(intents().toString())' not in COORDINATOR
     assert 'val raw = executionStore.readState(intentsKey)' in COORDINATOR
-    assert 'JSONArray(raw)' in COORDINATOR
+    assert 'return intents(raw)' in COORDINATOR
+    assert 'FuturesReservationJournal.capture(executionStore,intentsKey,raw,account)' in COORDINATOR
+    assert 'private constructor(raw:String' in JOURNAL
+    assert '):JSONArray(raw)' in JOURNAL
+    assert 'JSONArray(intents().toString())' not in COORDINATOR
     assert 'check(executionStore.writeState(intentsKey, durableSnapshot))' in COORDINATOR
     assert 'observationSink?.invoke(JSONArray(durableSnapshot))' in COORDINATOR
 

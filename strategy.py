@@ -2,6 +2,8 @@ import math
 import os
 import numpy as np
 import pandas as pd
+from williams_exact_oscillators import source_oscillators
+from williams_market_geometry import wm1_source_close_half
 
 
 # R49: 500 CLOSED bars are the conservative Alligator warmup. The 500-bar
@@ -142,6 +144,17 @@ def canonical_indicator_config_from_env(env=os.environ):
     return cfg
 
 
+def exact_awesome_oscillator(high, low, fast=5, slow=34):
+    """Research candidate: sum decimal OHLC values before a single rounding.
+
+    Equal rational numerators must not produce a red or green AO bar through
+    cancellation of independently rounded moving averages. Missing windows
+    retain pandas' min_periods semantics. The float input is interpreted as its
+    shortest decimal representation; exact source parsing is a separate task.
+    """
+    return pd.Series(source_oscillators(high, low, fast, slow).ao, index=high.index, dtype=float)
+
+
 def calculate_indicators(df, cfg):
     x = df.copy()
     if x.empty:
@@ -223,7 +236,8 @@ def calculate_indicators(df, cfg):
     ] = "ON"
 
     # Awesome Oscillator: SMA(5, median) - SMA(34, median).
-    x["ao"] = median.rolling(cfg["ao_fast"]).mean() - median.rolling(cfg["ao_slow"]).mean()
+    oscillators = source_oscillators(x["high"], x["low"], cfg["ao_fast"], cfg["ao_slow"], cfg["ac_period"])
+    x["ao"] = oscillators.ao
     x["ao_green"] = x["ao"] > x["ao"].shift(1)
     x["ao_red"] = x["ao"] < x["ao"].shift(1)
     x["ao_green_streak"] = _streak(x["ao_green"])
@@ -237,10 +251,8 @@ def calculate_indicators(df, cfg):
     # five-period signal average. Expose the pieces explicitly so the old
     # Course model can be audited without conflating AO, signal line and AC.
     x["profitunity_macd_line"] = x["ao"]
-    x["profitunity_macd_signal"] = x["ao"].rolling(cfg["ac_period"]).mean()
-    x["profitunity_macd_histogram"] = (
-        x["profitunity_macd_line"] - x["profitunity_macd_signal"]
-    )
+    x["profitunity_macd_signal"] = oscillators.signal
+    x["profitunity_macd_histogram"] = oscillators.ac
 
     # Accelerator/Decelerator is the MACD histogram: AO minus its 5-period SMA.
     x["ac"] = x["profitunity_macd_histogram"]
@@ -420,19 +432,20 @@ def calculate_indicators(df, cfg):
     # First Wise Man: divergent/reversal bar. The source rule requires a new
     # extreme, a close in the signal half, and a bar fully outside the mouth.
     # TC2 PDF128 explicitly rejects a divergent bar piercing the Alligator.
-    bar_range = (x["high"] - x["low"]).replace(0, np.nan)
-    close_location = (x["close"] - x["low"]) / bar_range
+    close_half = np.fromiter((wm1_source_close_half(h, l, c)
+                              for h, l, c in zip(x["high"], x["low"], x["close"])),
+                             dtype=np.int8, count=len(x))
     prior_low = x["low"].shift(1)
     prior_high = x["high"].shift(1)
     x["bullish_reversal_bar"] = (
         (x["low"] < prior_low)
-        & (close_location >= 0.50)
+        & (close_half > 0)
         & x["jaw_current"].notna()
         & (x["high"] < x[["jaw_current", "teeth_current", "lips_current"]].min(axis=1))
     )
     x["bearish_reversal_bar"] = (
         (x["high"] > prior_high)
-        & (close_location <= 0.50)
+        & (close_half < 0)
         & x["jaw_current"].notna()
         & (x["low"] > x[["jaw_current", "teeth_current", "lips_current"]].max(axis=1))
     )

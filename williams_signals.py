@@ -18,8 +18,10 @@ import math
 from decimal import Decimal
 
 import pandas as pd
+import numpy as np
 
 from campaign_model import SignalRole, SignalSpec, SignalType
+from williams_market_geometry import wm1_source_close_half
 
 
 def _source_exact_one_tick(extreme: float, tick: float, *, above: bool) -> float | None:
@@ -246,9 +248,10 @@ def _tc2_reversal_bar_price_proof(ind: pd.DataFrame, index: int, side: str) -> b
         return False
     if min(o, l, c, previous) <= 0 or h <= l or h < max(o, c) or l > min(o, c):
         return False
+    half = wm1_source_close_half(h, l, c)
     if side == "LONG":
-        return l < previous and 2 * c > h + l
-    return h > previous and 2 * c < h + l
+        return l < previous and half > 0
+    return h > previous and half < 0
 
 
 def _tc2_ao_streak_price_proof(ind: pd.DataFrame, third: int, last: int, side: str) -> bool:
@@ -296,7 +299,12 @@ def _latest_reversal(
     if column not in ind.columns:
         return None
     start = 0 if max_age_bars is None else max(0, len(ind) - max(2, int(max_age_bars)))
-    for i in range(len(ind) - 1, start - 1, -1):
+    # Fast candidate enumeration only for genuine boolean indicator columns.
+    candidates = (reversed(np.flatnonzero(ind[column].to_numpy()[start:]) + start)
+                  if ind[column].dtype == np.dtype(bool)
+                  else range(len(ind) - 1, start - 1, -1))
+    for i in candidates:
+        i = int(i)
         if bool(ind.iloc[i].get(column, False)):
             if not _tc2_reversal_bar_price_proof(ind, i, side):
                 continue
@@ -330,7 +338,11 @@ def _latest_super_ao(
         return None
 
     start = 0 if max_age_bars is None else max(0, len(ind) - max(2, int(max_age_bars)))
-    for i in range(len(ind) - 1, start - 1, -1):
+    streaks = ind[streak_col]
+    candidates = (reversed(np.flatnonzero(streaks.to_numpy()[start:] >= 3) + start)
+                  if isinstance(streaks.dtype, np.dtype) and streaks.dtype.kind in "iuf" else range(len(ind) - 1, start - 1, -1))
+    for i in candidates:
+        i = int(i)
         row = ind.iloc[i]
         try:
             cached = float(row.get(streak_col, 0))
@@ -383,8 +395,10 @@ def _latest_three_price_bar_signal(
         return None
 
     is_long = str(side).upper() == "LONG"
-    valid = []
-    for _, row in ind.iterrows():
+    earliest = max(2, len(ind) - max(1, int(max_age_bars)) - 1)
+    offset = max(0, earliest - 3)
+    valid = [False] * offset
+    for _, row in ind.iloc[offset:].iterrows():
         try:
             candle = float(row["close"]) > float(row["open"]) if is_long else float(row["close"]) < float(row["open"])
             momentum = bool(row["ao_green"] if is_long else row["ao_red"])
@@ -439,7 +453,9 @@ def _latest_confirmed_fractal(
         return None
     center_col = "confirmed_up_center_index" if direction == "LONG" else "confirmed_down_center_index"
     group_start_col = "confirmed_up_group_start_index" if direction == "LONG" else "confirmed_down_group_start_index"
-    for confirmation_i in range(len(ind) - 1, start - 1, -1):
+    candidates = reversed(np.flatnonzero(ind[level_col].notna().to_numpy()[start:]) + start)
+    for confirmation_i in candidates:
+        confirmation_i = int(confirmation_i)
         row = ind.iloc[confirmation_i]
         level = row.get(level_col)
         if level is None or pd.isna(level):

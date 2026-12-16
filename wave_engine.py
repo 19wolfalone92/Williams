@@ -270,10 +270,11 @@ class MultiTimeframeWaveEngine:
         try:
             close_times = pd.to_datetime(out["close_time"], utc=True, errors="coerce")
             now = pd.Timestamp.now(tz="UTC")
-            if bool((close_times.iloc[-1] > now) if pd.notna(close_times.iloc[-1]) else False):
-                out = out.iloc[:-1].copy()
-        except Exception:
-            pass
+            # closeTime is inclusive. Reject every unavailable row, including
+            # malformed timestamps and an out-of-order forming row in the middle.
+            out = out.loc[close_times.notna() & (close_times < now)].copy()
+        except (ValueError, TypeError, OverflowError):
+            return out.iloc[:0].copy()
 
         return out
 

@@ -4,6 +4,7 @@ Illustrative contract stages are distinct from the active Elliott leg. Price
 locations and volume/oscillator proxies do not certify a wave degree or grant
 new-exposure authority. No exchange mutation occurs in this module.
 """
+from williams_exact_oscillators import bar_oscillators
 from math import isfinite
 
 from williams_wave_momentum import ordered_sum
@@ -198,8 +199,7 @@ def course_trim_proof(hierarchy, side, origin_at, previous_stage, opened_at, now
                 rows[0].t+33*H1 > a[0]["extreme_at"] or rows[-1].t < end["extreme_at"]):
             out["reason"] = "COURSE_W3_W1_MOMENTUM_HISTORY_UNVERIFIED"
             return out
-        med = [(b.h+b.l)/2 for b in rows]
-        osc = [float("nan")]*33 + [ordered_sum(med[i-4:i+1])/5-ordered_sum(med[i-33:i+1])/34 for i in range(33, len(rows))]
+        osc = bar_oscillators(rows).ao
         peaks = [max((sign*v for b, v in zip(rows, osc) if left["extreme_at"] <= b.t <= right["extreme_at"] and isfinite(v)), default=float("nan"))
                  for left, right in ((a[0], a[1]), (a[2], a[3]))]
         if not all(isfinite(v) and v > 0 for v in peaks) or peaks[1] <= peaks[0]:

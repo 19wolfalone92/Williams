@@ -414,7 +414,15 @@ def test_android_williams_indicator_decisions_use_chart_aligned_alligator_and_ca
     assert "williamsAlligatorLine(candles, 8, 5)" in runtime
     assert "williamsAlligatorLine(candles, 5, 3)" in runtime
     assert "williamsAlligatorCurrentLine" not in runtime
-    assert "val slowValues = medianPrices.subList(index - 33, index + 1)" in runtime
+    # The canonical implementation now delegates to the exact source-price core.
+    # The independent Kotlin host numerical oracle covers its 5/34 windows.
+    assert "exactAoAt(candles, index)" in runtime
+    exact = _read(ANDROID / "java/com/williamsbot/WilliamsExactAo.kt")
+    assert "if (index < 33 || index >= candles.size)" in exact
+    assert "for (i in index - 33..index)" in exact
+    assert "if (i >= index - 4) fast = fast.add(sum)" in exact
+    assert "fast.multiply(BigDecimal.valueOf(34)).subtract(slow.multiply(BigDecimal.valueOf(5)))" in exact
+    assert ".divide(BigDecimal.valueOf(340)" in exact
     assert "medianPrices.subList(index - 34, index + 1).average()" not in runtime
     assert "private fun alligator(" in runtime
     assert "Super AO is independent of WM3/fractals." in runtime
@@ -554,7 +562,13 @@ def test_android_campaign_lifecycle_is_separate_from_exchange_order_status():
     assert 'intent.optString("campaign_status")' in coordinator
     assert 'intent.optString("order_status")' in coordinator
     assert '"FILL_CONFIRMATION_PENDING"' in coordinator
-    assert "isEntryCampaignReserved(intent)" in coordinator
+    # Reservation decisions now require the paired journal context. A terminal
+    # lifecycle status alone never proves that the financial reserve is released.
+    assert "isEntryCampaignReserved(intent,intents)" in coordinator
+    assert "settlementRiskDecision(intent,all).state!=SettlementRiskState.RELEASED" in coordinator
+    settlement = _read(ANDROID / "java/com/williamsbot/FuturesReservationJournal.kt")
+    assert 'SETTLEMENT_LEGACY_RECEIPT_MISSING' in settlement
+    assert 'SETTLEMENT_PAIRED_READ_UNAVAILABLE' in settlement
     assert "futuresPositionSlotBlocker(" in coordinator
     assert "maxPositions = MAX_FUTURES_CAMPAIGNS" in coordinator
     assert "latestEntryIntentIndex(intents, symbol)" in coordinator
@@ -635,7 +649,12 @@ def test_android_entry_cancellation_rechecks_order_and_partial_fill_before_retir
     assert "cancel_prior_order_status" in cancel
     assert 'campaignStatus = "FILL_CONFIRMATION_PENDING"' not in cancel
     assert 'exchangeStatus in setOf("FILLED", "FINISHED") || reportedExecuted' in cancel
-    assert 'futuresTerminalEntryProvenUnfilled(intent, confirmedOrder)' in cancel
+    # Conditional orders can spawn an exchange child: prove the actual child
+    # identity and signed zero execution before atomic cancellation settlement.
+    assert 'futuresTerminalEntryProvenUnfilled(intent, confirmedOrder,signedChild)' in cancel
+    assert 'FuturesCampaignSettlement.conditionalZeroIdentity(intent,confirmedOrder,child)' in cancel
+    assert 'commitZeroCancellation(adapter,intent,confirmedOrder,signedChild)' in cancel
+    assert 'zeroExecuted(child, true)' in coordinator
     assert 'ENTRY_TERMINAL_ZERO_EXECUTION_UNPROVEN' in cancel
     assert 'pendingFillReconciliation' in cancel
     assert 'futuresTerminalEntryProvenUnfilled(intent, order, child)' in coordinator

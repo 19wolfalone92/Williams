@@ -69,7 +69,7 @@ internal val durableHistoryGapSchema = listOf(
     END"""
 )
 
-internal const val closedIndicatorModelVersion = "WILLIAMS_CLOSED_INDICATORS_V2"
+internal const val closedIndicatorModelVersion = "WILLIAMS_CLOSED_INDICATORS_V3"
 
 internal data class HistoryReadinessStatus(
     val minimumWorkingSetCount: Int,
@@ -484,7 +484,7 @@ class MarketHistoryStore(context: Context, databaseName: String = "williams_mark
 
     @Synchronized
     internal fun saveRecursiveChartCheckpoint(snapshot:CandleSnapshot,payload:ByteArray):Boolean {
-        if(!snapshot.continuous || snapshot.candles.isEmpty() || payload.size !in 33..400_000) return false
+        if(!snapshot.continuous || snapshot.candles.isEmpty() || payload.size !in 33..WILLIAMS_MATH_CHECKPOINT_MAX_BYTES) return false
         val db=writableDatabase
         return db.transaction {
             if(indicatorCacheRevision(snapshot.symbol,snapshot.interval)!=snapshot.revision ||

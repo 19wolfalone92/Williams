@@ -200,14 +200,15 @@ def campaign(runtime):
 
 def protective_order():
     return {"symbol": "BTCUSDT", "side": "SELL", "type": "STOP_MARKET", "status": "NEW", "stopPrice": "95",
-            "clientOrderId": "WILLF_STOP_owned", "closePosition": True, "positionSide": "BOTH",
+            "clientOrderId": "WILLF_STOP_owned", "orderId": "algo:7", "closePosition": True, "positionSide": "BOTH",
             "workingType": "MARK_PRICE", "priceProtect": False}
 
 
 @pytest.mark.parametrize("change", [{"side": "BUY"}, {"symbol": "ETHUSDT"}, {"status": "CANCELED"},
                                      {"status": ""}, {"stopPrice": "94"}, {"clientOrderId": "WILLF_STOP_foreign"},
                                      {"closePosition": False, "reduceOnly": True, "origQty": "0.99"},
-                                     {"positionSide": "LONG"}, {"priceProtect": True}])
+                                     {"positionSide": "LONG"}, {"priceProtect": True}, {"orderId": ""},
+                                     {"orderId": "algo:8"}])
 def test_recovery_rejects_wrong_or_insufficient_protection(runtime, campaign, change):
     assert runtime._protection_matches(campaign, protective_order())
     assert not runtime._protection_matches(campaign, {**protective_order(), **change})

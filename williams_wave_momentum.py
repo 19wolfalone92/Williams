@@ -28,7 +28,7 @@ def third_momentum_unavailable(reason):
 
 
 def evaluate_third_momentum(rows,ao,cycle_start,third_price_index,
-                            fourth_price_index,direction,frame_ms):
+                            fourth_price_index,direction,frame_ms,source_oscillators=None):
     if (direction not in {"UP","DOWN"} or frame_ms<=0 or len(rows)!=len(ao)
             or cycle_start<0 or third_price_index<cycle_start
             or fourth_price_index<=third_price_index or fourth_price_index>=len(rows)
@@ -53,10 +53,14 @@ def evaluate_third_momentum(rows,ao,cycle_start,third_price_index,
         "GLOBAL_PEAK_AND_PRICE_LAG_OBSERVED")
 
     def signal(i):
+        if source_oscillators is not None:
+            value=source_oscillators.signal[i]
+            return value if isfinite(value) else None
         return ordered_sum(ao[i-4:i+1])/5 if i>=37 and all(isfinite(x) for x in ao[i-4:i+1]) else None
 
     signal_cross=next((i for i in range(chosen+1,fourth_price_index+1)
-        if signal(i) is not None and sign*ao[i]<sign*signal(i)),None)
+        if (sign*source_oscillators.ac[i]<0 if source_oscillators is not None else
+            signal(i) is not None and sign*ao[i]<sign*signal(i))),None)
     result=third_momentum_unavailable(status)
     result.update(global_peak=sign*maximum,global_peak_indexes=global_peaks,ao_peak_index=chosen,
         price_to_ao_lag_bars=chosen-third_price_index,

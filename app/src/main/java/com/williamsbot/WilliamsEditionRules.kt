@@ -261,11 +261,8 @@ internal fun williamsCourseRhythm(bars:List<WilliamsWaveBar>):Pair<String,String
     val twr=if (fast>maxOf(medium,slow)) "UP" else if (fast<minOf(medium,slow)) "DOWN" else "NEUTRAL"
     // Course Level II p14/PDF45: compare oscillator with its signal SMA(5),
     // independently of whether the latest AO bar grew or declined.
-    val oscillator=fast-slow
-    val signal=if(bars.size>=38) (bars.size-5 until bars.size).map { end ->
-        mids.subList(end-4,end+1).average()-mids.subList(end-33,end+1).average()
-    }.average() else Double.NaN
-    val momentum=if(!signal.isFinite()) "UNKNOWN" else if(oscillator>signal) "UP" else if(oscillator<signal) "DOWN" else "NEUTRAL"
+    val ac=exactWaveOscillators(bars).last().ac
+    val momentum=if(!ac.isFinite()) "UNKNOWN" else if(ac>0) "UP" else if(ac<0) "DOWN" else "NEUTRAL"
     return twr to momentum
 }
 

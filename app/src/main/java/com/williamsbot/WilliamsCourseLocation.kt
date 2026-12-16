@@ -126,8 +126,7 @@ internal fun williamsCourseTrimProof(h:JSONObject,side:String,originAt:Long,prev
         if(rows.size<40 || rows.zipWithNext().any { (x,y) -> y.t-x.t!=3_600_000L } ||
             rows.first().t+33*3_600_000L>a[0].getLong("extreme_at") || rows.last().t<end.getLong("extreme_at"))
             return out.put("reason","COURSE_W3_W1_MOMENTUM_HISTORY_UNVERIFIED")
-        val med=rows.map { (it.h+it.l)/2 }
-        val osc=rows.indices.map { i -> if(i<33) Double.NaN else med.subList(i-4,i+1).sum()/5-med.subList(i-33,i+1).sum()/34 }
+        val osc=exactWaveOscillators(rows).map { it.ao }
         val peaks=listOf(a[0] to a[1],a[2] to a[3]).map { (left,right) -> rows.indices.filter { i ->
             rows[i].t in left.getLong("extreme_at")..right.getLong("extreme_at") && osc[i].isFinite()
         }.maxOfOrNull { sign*osc[it] } ?: Double.NaN }

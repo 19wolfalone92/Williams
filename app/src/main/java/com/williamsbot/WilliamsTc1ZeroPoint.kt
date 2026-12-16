@@ -31,15 +31,8 @@ internal fun williamsTc1ZeroPointObservations(
         input.zipWithNext().any { (a, b) -> b.t - a.t != frameMs }) {
         return empty("CLOSED_CONTIGUOUS_CANDLES_UNVERIFIED")
     }
-    val median = input.map { (it.h + it.l) / 2.0 }
-    val ao = input.indices.map { i ->
-        if (i < 33) Double.NaN else
-            (i - 4..i).sumOf { median[it] } / 5.0 -
-                (i - 33..i).sumOf { median[it] } / 34.0
-    }
-    fun signal(i: Int): Double =
-        if (i < 37 || (i - 4..i).any { !ao[it].isFinite() }) Double.NaN
-        else (i - 4..i).sumOf { ao[it] } / 5.0
+    val oscillators=exactWaveOscillators(input)
+    val ao=oscillators.map { it.ao }
 
     val pivots = confirmedWilliamsEditionFractals(input)
     val output = JSONArray()
@@ -76,10 +69,8 @@ internal fun williamsTc1ZeroPointObservations(
         // guessed reversal is never promoted to a confirmed Zero Point.
         val shift = (maxOf(38, last.center - 2)..minOf(input.lastIndex, last.center + 7))
             .firstOrNull { i ->
-                val a = signal(i - 1); val b = signal(i)
-                a.isFinite() && b.isFinite() &&
-                    directionSign * (ao[i - 1] - a) >= 0.0 &&
-                    directionSign * (ao[i] - b) < 0.0
+                val a=oscillators[i-1].ac;val b=oscillators[i].ac
+                a.isFinite() && b.isFinite() && directionSign*a>=0.0 && directionSign*b<0.0
             }
         val result = JSONObject()
             .put("direction", side)

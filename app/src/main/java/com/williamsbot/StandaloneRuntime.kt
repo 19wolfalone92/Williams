@@ -160,11 +160,7 @@ internal fun shiftAlligatorForDisplay(raw: List<Double?>, displacement: Int): Li
 
 /** Awesome Oscillator: SMA(5, median price) minus SMA(34, median price). */
 internal fun awesomeOscillatorAt(medianPrices: List<Double>, index: Int): Double {
-    if (index < 33 || index >= medianPrices.size) return Double.NaN
-    val fastValues = medianPrices.subList(index - 4, index + 1)
-    val slowValues = medianPrices.subList(index - 33, index + 1)
-    if (fastValues.any { !it.isFinite() } || slowValues.any { !it.isFinite() }) return Double.NaN
-    return (fastValues.average() - slowValues.average()).takeIf { it.isFinite() } ?: Double.NaN
+    return exactMedianAoAt(medianPrices,index)
 }
 
 /** Accelerator Oscillator: AO minus the five-bar simple average of AO. */
@@ -968,7 +964,7 @@ internal fun unfilledPendingIntentsAllowFlatDailyBaseline(
     if (exchangeNowMs <= 0L || maximumReconciliationAgeMs <= 0L) return false
     for (i in 0 until intents.length()) {
         val intent = intents.optJSONObject(i) ?: return false
-        if (!isEntryCampaignReserved(intent)) continue
+        if (!isEntryCampaignReserved(intent,intents)) continue
         if (intent.optString("intent_role", "ENTRY") != "ENTRY" ||
             campaignLifecycleStatus(intent) != "ENTRY_PENDING"
         ) return false
@@ -2907,7 +2903,7 @@ private class NativeEngine(
             val oldIntents=futuresCampaignCoordinator.intentsSnapshot()
             check((0 until oldIntents.length()).none { index ->
                 val row=oldIntents.optJSONObject(index)
-                row==null || isEntryCampaignReserved(row)
+                row==null || isEntryCampaignReserved(row,oldIntents)
             }) { "CREDENTIAL_ROTATION_DURABLE_CAMPAIGN_UNRESOLVED" }
         }
         if (changed && existingIdentity) {
@@ -3019,7 +3015,7 @@ private class NativeEngine(
         val intents=futuresCampaignCoordinator.intentsSnapshot()
         check((0 until intents.length()).none { i ->
             val row=intents.optJSONObject(i)
-            row==null || isEntryCampaignReserved(row)
+            row==null || isEntryCampaignReserved(row,intents)
         }) { "CREDENTIAL_CLEAR_DURABLE_CAMPAIGN_UNRESOLVED" }
 
         fun verifyOldAccountFlat() {
@@ -3684,7 +3680,7 @@ private class NativeEngine(
         val intents = futuresCampaignCoordinator.intentsSnapshot()
         val hasPendingOrder = (0 until intents.length()).any { i ->
             val row = intents.optJSONObject(i) ?: return@any true
-            isEntryCampaignReserved(row) ||
+            isEntryCampaignReserved(row,intents) ||
                 row.optString("exchange_status").uppercase(Locale.US) in setOf(
                     "SUBMISSION_UNKNOWN", "CANCEL_SUBMISSION_UNKNOWN", "EXIT_PENDING",
                     "EXIT_TERMINAL_POSITION_OPEN"
@@ -4459,7 +4455,7 @@ private class NativeEngine(
         val closed=candles
         if(closed.size<40 || mathPoints.size!=closed.size)
             return JSONObject().put("symbol",symbol).put("interval",frame).put("ready",false)
-        val key="chart-indicator-v3|"+symbol+"|"+frame+"|"+closed.first().t+
+        val key="chart-indicator-v4|"+symbol+"|"+frame+"|"+closed.first().t+
             "|"+closed.last().t+"|"+closed.size+"|"+sourceRevision+
             "|"+seedRevision+"|"+seedOpenMs
         val alignedPoints=mathPoints
@@ -4497,9 +4493,9 @@ private class NativeEngine(
         val aoNow = if(incrementalReady) points!![i].ao else ao(candles, i)
         val aoPrev = if(incrementalReady) points!![i-1].ao else ao(candles, i-1)
         val acNow = if(incrementalReady) points!![i].ac else
-            aoNow - (0 until 5).map { ao(candles, i - it) }.average()
+            exactAcAt(candles,i)
         val acPrev = if(incrementalReady) points!![i-1].ac else
-            aoPrev - (0 until 5).map { ao(candles, i - 1 - it) }.average()
+            exactAcAt(candles,i-1)
         val greenZone = aoNow > aoPrev && acNow > acPrev
         val redZone = aoNow < aoPrev && acNow < acPrev
         val range = max(1e-12, candles[i].h - candles[i].l)
@@ -6952,7 +6948,13 @@ private class NativeEngine(
                     proposePendingRiskRemediation(
                         scannerError.orEmpty(),
                         futuresCampaignCoordinator.positionsSnapshot(),
-                        futuresCampaignCoordinator.intentsSnapshot()
+                        futuresCampaignCoordinator.riskRemediationSnapshot(),
+                        reconciliation.optString("continuous_risk_equity_usdt").toBigDecimalOrNull()?.takeIf {
+                            val observed = reconciliation.optLong("continuous_risk_observed_at_ms", 0L)
+                            val now = System.currentTimeMillis()
+                            reconciliation.optBoolean("exchange_snapshot_complete") && observed > 0L &&
+                                now >= observed && now - observed <= 30_000L
+                        }
                     )
                 }.getOrNull()
                 if(candidate!=null) {
@@ -7220,7 +7222,7 @@ private class NativeEngine(
                             val account=parseFuturesAccountSnapshot(futuresCampaignCoordinator.accountSnapshot())
                             val otherRisk=(0 until intents.length()).mapNotNull { intents.optJSONObject(it) }
                                 .filter { it.optString("client_id")!=pending.optString("client_id") &&
-                                    it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it) }
+                                    it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it,intents) }
                                 .sumOf { conservativeRiskReservation(futuresCampaignReservedRisk(it,intents),maxTotalRiskPct) }
                             val initialCap=williamsTc2InitialUnitRisk(campaignInitialRiskPct,campaignRiskLimitPct,maxRiskPerTradePct)
                             val riskPct=min(initialCap,min(maxRiskPerTradePct,maxTotalRiskPct-otherRisk))
@@ -7392,7 +7394,7 @@ private class NativeEngine(
                     ?: error("TC2_REVERSAL_ACCOUNT_UNVERIFIED")
                 check(futuresAccountFundedForEntry(account.availableUsdt,account.equityUsdt)) { "TC2_REVERSAL_FUNDS_UNVERIFIED" }
                 val riskUsed=(0 until ledger.length()).mapNotNull { ledger.optJSONObject(it) }.sumOf {
-                    if(it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it))
+                    if(it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it,ledger))
                         conservativeRiskReservation(futuresCampaignReservedRisk(it,ledger),maxTotalRiskPct) else 0.0
                 }
                 val cap=williamsTc2InitialUnitRisk(campaignInitialRiskPct,campaignRiskLimitPct,maxRiskPerTradePct)
@@ -7845,6 +7847,23 @@ private class NativeEngine(
         }
     }
 
+    /** The Execution Door has already persisted the unresolved-outcome latch.
+     * Publish confirmed reduction separately; never clear that latch or retry. */
+    private fun recordRuntimeReductionPendingSettlement(
+        result:JSONObject,symbol:String,direction:String,clientId:String,quantity:String,
+        positionBefore:String,partial:Boolean
+    ):Boolean {
+        if (!reconcileRequired) return false
+        val detail=runtimeConfirmedReductionPendingSettlement(result,symbol,direction,clientId,quantity,positionBefore,partial)
+            ?: return false
+        lastError="RECONCILE_REQUIRED: "+detail
+        runCatching { auditStore.recordCockpitEvent(
+            "POSITION_MANAGEMENT_SYMBOL",symbol=symbol,direction=direction,
+            state="REDUCTION_CONFIRMED_SETTLEMENT_PENDING",detail=detail
+        ) }.onFailure { lastError="REDUCTION_SUPERVISION_AUDIT_FAILED; "+detail }
+        return true
+    }
+
     private fun manageVerifiedNativePositions(
         positions: JSONArray,
         intents: JSONArray,
@@ -7894,8 +7913,9 @@ private class NativeEngine(
             }
             var editionExit="";var editionStop:Double?=null
             if(profile==williamsNtdProfile) {
-                val aos=candles.indices.map { ao(candles,it) }
-                val acs=candles.indices.map { i -> if(i>=4) nativeAcFromClosedAo(aos.subList(i-4,i+1)) else Double.NaN }
+                val oscillatorPoints=exactCandleOscillators(candles)
+                val aos=oscillatorPoints.map { it.ao }
+                val acs=oscillatorPoints.map { it.ac }
                 val management=williamsNtdManagementPlan(dir,bars,
                     williamsAlligatorLine(candles,8,5).map { it ?: Double.NaN },
                     williamsAlligatorLine(candles,5,3).map { it ?: Double.NaN },aos,acs,rules.tick,openedAt,
@@ -7951,7 +7971,9 @@ private class NativeEngine(
                             val trimmed=withCampaignMutation(symbol,"COURSE_STAGE_REDUCTION",allowPaused=true, allowReconcileRequired=riskOnly) {
                                 futuresCampaignCoordinator.closePosition(symbol,direction,fmtQty(reduction,rules.decimals),cid,"COURSE_STAGE_TRIM",partialReduction=true)
                             }
-                            if(!trimmed.optBoolean("ok",false)) throw IllegalStateException(trimmed.optString("blocker","Course reduction requires reconciliation"))
+                            if(!trimmed.optBoolean("ok",false) && !recordRuntimeReductionPendingSettlement(
+                                    trimmed,symbol,dir,cid,fmtQty(reduction,rules.decimals),row.optString("positionAmt"),partial=true))
+                                throw IllegalStateException(trimmed.optString("blocker","Course reduction requires reconciliation"))
                             continue
                         }
                     }
@@ -8140,7 +8162,9 @@ private class NativeEngine(
                 val result = withCampaignMutation(symbol,"TRIGGERED_WILLIAMS_EXIT",allowPaused=true, allowReconcileRequired=riskOnly) {
                     futuresCampaignCoordinator.closePosition(symbol,direction,closeQty,clientId,exitReason)
                 }
-                if (!result.optBoolean("ok",false)) throw IllegalStateException(result.optString("blocker",result.optString("error")))
+                if (!result.optBoolean("ok",false) && !recordRuntimeReductionPendingSettlement(
+                        result,symbol,dir,clientId,closeQty,row.optString("positionAmt"),partial=false))
+                    throw IllegalStateException(result.optString("blocker",result.optString("error")))
                 continue
             }
             val oldStop = intent.optString("protective_stop").toDoubleOrNull()
@@ -8273,7 +8297,7 @@ private class NativeEngine(
         val parentId=owner.getString("client_id")
         val children=(0 until all.length()).mapNotNull { all.optJSONObject(it) }
             .filter { it.optString("intent_role")=="ADD_ON" && it.optString("entry_client_id")==parentId }
-        if(children.any { exchangeOrderStatus(it) !in ENTRY_ORDER_TERMINAL_STATUSES }) return
+        if(children.any { futuresAddonBlocksNewAddition(it) }) return
         val latest=maxOf(owner.optLong("signal_bar_time_ms"),children.maxOfOrNull { it.optLong("signal_bar_time_ms") } ?: 0L)
         val now=futuresMarketData.exchangeNowMs();val direction=owner.getString("direction")
         fun additionClientId(signal:CampaignSignalN):String {
@@ -8314,7 +8338,7 @@ private class NativeEngine(
                 direction=="SHORT" && (d1.alligatorBullish || h4.alligatorBullish)) return
         }
         val reserved=(0 until all.length()).mapNotNull { all.optJSONObject(it) }.filter {
-            it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it)
+            it.optString("intent_role","ENTRY")=="ENTRY" && isEntryCampaignReserved(it,all)
         }.sumOf { futuresCampaignReservedRisk(it,all) }
         val risk=minOf(campaignAddRiskCapPct,maxRiskPerTradePct,maxTotalRiskPct-reserved,
             campaignRiskLimitPct-futuresCampaignReservedRisk(owner,all))
@@ -8629,9 +8653,7 @@ private class NativeEngine(
         // H4-aligned context ranks before a reversal; signal recency breaks ties.
         val lastH1Index = candidate.candles.lastIndex
         val lastClosedAo = ao(candidate.candles, lastH1Index)
-        val lastClosedAc = nativeAcFromClosedAo(
-            (lastH1Index - 4..lastH1Index).map { ao(candidate.candles, it) }
-        )
+        val lastClosedAc = exactAcAt(candidate.candles,lastH1Index)
         fun nativeRank(type: String): Double = nativeDirectionalHeuristicRank(
             signalType = type,
             waveDirection = candidate.wave.direction,
@@ -8856,7 +8878,7 @@ private class NativeEngine(
         }
 
         val riskUsed = (0 until entries.length()).mapNotNull { entries.optJSONObject(it) }.sumOf { intent ->
-            if (intent.optString("intent_role", "ENTRY") == "ENTRY" && isEntryCampaignReserved(intent)) {
+            if (intent.optString("intent_role", "ENTRY") == "ENTRY" && isEntryCampaignReserved(intent,entries)) {
                 // Missing/corrupt risk is not zero risk. Reserve the full portfolio cap
                 // conservatively so a damaged journal can never authorize excess exposure.
                 conservativeRiskReservation(
@@ -9551,7 +9573,7 @@ private class NativeEngine(
         val existingCampaignIntents = futuresCampaignCoordinator.intentsSnapshot()
         for (index in 0 until existingCampaignIntents.length()) {
             val intent = existingCampaignIntents.optJSONObject(index) ?: continue
-            if (intent.optString("intent_role", "ENTRY") != "ENTRY" || !isEntryCampaignReserved(intent)) continue
+            if (intent.optString("intent_role", "ENTRY") != "ENTRY" || !isEntryCampaignReserved(intent,existingCampaignIntents)) continue
             val reservedSymbol = intent.optString("symbol").uppercase(Locale.US)
             if (reservedSymbol in coreSymbols) openSymbols.add(reservedSymbol)
         }
@@ -10763,8 +10785,9 @@ private class NativeEngine(
         val jaw=williamsAlligatorLine(candles,13,8).map { it ?: Double.NaN }
         val teeth=williamsAlligatorLine(candles,8,5).map { it ?: Double.NaN }
         val lips=williamsAlligatorLine(candles,5,3).map { it ?: Double.NaN }
-        val aos=candles.indices.map { ao(candles,it) }
-        val acs=candles.indices.map { i -> if(i>=4) nativeAcFromClosedAo(aos.subList(i-4,i+1)) else Double.NaN }
+        val oscillatorPoints=exactCandleOscillators(candles)
+        val aos=oscillatorPoints.map { it.ao }
+        val acs=oscillatorPoints.map { it.ac }
         val rhythm=williamsCourseRhythm(bars)
         return listOf("LONG","SHORT").flatMap { side ->
             val direction=if(side=="LONG") "UP" else "DOWN"
@@ -10797,9 +10820,13 @@ private class NativeEngine(
         tick: Double,
         // The SHORT scanner reuses mirrored geometry; reflected floating
         // OHLC are not exchange grid prices and must not be grid-validated.
-        sourceExchangePrices: Boolean = true
+        sourceExchangePrices: Boolean = true,
+        sourceAo: DoubleArray? = null
     ): List<CampaignSignalN> {
         if (candles.size < 45 || tick <= 0.0) return emptyList()
+        // A mirrored price list is not exact source OHLC. Require its source-derived AO.
+        val aos = sourceAo ?: if (sourceExchangePrices) exactAoSeries(candles) else return emptyList()
+        if (aos.size != candles.size) return emptyList()
 
         val jawS = williamsAlligatorLine(candles, 13, 8).map { it ?: Double.NaN }
         val teethS = williamsAlligatorLine(candles, 8, 5).map { it ?: Double.NaN }
@@ -10843,7 +10870,7 @@ private class NativeEngine(
             // without that momentum context this is NOT a countertrend trade.
             // Conservative source-qualified WM1 gate remains mandatory.
             val wm1AoBlocker=williamsFirstWiseManAoBlocker(
-                "LONG",ao(candles,i),ao(candles,i-1))
+                "LONG",aos[i],aos[i-1])
             if (wm1AoBlocker==null &&
                 validWilliamsReversalBar("LONG",waveBars[i],priorLow,
                     listOf(jawS[i],teethS[i],lipsS[i]),angulationProof(i).score)) {
@@ -10867,14 +10894,14 @@ private class NativeEngine(
                         setupContext = JSONObject()
                             .put("angulation",angulationProof(i).toJson())
                             .put("wm1_ao_color",when {
-                                !ao(candles,i).isFinite() || !ao(candles,i-1).isFinite() -> "UNAVAILABLE"
-                                ao(candles,i)<ao(candles,i-1) -> "RED"
-                                ao(candles,i)>ao(candles,i-1) -> "GREEN"
+                                !aos[i].isFinite() || !aos[i-1].isFinite() -> "UNAVAILABLE"
+                                aos[i]<aos[i-1] -> "RED"
+                                aos[i]>aos[i-1] -> "GREEN"
                                 else -> "UNCHANGED"
                             })
                             .put("wm1_ao_opposite_color_observed",
-                                ao(candles,i).isFinite() && ao(candles,i-1).isFinite() &&
-                                ao(candles,i)<ao(candles,i-1))
+                                aos[i].isFinite() && aos[i-1].isFinite() &&
+                                aos[i]<aos[i-1])
                             .put("wm1_ao_qualifies_book_countertrend",true)
                             .put("wm1_ao_color_is_mandatory",true)
                             .put("wm1_ao_rule_reference","TC2_PDF125_AND_131_COUNTERTREND_CONTEXT")
@@ -10894,7 +10921,7 @@ private class NativeEngine(
         // WM2: the trigger belongs to the third AO rising bar, not the first
         // bar found while walking backward. Super AO is independent of WM3/fractals.
         val streak = williamsTc2ConsecutiveAoRise(candles.lastIndex, 34) { i ->
-            ao(candles, i)
+            aos[i]
         }
         if (streak >= 3) {
             val signalIndex = candles.lastIndex - (streak - 3)
@@ -11014,8 +11041,12 @@ private class NativeEngine(
             )
         }
         val sourceBars = candles.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) }
+        // AO(reflected) = -AO(original) mathematically. Never re-round reflected OHLC.
+        val mirroredAo = exactAoSeries(candles).also { values ->
+            for (i in values.indices) values[i] = -values[i]
+        }
         return longCampaignSignals(symbol, reflected, frame, tick,
-            sourceExchangePrices=false).mapNotNull { signal ->
+            sourceExchangePrices=false, sourceAo=mirroredAo).mapNotNull { signal ->
             // Reflection determines the BOOK signal geometry only; the original
             // Binance candle, not a reflected Double, determines monetary ticks.
             val sourceFractal = if (signal.type == "FRACTAL") {
@@ -11344,8 +11375,9 @@ private class NativeEngine(
         val bars=candles.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) }
         check(williamsClosedH1HistoryBlocker(bars,now)==null) { "NTD_EXIT_H1_HISTORY_UNVERIFIED" }
         if(reason in setOf("TEETH_CLOSE_EXIT","LIPS_CLOSE_EXIT","NTD_FIVE_ZONE_PROTECTION_CROSSED")) {
-            val aos=candles.indices.map { ao(candles,it) }
-            val acs=candles.indices.map { i -> if(i>=4) nativeAcFromClosedAo(aos.subList(i-4,i+1)) else Double.NaN }
+            val oscillatorPoints=exactCandleOscillators(candles)
+            val aos=oscillatorPoints.map { it.ao }
+            val acs=oscillatorPoints.map { it.ac }
             val plan=williamsNtdManagementPlan(direction,bars,
                 williamsAlligatorLine(candles,8,5).map { it ?: Double.NaN },
                 williamsAlligatorLine(candles,5,3).map { it ?: Double.NaN },aos,acs,tick,
@@ -12281,7 +12313,7 @@ private class NativeEngine(
             val values = (index - 4..index).map { ao(candidate.candles, it) }
             WilliamsNtdBar(
                 h=candle.h, l=candle.l, jaw=lines.jaw, teeth=lines.teeth,
-                lips=lines.lips, ao=values.last(), ac=nativeAcFromClosedAo(values)
+                lips=lines.lips, ao=values.last(), ac=exactAcAt(candidate.candles,index)
             )
         } else emptyList()
         val ntdTick = runCatching { symbolFilters(candidate.symbol).tick }.getOrDefault(0.0)
@@ -12301,9 +12333,7 @@ private class NativeEngine(
             .put("long",ntdTrace("LONG")).put("short",ntdTrace("SHORT"))
             .put("can_place_orders",false)
         val h1Ao = ao(candidate.candles, lastH1)
-        val h1Ac = if (lastH1 >= 4) nativeAcFromClosedAo(
-            (lastH1 - 4..lastH1).map { ao(candidate.candles, it) }
-        ) else Double.NaN
+        val h1Ac = exactAcAt(candidate.candles,lastH1)
         fun waveRank(type: String) = nativeDirectionalHeuristicRank(
             signalType = type, waveDirection = wave.direction,
             wavePosition = wave.position, exhaustionRisk = wave.exhaustionRisk,
@@ -12440,11 +12470,9 @@ private class NativeEngine(
                         paper.optJSONObject("paper_position")!=null &&
                         ntdTick.isFinite() && ntdTick>0) {
                         val raw=candidate.candles
-                        val aa=raw.indices.map { ao(raw,it) }
-                        val cc=aa.indices.map { k ->
-                            if(k>=4) nativeAcFromClosedAo(aa.subList(k-4,k+1))
-                            else Double.NaN
-                        }
+                        val oscillatorPoints=exactCandleOscillators(raw)
+                        val aa=oscillatorPoints.map { it.ao }
+                        val cc=oscillatorPoints.map { it.ac }
                         williamsNtdObserverBookEvidence(
                             paper,candidate.symbol,
                             raw.map { WilliamsWaveBar(it.t,it.o,it.h,it.l,it.c,it.v) },
@@ -12683,28 +12711,19 @@ private class NativeEngine(
         return output
     }
 
-    private fun ao(
-        candles: List<CandleN>,
-        index: Int
-    ): Double {
-        if (index < 33 || index >= candles.size) return Double.NaN
-        var fastSum = 0.0
-        var slowSum = 0.0
-        for (i in index - 4..index) fastSum += (candles[i].h + candles[i].l) / 2.0
-        for (i in index - 33..index) slowSum += (candles[i].h + candles[i].l) / 2.0
-        return fastSum / 5.0 - slowSum / 34.0
-    }
+    private fun ao(candles: List<CandleN>, index: Int): Double =
+        exactAoAt(candles, index)
 
     private fun aoBearishDivergence(candles: List<CandleN>): Boolean =
         nativeConfirmedAoLegDivergence(
             highs = candles.map { it.h }, lows = candles.map { it.l },
-            ao = candles.indices.map { ao(candles, it) }, bearish = true
+            ao = exactAoSeries(candles).toList(), bearish = true
         )
 
     private fun aoBullishDivergence(candles: List<CandleN>): Boolean =
         nativeConfirmedAoLegDivergence(
             highs = candles.map { it.h }, lows = candles.map { it.l },
-            ao = candles.indices.map { ao(candles, it) }, bearish = false
+            ao = exactAoSeries(candles).toList(), bearish = false
         )
     private fun latestConfirmedUpFractal(
         candles: List<CandleN>,
@@ -13064,10 +13083,11 @@ private class NativeEngine(
             if (entry > 0.0 && qty > 0.0) totalEntryNotional += entry * qty
         }
         val livePnlPct = if (totalEntryNotional > 0.0) livePnl / totalEntryNotional else 0.0
-        val futuresIntents = runCatching { futuresCampaignCoordinator.intentsSnapshot() }.getOrDefault(JSONArray())
-        // DISPLAY ONLY: avoid O(N²) whole-ledger scan on every 5s UI poll.
-        // Never use this projection as an order-admission/risk authority.
-        val futuresReservedRiskPct = futuresCockpitTotalReservedRisk(futuresIntents)
+        val riskIntents = runCatching { futuresCampaignCoordinator.intentsSnapshot() }.getOrNull()
+        val futuresIntents = riskIntents ?: JSONArray()
+        // The dashboard must distinguish an unreadable journal from an empty one.
+        val reserveProjection = futuresCockpitRiskProjection(riskIntents)
+        val futuresReservedRiskPct = reserveProjection.pct
         val utcDayStart = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
             timeInMillis = if (fast) futuresMarketData.cachedExchangeNowMs() else runCatching { futuresMarketData.exchangeNowMs() }.getOrElse { System.currentTimeMillis() }
             set(java.util.Calendar.HOUR_OF_DAY, 0)
@@ -13205,6 +13225,8 @@ private class NativeEngine(
             .put("open_positions", futuresPositions.length())
             .put("max_open_positions", maxOpenPositions)
             .put("reserved_risk_pct", futuresReservedRiskPct)
+            .put("reserved_risk_status",reserveProjection.status)
+            .put("reserved_risk_blocker",reserveProjection.reason ?: JSONObject.NULL)
             .put("max_total_risk_pct", maxTotalRiskPct)
             .put("max_risk_per_trade_pct", maxRiskPerTradePct)
             .put("reconcile_required", reconcileRequired)
@@ -13454,7 +13476,7 @@ private class NativeEngine(
 
         val output = JSONArray()
         val prices = sourceCandles.map { it.c }
-        val medianBars=sourceCandles.map { ClosedMedianBar(it.t,(it.h+it.l)/2.0) }
+        val medianBars=sourceCandles.map { ClosedMedianBar(it.t,(it.h+it.l)/2.0,it.h,it.l) }
         val math=if(historical) IncrementalWilliamsMath() else liveChartMath
         // A new tail candle is append-only; a correction or historical insert
         // increments seedRevision and forces a fresh, consistent indicator seed.
@@ -14057,7 +14079,7 @@ private class NativeEngine(
                         .put("teeth", williamsAlligatorLine(candles, 8, 5).last()?.takeIf { it.isFinite() } ?: JSONObject.NULL)
                         .put("lips", williamsAlligatorLine(candles, 5, 3).last()?.takeIf { it.isFinite() } ?: JSONObject.NULL)
                         .put("ao", ao(candles, index).takeIf { it.isFinite() } ?: JSONObject.NULL)
-                        .put("ac", (ao(candles, index) - (0..4).map { ao(candles, index - it) }.average()).takeIf { it.isFinite() } ?: JSONObject.NULL)
+                        .put("ac", exactAcAt(candles,index).takeIf { it.isFinite() } ?: JSONObject.NULL)
                         .put("fractal_up_index", latestConfirmedUpFractal(candles, index) ?: JSONObject.NULL)
                         .put("fractal_down_index", candles.indices.lastOrNull { isDownFractal(candles, it) } ?: JSONObject.NULL)
                 }

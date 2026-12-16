@@ -59,10 +59,24 @@ class FuturesReservedRiskDisplayProjectionTest {
             futuresCockpitTotalReservedRisk(rows)
         }
     }
-    @Test fun historicEmptyJournalAndMalformedUnrelatedRowHaveNoReservedRisk() {
-        assertEquals(0.0,futuresCockpitTotalReservedRisk(JSONArray()),0.0)
-        val rows=JSONArray().put(entry("done",0.001,"CLOSED_OR_STOPPED"))
-            .put("old malformed row")
-        assertEquals(0.0,futuresCockpitTotalReservedRisk(rows),0.0)
+    @Test fun confirmedEmptyTypedDisplayHasNoReservedRisk() {
+        val p=futuresCockpitRiskProjection(JSONArray())
+        assertEquals("KNOWN",p.status);assertEquals(0.0,p.pct,0.0);assertNull(p.reason)
+    }
+    @Test fun legacyTerminalWithoutReceiptRetainsKnownAmountAndIsUnknown() {
+        val p=futuresCockpitRiskProjection(JSONArray().put(entry("done",0.001,"CLOSED_OR_STOPPED")))
+        assertEquals("UNKNOWN",p.status);assertEquals(0.001,p.pct,1e-12)
+        assertEquals("SETTLEMENT_LEGACY_RECEIPT_MISSING",p.reason)
+    }
+    @Test fun malformedStandaloneRowIsNotAnEmptyJournal() {
+        val p=futuresCockpitRiskProjection(JSONArray().put("old malformed row"))
+        assertEquals("UNKNOWN",p.status);assertEquals(0.006,p.pct,1e-12)
+        assertEquals("RISK_JOURNAL_MALFORMED_ROW",p.reason)
+    }
+    @Test fun malformedRowAndLegacyTerminalKeepSeparateCauses() {
+        val rows=JSONArray().put(entry("done",0.001,"CLOSED_OR_STOPPED")).put("old malformed row")
+        val p=futuresCockpitRiskProjection(rows)
+        assertEquals("UNKNOWN",p.status);assertEquals(0.007,p.pct,1e-12)
+        assertEquals(setOf("SETTLEMENT_LEGACY_RECEIPT_MISSING","RISK_JOURNAL_MALFORMED_ROW"),p.reason!!.split(';').toSet())
     }
 }

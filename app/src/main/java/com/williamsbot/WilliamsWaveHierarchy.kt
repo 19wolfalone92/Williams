@@ -7,20 +7,10 @@ import kotlin.math.abs
 /** TC1 ch.7, NTD ch.9, TC2 ch.9-12. Labels are competing causal hypotheses.
  * Timestamp/price containment is observable; an infallible Elliott count is not.
  * This module cannot submit, cancel or reverse an exchange order. */
-internal val williamsWaveFrames = linkedMapOf(
-    "1m" to 60_000L,"3m" to 180_000L,"5m" to 300_000L,
-    "15m" to 900_000L, "30m" to 1_800_000L, "1h" to 3_600_000L,
-    "2h" to 7_200_000L, "4h" to 14_400_000L, "6h" to 21_600_000L,
-    "8h" to 28_800_000L, "12h" to 43_200_000L, "1d" to 86_400_000L,
-    "1w" to 604_800_000L
-)
 // Four nested scales required for the user's wave acceptance: D1 > H4 > H1 > M15.
 // H6 is independently sampled as an ADDITIONAL context, not inserted as a
 // mandatory parent of H4: 6 hours is not an integer multiple of 4 hours.
 internal val williamsRequiredWaveFrames = listOf("1d", "4h", "1h", "15m")
-internal data class WilliamsWaveBar(
-    val t: Long, val o: Double, val h: Double, val l: Double, val c: Double, val v: Double = 0.0
-)
 internal data class WilliamsWaveAnchor(
     val kind: String, val price: Double, val index: Int, val extremeAt: Long, val knownAt: Long
 ) {
@@ -107,31 +97,6 @@ internal data class WilliamsWaveHierarchy(
         }))
 }
 
-internal fun closedWilliamsWaveBars(bars: List<WilliamsWaveBar>, frame: String, asOf: Long): List<WilliamsWaveBar> {
-    val duration = requireNotNull(williamsWaveFrames[frame]) { "UNSUPPORTED_FRAME" }
-    // Binance USD-M kline open times follow UTC interval grids. A shifted yet
-    // contiguous series (e.g. 1h bars starting at 00:15) must not be treated
-    // as native exchange history in H1/H4/D1 decisions or causal replay.
-    // Binance 1w starts Monday 00:00 UTC; Unix epoch is Thursday, so its
-    // calendar origin is Jan 5, 1970 rather than time zero.
-    val utcOriginMs = if (frame == "1w") 4L * 86_400_000L else 0L
-    val closed = bars.filter { it.t <= asOf - duration }
-    require(closed.size >= 40) { "INSUFFICIENT_CLOSED_HISTORY" }
-    for ((i, b) in closed.withIndex()) {
-        require(b.t >= 0 && listOf(b.o, b.h, b.l, b.c, b.v).all { it.isFinite() } &&
-            minOf(b.o, b.l, b.c) > 0 && b.h >= maxOf(b.o, b.c, b.l) &&
-            b.l <= minOf(b.o, b.c) && b.v >= 0) { "INVALID_OHLCV" }
-        require((b.t - utcOriginMs) % duration == 0L) { "OFF_UTC_INTERVAL_GRID" }
-        require(i == 0 || b.t - closed[i-1].t == duration) { "GAPPED_OR_UNORDERED_HISTORY" }
-    }
-    // Never accept a missing entire closed bar as a valid wave observation.
-    // Example: at 12:15 H4 needs 08:00-12:00 H4 fully closed;
-    // the older 04:00-08:00 alone does NOT prove current H4 structure.
-    require(asOf >= closed.last().t + duration &&
-        asOf - (closed.last().t + duration) < duration) { "STALE_CLOSED_HISTORY" }
-    return closed
-}
-
 internal fun confirmedWilliamsWaveAnchors(bars: List<WilliamsWaveBar>, duration: Long): List<WilliamsWaveAnchor> {
     val raw = mutableListOf<WilliamsWaveAnchor>()
     for (i in 2 until bars.size - 2) {
@@ -172,9 +137,7 @@ internal fun confirmedWilliamsWaveAnchors(bars: List<WilliamsWaveBar>, duration:
 }
 
 private fun waveAo(bars: List<WilliamsWaveBar>): List<Double> {
-    val mid = bars.map { (it.h + it.l) / 2 }
-    return bars.indices.map { i -> if (i < 33) Double.NaN
-        else (i-4..i).sumOf { mid[it] } / 5 - (i-33..i).sumOf { mid[it] } / 34 }
+    return exactWaveOscillators(bars).map { it.ao }
 }
 
 /**
@@ -218,7 +181,8 @@ private fun enrichWaveRhythm(h: WilliamsWaveScenario, frames: Map<String, List<W
     h.scaleFrame = frame
     h.scaleBars = indexes.size
     val bars = frames.getValue(frame)
-    val osc = waveAo(bars)
+    val oscillatorPoints=exactWaveOscillators(bars)
+    val osc=oscillatorPoints.map { it.ao }
     val sign = if (h.direction == "UP") 1 else -1
     val p = h.anchors
     // Resolve real intrabar price times; never use a senior candle's open as
@@ -242,7 +206,7 @@ private fun enrichWaveRhythm(h: WilliamsWaveScenario, frames: Map<String, List<W
     val fourthIndex=if(p.size>=5) uniquePriceIndex(p[4]) else indexes.last()
     h.thirdMomentum=if(thirdIndex!=null && fourthIndex!=null)
         evaluateWilliamsThirdMomentum(bars,osc,indexes.first(),thirdIndex,fourthIndex,h.direction,
-            williamsWaveFrames.getValue(frame)).toJson()
+            williamsWaveFrames.getValue(frame),oscillatorPoints).toJson()
     else williamsThirdMomentumUnavailable("SCALE_PRICE_EXTREME_MISSING_OR_AMBIGUOUS").toJson()
     // Do not promote a smaller/greater 100-140 window into a W4 certificate.
     // Wrong degree is decisive even when source extreme timing is ambiguous.
@@ -323,7 +287,8 @@ internal fun williamsHypothesesFromAnchors(
     frame: String, bars: List<WilliamsWaveBar>, anchors: List<WilliamsWaveAnchor>
 ): List<WilliamsWaveScenario> {
     val out = mutableListOf<WilliamsWaveScenario>()
-    val osc = waveAo(bars)
+    val oscillatorPoints=exactWaveOscillators(bars)
+    val osc=oscillatorPoints.map { it.ao }
     val duration = williamsWaveFrames.getValue(frame)
     for (n in 2..minOf(9, anchors.size)) {
         val p = anchors.takeLast(n)
@@ -382,7 +347,7 @@ internal fun williamsHypothesesFromAnchors(
         }
         if (n >= 8 && price[7] >= price[5]) h.alternatives += "IRREGULAR_CORRECTION"
         val lastAo = osc.takeLast(5).filter { it.isFinite() }
-        h.momentumShift = lastAo.size == 5 && sign * lastAo.last() < sign * lastAo.average() &&
+        h.momentumShift = lastAo.size == 5 && sign * oscillatorPoints.last().ac < 0.0 &&
             sign * lastAo.last() < sign * lastAo[lastAo.lastIndex-1]
         // TC1 PDF53,82-83 and Course Level III p2 (PDF77) require
         // an extreme squat INSIDE an observed fifth wave, not any squat

@@ -324,7 +324,9 @@ data class Status(
     val futuresIntents: List<JSONObject> = emptyList(),
     val operatorSupervisions: List<JSONObject> = emptyList(),
     val cockpitReadiness: JSONObject = JSONObject(),
-    val exitReconciliationIntents: List<JSONObject> = emptyList()
+    val exitReconciliationIntents: List<JSONObject> = emptyList(),
+    val reservedRiskStatus:String = "UNKNOWN",
+    val reservedRiskBlocker:String? = null
 )
 
 data class Candle(
@@ -1540,7 +1542,7 @@ private fun PortfolioCard(
                 )
                 MiniMetric(
                     "Риск",
-                    fmt(status.reservedRiskPct * 100.0, 2) + "%"
+                    if(status.reservedRiskStatus=="UNKNOWN") "Не подтверждён" else fmt(status.reservedRiskPct * 100.0, 2) + "%"
                 )
             }
 
@@ -2002,7 +2004,7 @@ private fun RiskCard(status: Status) {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MiniMetric(
                     "Риск",
-                    fmt(status.reservedRiskPct * 100, 2) +
+                    if(status.reservedRiskStatus=="UNKNOWN") "Не подтверждён" else fmt(status.reservedRiskPct * 100, 2) +
                         "/" +
                         fmt(status.maxTotalRiskPct * 100, 0) +
                         "%"
@@ -2015,6 +2017,11 @@ private fun RiskCard(status: Status) {
                 MiniMetric("Сегодня", status.tradesToday.toString())
                 MiniMetric("Убытков подряд", status.consecutiveLosses.toString())
             }
+            if(status.reservedRiskStatus=="UNKNOWN") Text(
+                "Резерв сохранён: " + fmt(status.reservedRiskPct*100,2) + "%. " + (status.reservedRiskBlocker ?: "Доказательство недоступно"),
+                style = MaterialTheme.typography.labelSmall,
+                color = AppColors.textMuted
+            )
             Text(
                 russianStatus(status.tradingMode) + " • торговый результат за сутки UTC " + fmt(status.dailyPnlUsdt, 2) + " USDT",
                 style = MaterialTheme.typography.labelSmall,
@@ -4313,7 +4320,9 @@ internal fun parseStatus(json: JSONObject): Status {
                 .filter(::isTerminalFuturesExitIntent)
         },
         operatorSupervisions = CockpitDiagnostics.rows(json.optJSONObject("futures_runtime")?.optJSONArray("operator_supervised_positions")),
-        cockpitReadiness = json.optJSONObject("cockpit_readiness") ?: JSONObject()
+        cockpitReadiness = json.optJSONObject("cockpit_readiness") ?: JSONObject(),
+        reservedRiskStatus = json.optString("reserved_risk_status","UNKNOWN"),
+        reservedRiskBlocker = (json.opt("reserved_risk_blocker") as? String)?.takeIf { it.isNotBlank() }
     )
 }
 

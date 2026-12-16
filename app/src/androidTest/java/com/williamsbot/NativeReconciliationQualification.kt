@@ -357,6 +357,15 @@ internal class NativeReconciliationQualification(
                 .put("quantity",peer.quantity.toString()).put("wallet",wallet.toPlainString()))
             reportFile.writeText(report("IN_PROGRESS").toString())
         }
+        // The modeled one-way position endpoint knows the exact quantity.
+        // Supply explicit signed-shaped zero only when its own ledger is flat;
+        // an empty response is not a settlement proof.
+        peer.positionSnapshotTransform = { rows ->
+            if (peer.quantity == 0.0 && rows.length() == 0)
+                JSONArray().put(JSONObject().put("symbol",peer.symbol)
+                    .put("positionSide","BOTH").put("positionAmt","0"))
+            else rows
+        }
         // Keep account cash and PnL consistent with the independently modeled fills.
         peer.accountTransform = { account ->
             val upnl = (peer.mark.toString().toBigDecimal() - peer.entry.toString().toBigDecimal()) *
@@ -410,7 +419,10 @@ internal class NativeReconciliationQualification(
             check(if (d.name == "LONG") trigger > peer.mark.toString().toBigDecimal() else trigger < peer.mark.toString().toBigDecimal())
             peer.mark = trigger.toDouble()
             peer.fill(childClientId="R62_CHILD_" + d.name)
-            recordFill(peer.orders.getValue("42"),true)
+            // The triggered STOP_MARKET executes as a standard MARKET order.
+            // Complete the test-only execution record before any signed GET.
+            val child = peer.orders.getValue("42").put("type","MARKET")
+            recordFill(child,true)
         }
         val protected = recover.invoke(engine) as JSONObject
         snapshot("native_protection_after_fill",protected)
@@ -450,7 +462,15 @@ internal class NativeReconciliationQualification(
             equal(t.getDouble("net_pnl_usdt"),realized-fees))
         check(realized.compareTo(java.math.BigDecimal("2")) == 0)
         check(wallet.compareTo(walletStart + realized-fees) == 0)
-        check(intents().filter { it.optString("intent_role","ENTRY") == "ENTRY" }.none { isEntryCampaignReserved(it) })
+        val paired = coordinator.intentsSnapshot()
+        check(paired is FuturesReservationJournal)
+        val pairedOwner = (0 until paired.length()).map { paired.getJSONObject(it) }
+            .single { it.optString("intent_role","ENTRY") == "ENTRY" }
+        check(settlementRiskDecision(pairedOwner,paired).state==SettlementRiskState.RELEASED) {
+            settlementRiskDecision(pairedOwner,paired).toString()
+        }
+        check(!isEntryCampaignReserved(pairedOwner,paired))
+        check(isEntryCampaignReserved(pairedOwner)) { "Unpaired receipt must remain fail-closed" }
         check(intents().single { it.optString("intent_role","ENTRY") == "ENTRY" }.optString("trade_journal_status") == "RECORDED")
         val rev = store.readVersionedState(entryKey)
         financial.invoke(engine)

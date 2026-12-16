@@ -149,6 +149,51 @@ def _signal_role(signal) -> str:
     return str(getattr(getattr(signal, "role", None), "value", getattr(signal, "role", "")))
 
 
+def proven_reanchor_pivot(signal):
+    """Use the actual structural centre, never confirmation minus two bars."""
+    at = signal.signal_bar_time_ms
+    if type(at) is not int or at <= 0:
+        return None
+    if _signal_type(signal) != SignalType.FRACTAL.value:
+        return at
+    center = (getattr(signal, "setup_context", {}) or {}).get("fractal_center_time_ms")
+    if type(center) is not int or center <= 0 or at-center < 2*H1_MS or (at-center) % H1_MS:
+        return None
+    return center
+
+
+def reanchor_candidate_key(old, new, known_at, now, tick):
+    """Read-only eligibility and ranking, aligned to confirmedBetterFractal.
+
+    This is not a cancellation or admission. Exchange/portfolio state gates
+    still apply after selecting an eligible source. Unknown proof is not a
+    reason to discard the existing pending order.
+    """
+    old_pivot, new_pivot = proven_reanchor_pivot(old), proven_reanchor_pivot(new)
+    if old_pivot is None or new_pivot is None:
+        return None
+    if (_signal_type(old) not in {SignalType.REVERSAL.value, SignalType.SUPER_AO.value, SignalType.FRACTAL.value}
+            or _signal_type(new) != SignalType.FRACTAL.value
+            or old.symbol != new.symbol or old.side != new.side or old.side not in {"BUY", "SELL"}
+            or old.strategy_profile != TC2 or new.strategy_profile != TC2
+            or _signal_role(new) != SignalRole.ENTRY.value
+            or new.execution_semantics != "STOP_ENTRY"
+            or not new.signal_id or old.signal_id == new.signal_id
+            or new.signal_bar_time_ms <= old.signal_bar_time_ms or new_pivot <= old_pivot
+            or type(known_at) is not int or type(now) is not int
+            or not new.signal_bar_time_ms + H1_MS <= known_at <= now):
+        return None
+    old_price, price, stop = old.trigger_price, new.trigger_price, new.protective_reference
+    if not all(math.isfinite(x) and x > 0 for x in (old_price, price, stop, tick)):
+        return None
+    if old.side == "BUY":
+        if not (price < old_price-tick/2 and stop < price):
+            return None
+    elif not (price > old_price+tick/2 and stop > price):
+        return None
+    return new_pivot, new.signal_bar_time_ms
+
+
 def _signal_record(symbol: str, signal, known_at_ms: int, context: dict) -> dict:
     signal_type = _signal_type(signal)
     signal_time = int(signal.signal_bar_time_ms)
@@ -214,6 +259,8 @@ class PortfolioSimulator:
         collect: bool = True,
         intrabar_policy: str = "ENTRY_FIRST",
         opposite_policy: str = "U",
+        funding_boundary_policy: str = "BEFORE_OPEN_ACTIONS",
+        stop_reviewer=None,
     ):
         if opposite_policy not in ("U", "T"):
             raise ValueError("unknown research opposite policy")
@@ -229,12 +276,44 @@ class PortfolioSimulator:
         self.timeline = timeline
         self.signals_by_index = signals_by_index
         self.funding_by_index = funding_by_index
+        if funding_boundary_policy not in ("BEFORE_OPEN_ACTIONS", "AFTER_OPEN_ACTIONS", "BEFORE_PREVIOUS_BAR_END"):
+            raise ValueError("unknown funding boundary policy")
+        self.funding_boundary_policy = funding_boundary_policy
+        # All events are validated before any replay mutation. A repeated delivery
+        # is harmless only if its source rate is identical; conflict fails closed.
+        self._funding_schedule = defaultdict(list)
+        seen_funding = {}
+        for symbol in self.symbols:
+            for index, rows in funding_by_index[symbol].items():
+                if not 0 <= index < len(timeline):
+                    raise ValueError("funding bucket index outside timeline")
+                opening = int(timeline[index])
+                for row in rows:
+                    t = row["time_ms"]
+                    if isinstance(t, bool) or int(t) != t or not opening <= int(t) < opening + M5_MS:
+                        raise ValueError("funding timestamp outside exact M5 bucket")
+                    rate = float(row["rate"])
+                    if not math.isfinite(rate):
+                        raise ValueError("invalid funding rate")
+                    key = (symbol, int(t))
+                    if key in seen_funding:
+                        if seen_funding[key] != rate:
+                            raise ValueError("conflicting duplicate funding event")
+                        continue
+                    seen_funding[key] = rate
+                    self._funding_schedule[index].append((int(t), symbol, rate))
+        for events in self._funding_schedule.values():
+            events.sort()
+        self._funding_consumed = set()
+        self._run_started = False
         self.specs = specs
         self.initial_capital = float(initial_capital)
         self.balance = float(initial_capital)
         self.fee_rate = float(fee_rate)
         self.slippage_rate = float(slippage_rate)
         self.trail_bars = int(trail_bars)
+        # Explicit offline research injection; default historical contract unchanged.
+        self.stop_reviewer = stop_reviewer
         self.collect = bool(collect)
         if intrabar_policy not in ("ENTRY_FIRST", "INVALIDATION_FIRST"):
             raise ValueError("unknown intrabar policy")
@@ -331,7 +410,8 @@ class PortfolioSimulator:
             equity += _sign(campaign["side"]) * campaign["qty"] * (mark - campaign["avg_entry"])
         return equity
 
-    def _margin_used(self, index: int, price_field: str = "mark_open") -> float:
+    def _margin_used(self, index: int, price_field: str = "mark_open", *,
+                     replacing_pending: dict | None = None) -> float:
         used = 0.0
         for symbol, campaign in self.active.items():
             leverage = float(self.specs[symbol]["leverage"])
@@ -339,7 +419,7 @@ class PortfolioSimulator:
                 mark = float(self.data[symbol]["mark"][price_field][index])
                 used += campaign["qty"] * mark / leverage
             pending = campaign.get("pending")
-            if pending:
+            if pending and pending is not replacing_pending:
                 used += pending["qty"] * pending["trigger"] / leverage
         return used
 
@@ -351,44 +431,44 @@ class PortfolioSimulator:
                     else campaign["stop"] - campaign["avg_entry"])
         return campaign["qty"] * max(0.0, distance) + campaign["qty"] * campaign["avg_entry"] * RISK_COST_ALLOWANCE
 
-    def _reserved_risk(self) -> float:
-        total = 0.0
-        for campaign in self.active.values():
-            if campaign["status"] == "OPEN":
-                total += self._open_risk(campaign)
-            pending = campaign.get("pending")
-            if pending:
-                total += float(pending["risk_quote"])
-        return total
+    @staticmethod
+    def _commitment_components(campaign: dict, *, replacing_pending: dict | None = None) -> list[Decimal]:
+        """Original per-tranche obligations, separate from current STOP risk.
 
-    def _quote_risk_money(self) -> Decimal:
-        """Use the already-stored quantities/prices, not rebased percentages.
-
-        This is the serial research account, not an exchange atomicity claim.
-        Decimal conversion preserves the values represented by the existing
-        binary64 state; it cannot recover precision already lost upstream.
+        This candidate covers the simulator's full-fill/confirmed-cancel model.
+        Never infer an unlogged filled commitment from a current STOP.
         """
-        def nonnegative(value):
-            v = Decimal(str(value))
-            if not v.is_finite() or v < 0:
-                raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
-            return v
+        status = campaign["status"]
+        stored = campaign["filled_risk_commitments"]
+        if not isinstance(stored, list):
+            raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+        if status == "OPEN" and (not stored or len(stored) != 1 + campaign["additions"]):
+            raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+        if status == "PENDING_INITIAL" and stored:
+            raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+        if status not in ("OPEN", "PENDING_INITIAL"):
+            raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+        amounts = [Decimal(str(x)) for x in stored]
+        pending = campaign.get("pending")
+        if pending:
+            amounts.append(Decimal(str(pending["risk_quote"])))
+        if not amounts or any(not x.is_finite() or x <= 0 for x in amounts):
+            raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
+        # Validate even the removed component before projecting a model-only swap.
+        return amounts[:-1] if pending is not None and pending is replacing_pending else amounts
+
+    def _reserved_risk(self) -> float:
+        return float(self._quote_risk_money())
+
+    def _quote_risk_money(self, *, replacing_pending: dict | None = None) -> Decimal:
         with localcontext() as ctx:
             ctx.prec = 80
-            total = Decimal(0)
-            for campaign in self.active.values():
-                if campaign["status"] == "OPEN":
-                    q = nonnegative(campaign["qty"])
-                    entry = nonnegative(campaign["avg_entry"])
-                    stop = nonnegative(campaign["stop"])
-                    if q <= 0 or entry <= 0 or stop <= 0:
-                        raise ValueError("UNVERIFIED_PORTFOLIO_RISK_COMPONENT")
-                    distance = Decimal(_sign(campaign["side"])) * (entry - stop)
-                    total += q * (max(Decimal(0), distance) + entry * Decimal(str(RISK_COST_ALLOWANCE)))
-                pending = campaign.get("pending")
-                if pending:
-                    total += nonnegative(pending["risk_quote"])
-            return total
+            return sum((x for campaign in self.active.values()
+                        for x in self._commitment_components(campaign, replacing_pending=replacing_pending)), Decimal(0))
+
+    def _current_stop_risk_money(self) -> float:
+        # Diagnostic only. Do not silently substitute this for commitments.
+        return sum(self._open_risk(c) for c in self.active.values())
 
     def _quote_risk_snapshot(self, equity: float) -> tuple[Decimal, Decimal, Decimal]:
         with localcontext() as ctx:
@@ -399,16 +479,25 @@ class PortfolioSimulator:
             r = self._quote_risk_money()
             return e, r, r - e * Decimal(str(MAX_TOTAL_RISK_PCT))
 
-    def _quote_risk_admission_blocker(self, equity: float, requested: float) -> str:
+    def _quote_risk_admission_blocker(self, equity: float, requested: float, *,
+                                      replacing_pending: dict | None = None) -> str:
         """Check at the commitment boundary without a percentage tolerance."""
         try:
-            _, _, excess = self._quote_risk_snapshot(equity)
+            e = Decimal(str(equity))
+            if not e.is_finite() or e <= 0:
+                return "PORTFOLIO_RISK_INPUT_UNVERIFIED"
             amount = Decimal(str(requested))
             if not amount.is_finite() or amount <= 0:
                 return "PORTFOLIO_RISK_INPUT_UNVERIFIED"
             with localcontext() as ctx:
                 ctx.prec = 80
-                return "PORTFOLIO_RISK_CAP_0_60PCT" if excess + amount > 0 else ""
+                e = Decimal(str(equity))
+                components = [x for c in self.active.values() for x in
+                              self._commitment_components(c, replacing_pending=replacing_pending)]
+                if any(x > e * Decimal(str(PER_ENTRY_RISK_CAP_PCT)) for x in components + [amount]):
+                    return "PORTFOLIO_RISK_EXISTING_ENTRY_CAP_0_25PCT"
+                excess = sum(components, Decimal(0)) + amount - e * Decimal(str(MAX_TOTAL_RISK_PCT))
+                return "PORTFOLIO_RISK_CAP_0_60PCT" if excess > 0 else ""
         except (ValueError, ArithmeticError, TypeError, KeyError):
             return "PORTFOLIO_RISK_INPUT_UNVERIFIED"
 
@@ -436,10 +525,12 @@ class PortfolioSimulator:
                          equity_before=str(e0), equity_after=str(e1),
                          reserved_before=str(r0), reserved_after=str(r1),
                          excess_before=str(b0), excess_after=str(b1),
+                         current_stop_risk_diagnostic=self._current_stop_risk_money(),
+                         filled_campaign_commitment=str(sum(self._commitment_components(campaign), Decimal(0))),
                          crossed=b0 <= 0 < b1)
 
     def _size_from_risk(self, symbol: str, trigger: float, stop: float, risk_pct: float,
-                        index: int) -> tuple[Decimal, float, float] | None:
+                        index: int, *, replacing_pending: dict | None = None) -> tuple[Decimal, float, float] | None:
         equity = self._equity(index, "mark_open")
         if equity <= 0 or not all(math.isfinite(x) for x in (equity, trigger, stop, risk_pct)):
             return None
@@ -450,7 +541,7 @@ class PortfolioSimulator:
         if effective <= 0:
             return None
         risk_quote = equity * risk_pct
-        margin_used = self._margin_used(index)
+        margin_used = self._margin_used(index, replacing_pending=replacing_pending)
         available_margin = max(0.0, equity * MAX_MARGIN_FRACTION - margin_used)
         leverage = float(self.specs[symbol]["leverage"])
         max_notional = min(equity * PER_ORDER_MARGIN_FRACTION,
@@ -501,23 +592,40 @@ class PortfolioSimulator:
             self.daily_entry_blocked = True
             self.daily_block_reason = "EMERGENCY_BREAKER_REMAINS_LATCHED"
 
-    def _apply_funding(self, index: int, timestamp_ms: int):
-        for symbol in self.symbols:
-            rows = self.funding_by_index[symbol].get(index, ())
-            campaign = self.active.get(symbol)
-            if not rows or campaign is None or campaign["status"] != "OPEN":
+    def _apply_funding(self, index: int, timestamp_ms: int, *, boundary: bool):
+        """Apply exact archive timestamps to the modeled event clock.
+
+        Opening actions occur at the opening timestamp; OHLC fills/exits are
+        modeled at bar end. Real intrabar order and settlement are unknown.
+        Mark open is a causal proxy, NOT an exact settlement mark. Boundary
+        policy explicitly orders equal-time previous bar-end and opening actions.
+        No exchange time is invented.
+        """
+        for t, symbol, rate in self._funding_schedule.get(index, ()):
+            if (t == timestamp_ms) != boundary:
                 continue
+            key = (symbol, t)
+            if key in self._funding_consumed:
+                continue
+            self._funding_consumed.add(key)
+            campaign = self.active.get(symbol)
+            if campaign is None or campaign["status"] != "OPEN":
+                continue
+            if int(campaign["entry_time_ms"]) > t:
+                raise ValueError("future modeled entry at funding event")
             mark = float(self.data[symbol]["mark"]["mark_open"][index])
-            for row in rows:
-                rate = float(row["rate"])
-                payment = -_sign(campaign["side"]) * campaign["qty"] * mark * rate
-                self.balance += payment
-                campaign["funding"] += payment
-                self.total_funding += payment
-                self._emit(timestamp_ms, "FUNDING", symbol=symbol, campaign_id=campaign["campaign_id"],
-                           source_event_time_ms=int(row.get("time_ms", timestamp_ms)),
-                           alignment_offset_ms=timestamp_ms - int(row.get("time_ms", timestamp_ms)),
-                           rate=rate, mark_price=mark, quantity=campaign["qty"], payment=payment)
+            if not math.isfinite(mark) or mark <= 0:
+                raise ValueError("invalid funding mark proxy")
+            payment = -_sign(campaign["side"]) * campaign["qty"] * mark * rate
+            self.balance += payment
+            campaign["funding"] += payment
+            self.total_funding += payment
+            self._emit(t, "FUNDING", symbol=symbol, campaign_id=campaign["campaign_id"],
+                       source_event_time_ms=t, alignment_offset_ms=0,
+                       modeled_processing_time_ms=t, source_mark_time_ms=timestamp_ms,
+                       mark_basis="M5_OPEN_PROXY", boundary_policy=self.funding_boundary_policy,
+                       execution_order_scope="MODELED_M5_NOT_EXCHANGE_SETTLEMENT",
+                       rate=rate, mark_price=mark, quantity=campaign["qty"], payment=payment)
 
     def _campaign_context(self, symbol: str, signal, known_at_ms: int, context: dict) -> dict:
         return _signal_record(symbol, signal, known_at_ms, context)
@@ -620,6 +728,7 @@ class PortfolioSimulator:
             "avg_entry": 0.0,
             "unit_qty": 0.0,
             "completed_quantities": [],
+            "filled_risk_commitments": [],
             "additions": 0,
             "initial_stop": stop,
             "stop": stop,
@@ -651,15 +760,12 @@ class PortfolioSimulator:
         old = campaign["pending"]["signal"]
         new = item["signal"]
         tick = float(self.specs[campaign["symbol"]]["tick"])
-        old_time = int(old.signal_bar_time_ms)
-        old_pivot = old_time - 2 * H1_MS if _signal_type(old) == SignalType.FRACTAL.value else old_time
-        new_time = int(new.signal_bar_time_ms)
-        new_pivot = new_time - 2 * H1_MS
-        closer = (new.trigger_price < old.trigger_price - tick / 2 if old.side == "BUY"
-                  else new.trigger_price > old.trigger_price + tick / 2)
-        if not (_signal_type(new) == SignalType.FRACTAL.value and old.side == new.side
-                and new_time > old_time and new_pivot > old_pivot
-                and new_time + H1_MS <= int(item["known_at_ms"]) and closer):
+        # Check the same source eligibility used by the selector. No order
+        # or reservation mutation occurs before a proven replacement.
+        known_at = item["known_at_ms"]
+        if reanchor_candidate_key(old, new, known_at, known_at, tick) is None:
+            return
+        if known_at > int(self.timeline[index]):
             return
         old_item = campaign["pending"]
         symbol = campaign["symbol"]
@@ -736,27 +842,47 @@ class PortfolioSimulator:
         symbol = campaign["symbol"]
         known_at = int(item["known_at_ms"])
         context = item.get("context", {})
+        pending = campaign.get("pending")
+        key = (symbol, str(signal.signal_id))
+        # Duplicate delivery must not overwrite the resting or retired signal.
+        if key in self.terminal_entry_signals or (pending and
+                str(pending["signal"].signal_id) == key[1]):
+            return
         if self._entry_block_reason():
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", self._entry_block_reason())
             return
-        if signal.strategy_profile != TC2 or signal.side != campaign["side"]:
+        if (signal.strategy_profile != TC2 or signal.side != campaign["side"]
+                or (pending and (signal.symbol != symbol or signal.execution_semantics != "STOP_ENTRY"))):
             self._signal_status(symbol, signal, known_at, context, "IGNORED", "NOT_SAME_TC2_CAMPAIGN")
             return
         if int(signal.signal_bar_time_ms) <= int(campaign["last_signal_time_ms"]):
             self._signal_status(symbol, signal, known_at, context, "IGNORED", "SIGNAL_NOT_NEWER_THAN_CAMPAIGN")
             return
-        pending = campaign.get("pending")
+        now = int(self.timeline[index])
+        if pending and (known_at > now or int(signal.signal_bar_time_ms) + H1_MS > now):
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "ADD_ON_OBSERVATION_NOT_CAUSAL")
+            return
+        if pending and signal.expires_at_ms and now >= int(signal.expires_at_ms):
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "ADD_ON_SIGNAL_EXPIRED")
+            return
         if pending:
             old = pending["signal"]
+            # This projection is only valid for a uniquely owned modeled resting ADD_ON.
+            if (self.active.get(symbol) is not campaign or campaign["status"] != "OPEN"
+                    or pending.get("kind") != "ADD_ON" or old.symbol != symbol
+                    or old.side != campaign["side"]
+                    or sum(c.get("pending") is pending for c in self.active.values()) != 1):
+                self._signal_status(symbol, signal, known_at, context, "BLOCKED", "ADD_ON_REPLACEMENT_OWNER_UNPROVEN")
+                return
+            opening = float(self.data[symbol]["contract"]["open"][index])
+            if (opening >= pending["trigger"] if old.side == "BUY" else opening <= pending["trigger"]):
+                self._signal_status(symbol, signal, known_at, context, "BLOCKED", "ADD_ON_REPLACEMENT_OLD_TRIGGER_AT_OPEN")
+                return
             tick = float(self.specs[symbol]["tick"])
             if not CampaignEngine.should_replace_pending(old, signal, tick_size=tick):
                 self._signal_status(symbol, signal, known_at, context, "IGNORED", "ADD_ON_ALREADY_PENDING")
                 return
-            self._signal_status(symbol, old, pending["known_at_ms"], pending.get("context", {}),
-                                "REPLACED", "NEWER_VALID_ADD_ON")
-            self.replaced_count += 1
-            campaign["pending"] = None
-            pending = None
+            # Do not retire the old signal or release its risk/margin here.
         if campaign["additions"] >= 4:
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", "TC2_15_UNIT_PYRAMID_COMPLETE")
             return
@@ -764,17 +890,29 @@ class PortfolioSimulator:
         stop = float(campaign["stop"])
         current = float(self.data[symbol]["contract"]["open"][index])
         entry_price = float(campaign["avg_entry"])
+        if not all(math.isfinite(x) and x > 0 for x in (trigger, stop, current, entry_price)):
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "ADD_ON_INVALID_PRICE_INPUT")
+            return
         if (signal.side == "BUY" and (current <= entry_price or trigger <= entry_price or stop >= trigger)) or (
                 signal.side == "SELL" and (current >= entry_price or trigger >= entry_price or stop <= trigger)):
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", "TC2_ADDITION_REQUIRES_PROFITABLE_POSITION")
             return
         equity = self._equity(index, "mark_open")
-        campaign_used = self._open_risk(campaign) + (float(pending["risk_quote"]) if pending else 0.0)
+        if not math.isfinite(equity) or equity <= 0:
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "UNVERIFIED_PORTFOLIO_EQUITY")
+            return
+        try:
+            campaign_used = float(sum(self._commitment_components(campaign, replacing_pending=pending), Decimal(0)))
+            projected_base = self._quote_risk_money(replacing_pending=pending)
+            reserved_before = self._quote_risk_money() if pending else projected_base
+        except (ValueError, ArithmeticError, TypeError, KeyError):
+            self._signal_status(symbol, signal, known_at, context, "BLOCKED", "PORTFOLIO_RISK_INPUT_UNVERIFIED")
+            return
         campaign_remaining = max(0.0, equity * CAMPAIGN_RISK_CAP_PCT - campaign_used)
-        portfolio_remaining = max(0.0, equity * MAX_TOTAL_RISK_PCT - self._reserved_risk())
+        portfolio_remaining = max(0.0, equity * MAX_TOTAL_RISK_PCT - float(projected_base))
         risk_pct = min(campaign_remaining / equity, PER_ENTRY_RISK_CAP_PCT,
                        portfolio_remaining / equity) if equity > 0 else 0.0
-        sized = self._size_from_risk(symbol, trigger, stop, risk_pct, index)
+        sized = self._size_from_risk(symbol, trigger, stop, risk_pct, index, replacing_pending=pending)
         if sized is None:
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", "ADD_ON_RISK_OR_MARGIN_SIZE_REJECTED")
             return
@@ -801,19 +939,34 @@ class PortfolioSimulator:
         ratio = float(qty) / float(qty_capacity)
         risk_quote *= ratio
         margin = float(qty) * trigger / float(self.specs[symbol]["leverage"])
-        cap_blocker = self._quote_risk_admission_blocker(equity, risk_quote)
+        cap_blocker = self._quote_risk_admission_blocker(equity, risk_quote, replacing_pending=pending)
         if cap_blocker:
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", cap_blocker)
             return
-        if self._margin_used(index) + margin > equity * MAX_MARGIN_FRACTION + 1e-9:
+        margin_base = self._margin_used(index, replacing_pending=pending)
+        margin_before = self._margin_used(index) if pending else margin_base
+        projected_margin = margin_base + margin
+        if not math.isfinite(projected_margin) or projected_margin > equity * MAX_MARGIN_FRACTION + 1e-9:
             self._signal_status(symbol, signal, known_at, context, "BLOCKED", "PORTFOLIO_MARGIN_CAP_50PCT")
             return
-        campaign["pending"] = {
+        replacement = {
             "kind": "ADD_ON", "signal": signal, "context": context,
             "known_at_ms": known_at, "trigger": trigger, "stop": stop,
             "qty": float(qty), "risk_quote": risk_quote, "margin_quote": margin,
             "expires_at_ms": int(getattr(signal, "expires_at_ms", 0) or 0),
         }
+        with localcontext() as ctx:
+            ctx.prec = 80
+            reserved_after = projected_base + Decimal(str(risk_quote))
+            excess_after = reserved_after - Decimal(str(equity)) * Decimal(str(MAX_TOTAL_RISK_PCT))
+        # Serial simulator only: all vetoes have passed, no exchange cancel is implied.
+        if pending is not None:
+            if campaign.get("pending") is not pending or self.active.get(symbol) is not campaign:
+                raise RuntimeError("ADD_ON_REPLACEMENT_STATE_CHANGED")
+            self._signal_status(symbol, pending["signal"], pending["known_at_ms"], pending.get("context", {}),
+                                "REPLACED", "NEWER_VALID_ADD_ON")
+            self.replaced_count += 1
+        campaign["pending"] = replacement
         campaign["last_signal_time_ms"] = int(signal.signal_bar_time_ms)
         campaign["signal_ids"].append(str(signal.signal_id))
         self._signal_status(symbol, signal, known_at, context, "PENDING_ADD_ON")
@@ -821,6 +974,17 @@ class PortfolioSimulator:
                    campaign_id=campaign["campaign_id"], signal_id=signal.signal_id,
                    tranche=campaign["additions"] + 1, quantity=float(qty),
                    trigger=trigger, stop=stop, risk_quote=risk_quote, margin_quote=margin)
+        self._risk_event(now, "ADD_ON_ADMISSION_COMMITTED", symbol=symbol,
+                         campaign_id=campaign["campaign_id"], signal_id=str(signal.signal_id),
+                         mark_basis="M5_OPEN", exact_exchange_equity=False,
+                         equity=str(Decimal(str(equity))),
+                         reserved_before=str(reserved_before), projected_base=str(projected_base),
+                         reserved_after=str(reserved_after), excess_after=str(excess_after),
+                         margin_before=margin_before, margin_projected_base=margin_base,
+                         margin_after=projected_margin,
+                         replaced_signal_id=str(pending["signal"].signal_id) if pending else None,
+                         retired_risk=str(pending["risk_quote"]) if pending else None,
+                         retired_margin=pending["margin_quote"] if pending else None)
 
     def _handle_signals(self, symbol: str, items: list[dict], index: int, timestamp_ms: int):
         if symbol in self.reversal_requests:
@@ -841,15 +1005,16 @@ class PortfolioSimulator:
                  if (symbol, str(x["signal"].signal_id)) not in self.terminal_entry_signals]
         campaign = self.active.get(symbol)
         if campaign and campaign["status"] == "PENDING_INITIAL":
-            candidates = [x for x in items if _signal_role(x["signal"]) == SignalRole.ENTRY.value
-                          and x["signal"].strategy_profile == TC2]
-            # An opposite setup cannot veto an already resting same-owner
-            # entry. The native coordinator only re-anchors to a newer closer
-            # same-side WM3; it does not replace the order with arbitrary WM1/2.
-            candidates = [x for x in candidates if x["signal"].side == campaign["side"]
-                          and _signal_type(x["signal"]) == SignalType.FRACTAL.value]
-            if candidates:
-                self._replace_pending_initial(campaign, candidates[-1], index)
+            # Match the native selector: first filter all eligible source
+            # pivots; then choose the newest actual centre, not the last
+            # confirmation in the unfiltered list.
+            old = campaign["pending"]["signal"]
+            tick = float(self.specs[symbol]["tick"])
+            ranked = [(key, x) for x in items
+                      if (key := reanchor_candidate_key(old, x["signal"],
+                              x["known_at_ms"], timestamp_ms, tick)) is not None]
+            if ranked:
+                self._replace_pending_initial(campaign, max(ranked, key=lambda pair: pair[0])[1], index)
             return
         if campaign and campaign["status"] == "OPEN":
             if not campaign.get("pending"):
@@ -1081,6 +1246,26 @@ class PortfolioSimulator:
                 self._emit(timestamp_ms, "RESEARCH_REVERSAL_ADMITTED", symbol=symbol,
                            signal_id=str(signal.signal_id), closed_campaign_id=item["closed_campaign_id"])
 
+    def _closed_wave_window(self, symbol: str, row_index: int):
+        """Reuse only overlapping already-converted immutable H1 source rows.
+
+        The original converter, 500-bar window, and availability boundary
+        are unchanged. Cache is per simulation, not persisted or shared.
+        Non-overlapping/backward windows use the original full conversion.
+        """
+        h1 = self.data[symbol]["h1"]
+        cached_index, bars = self._wave_cache[symbol]
+        if cached_index != row_index or bars is None:
+            start = max(0, row_index - 499)
+            if bars is not None and start <= cached_index < row_index:
+                previous_start = max(0, cached_index - 499)
+                bars = bars[start - previous_start:] + wave_bars_from_dataframe(
+                    h1.iloc[cached_index + 1:row_index + 1])
+            else:
+                bars = wave_bars_from_dataframe(h1.iloc[start:row_index + 1])
+            self._wave_cache[symbol] = (row_index, bars)
+        return bars
+
     def _trail(self, symbol: str, index: int, timestamp_ms: int):
         campaign = self.active.get(symbol)
         if not campaign or campaign["status"] != "OPEN":
@@ -1089,12 +1274,7 @@ class PortfolioSimulator:
         row_index = close_rows.get(index) if isinstance(close_rows, dict) else int(close_rows[index])
         if row_index is None or row_index < 0:
             return
-        h1 = self.data[symbol]["h1"]
-        cached_index, bars = self._wave_cache[symbol]
-        if cached_index != row_index or bars is None:
-            closed = h1.iloc[max(0, row_index - 499):row_index + 1]
-            bars = wave_bars_from_dataframe(closed)
-            self._wave_cache[symbol] = (row_index, bars)
+        bars = self._closed_wave_window(symbol, row_index)
         try:
             current = float(self.data[symbol]["contract"]["open"][index])
             mark_open = float(self.data[symbol]["mark"]["mark_open"][index])
@@ -1116,6 +1296,13 @@ class PortfolioSimulator:
             self._emit(timestamp_ms, "TRAIL_ANALYSIS_UNAVAILABLE", symbol=symbol,
                        campaign_id=campaign["campaign_id"], error=type(exc).__name__)
             return
+        # Outside the legacy analysis exception handler: a broken host adapter
+        # must fail the experiment, never silently act as a valid DEFER.
+        if self.stop_reviewer is not None:
+            proposal = self.stop_reviewer(symbol=symbol, campaign=campaign,
+                timestamp_ms=timestamp_ms, mark=mark,
+                tick=float(self.specs[symbol]["tick"]), h1=bars,
+                fixed_proposal=proposal)
         if not proposal:
             return
         new_stop = float(proposal["stop"])
@@ -1177,6 +1364,15 @@ class PortfolioSimulator:
         campaign["final_net_pnl"] = campaign["gross_realized"] + campaign["funding"] - campaign["fees"]
         campaign["final_qty"] = qty
         campaign["qty"] = 0.0
+        # Preserve the modeled disposition of a resting add-on when its owner
+        # closes. No change to execution, terminal-signal reuse, or reserves.
+        pending = campaign.get("pending")
+        if pending and pending["kind"] == "ADD_ON":
+            self._signal_status(symbol, pending["signal"], pending["known_at_ms"],
+                                pending.get("context", {}), "CANCELLED", "CAMPAIGN_CLOSED")
+            self._emit(timestamp_ms, "PENDING_EXPOSURE_CANCELLED_ON_CLOSE", symbol=symbol,
+                       campaign_id=campaign["campaign_id"], signal_id=str(pending["signal"].signal_id),
+                       kind="ADD_ON", reason="CAMPAIGN_CLOSED")
         campaign["pending"] = None
         if reason == "STOP":
             self.stop_count += 1
@@ -1402,6 +1598,25 @@ class PortfolioSimulator:
         fee = qty * fill * self.fee_rate
         slip_quote = abs(fill - raw) * qty
         risk_before_fill = self._fill_risk_observation(index)
+        # Diagnostic C3: the observed modeled full fill is not an admission.
+        # Preserve its original arm-time liability and record any increase at
+        # the original tranche STOP. The existing cost allowance is unchanged.
+        # The serial research simulator has no exchange partial-fill transport.
+        # This is not authorization for a new cap-response/liquidation policy.
+        with localcontext() as ctx:
+            ctx.prec = 80
+            planned = Decimal(str(pending["risk_quote"]))
+            filled_qty = Decimal(str(qty))
+            filled_price = Decimal(str(fill))
+            original_stop = Decimal(str(pending["stop"]))
+            distance = (filled_price-original_stop if side == "BUY"
+                        else original_stop-filled_price)
+            if (not all(x.is_finite() and x > 0 for x in
+                        (planned, filled_qty, filled_price, original_stop))
+                    or distance <= 0):
+                raise ValueError("C3_INVALID_MODELED_FULL_FILL_RISK_INPUT")
+            actual_estimate = filled_qty * (distance + filled_price * Decimal(str(RISK_COST_ALLOWANCE)))
+            obligation = max(planned, actual_estimate)
         self.balance -= fee
         self.total_fees += fee
         self.total_slippage += slip_quote
@@ -1429,7 +1644,15 @@ class PortfolioSimulator:
             campaign["additions"] += 1
             self.addition_count += 1
             signal_status = "FILLED_ADD_ON"
+        campaign["filled_risk_commitments"].append(str(obligation))
         campaign["pending"] = None
+        self._risk_event(timestamp_ms, "C3_MODELED_FULL_FILL_COMMITMENT_RECONCILED",
+                         symbol=symbol, campaign_id=campaign["campaign_id"],
+                         purpose=pending["kind"], planned=str(planned),
+                         estimated_original_stop_loss=str(actual_estimate),
+                         obligation=str(obligation), increase=str(obligation-planned),
+                         original_tranche_stop=str(original_stop),
+                         actual_fill_price=str(filled_price), actual_fill_qty=str(filled_qty))
         self._signal_status(symbol, pending["signal"], pending["known_at_ms"],
                             pending.get("context", {}), signal_status)
         if self.collect:
@@ -1592,6 +1815,8 @@ class PortfolioSimulator:
                 "drawdown_pct": drawdown * 100.0, "active_campaigns": len(self.active),
                 "margin_used": margin, "margin_pct": margin / equity * 100.0 if equity > 0 else None,
                 "reserved_risk": risk, "reserved_risk_pct": risk / equity * 100.0 if equity > 0 else None,
+                "current_stop_risk_diagnostic": self._current_stop_risk_money(),
+                "current_stop_plus_pending_risk_diagnostic": self._current_stop_risk_money() + sum(float(c["pending"]["risk_quote"]) for c in self.active.values() if c.get("pending")),
                 "daily_loss_pct": loss_pct, "daily_entry_blocked": self.daily_entry_blocked,
                 "emergency_latched": self.emergency_latched,
             })
@@ -1604,6 +1829,10 @@ class PortfolioSimulator:
                     self._signal_status(symbol, pending["signal"], pending["known_at_ms"],
                                         pending.get("context", {}), "PENDING_AT_END", "")
             elif campaign["status"] == "OPEN":
+                pending = campaign.get("pending")
+                if pending:
+                    self._signal_status(symbol, pending["signal"], pending["known_at_ms"],
+                                        pending.get("context", {}), "PENDING_AT_END", "")
                 campaign["final_net_pnl"] = campaign["gross_realized"] + campaign["funding"] - campaign["fees"]
                 campaign["final_qty"] = campaign["qty"]
                 campaign["exit_reason"] = "OPEN_AT_END"
@@ -1613,11 +1842,42 @@ class PortfolioSimulator:
                 self.digest.update((_canonical(self._campaign_output(campaign)) + "\n").encode())
 
     def run(self, *, end_index: int | None = None) -> dict:
+        if self._run_started:
+            raise RuntimeError("replay instance already used; restart from fresh state")
         stop_index = len(self.timeline) if end_index is None else min(len(self.timeline), int(end_index))
-        for index in range(stop_index):
+        self.advance(stop_index, terminal_index=stop_index)
+        return self.finish()
+
+    def advance(self, stop_index: int, *, terminal_index: int | None = None):
+        """Advance a research portfolio without finalizing open obligations.
+
+        The terminal index is fixed on the first advance, so an artificial
+        checkpoint boundary never changes BEFORE_PREVIOUS_BAR_END funding.
+        A failed advance must be discarded; recover the last durable snapshot.
+        """
+        if getattr(self, "_advance_failed", False) or getattr(self, "_finished", False):
+            raise RuntimeError("cannot advance failed or finalized replay")
+        cursor = getattr(self, "_cursor", 0)
+        terminal = getattr(self, "_terminal_index", None)
+        if terminal is None:
+            terminal = len(self.timeline) if terminal_index is None else terminal_index
+        if terminal_index is not None and terminal_index != terminal:
+            raise ValueError("terminal index cannot change")
+        if not 0 <= cursor <= stop_index <= terminal <= len(self.timeline):
+            raise ValueError("invalid replay bounds")
+        self._terminal_index = terminal
+        self._run_started = True
+        self._advance_failed = True
+        self._advance_range(cursor, stop_index, terminal)
+        self._cursor = stop_index
+        self._advance_failed = False
+
+    def _advance_range(self, cursor: int, stop_index: int, terminal: int):
+        for index in range(cursor, stop_index):
             timestamp_ms = int(self.timeline[index])
             self._new_day(index, timestamp_ms)
-            self._apply_funding(index, timestamp_ms)
+            if self.funding_boundary_policy in ("BEFORE_OPEN_ACTIONS", "BEFORE_PREVIOUS_BAR_END"):
+                self._apply_funding(index, timestamp_ms, boundary=True)
             self._execute_emergency_exits(index, timestamp_ms)
             # Opening Mark Price and posted funding are observable now.
             # Newly latched emergency exits still use the next observed open.
@@ -1635,6 +1895,17 @@ class PortfolioSimulator:
                     self._handle_signals(symbol, current_signals, index, timestamp_ms)
                 else:
                     self._trail(symbol, index, timestamp_ms)
+            if self.funding_boundary_policy == "AFTER_OPEN_ACTIONS":
+                self._apply_funding(index, timestamp_ms, boundary=True)
+            # Exact interior funding events follow opening actions and precede
+            # bar-end modeled fills/exits. True intrabar sequence is unresolved.
+            self._apply_funding(index, timestamp_ms, boundary=False)
+            # Alternative: settle next exact boundary before previous-bar end
+            # mutations. The next opening mark is available at that same time.
+            if self.funding_boundary_policy == "BEFORE_PREVIOUS_BAR_END" and index + 1 < terminal:
+                next_time = int(self.timeline[index + 1])
+                if next_time == timestamp_ms + M5_MS:
+                    self._apply_funding(index + 1, next_time, boundary=True)
             # Existing protected positions are evaluated before any pending add-on.
             for symbol in self.symbols:
                 campaign = self.active.get(symbol)
@@ -1647,6 +1918,13 @@ class PortfolioSimulator:
                     self._process_pending(symbol, campaign, index, timestamp_ms + M5_MS)
             self._record_equity(index, timestamp_ms + M5_MS)
             self.max_active_campaigns = max(self.max_active_campaigns, len(self.active))
+    def finish(self) -> dict:
+        if (not self._run_started or getattr(self, "_advance_failed", False)
+                or getattr(self, "_finished", False)
+                or self._cursor != self._terminal_index):
+            raise RuntimeError("replay is not ready for finalization")
+        stop_index = self._cursor
+        self._finished = True
         if self.drawdown_started_ms is not None:
             self.max_drawdown_duration_ms = max(
                 self.max_drawdown_duration_ms,
@@ -1736,7 +2014,8 @@ class PortfolioSimulator:
                 "stop_fill": "WORST_OBSERVED_CONTRACT_OHLC_WITH_ADVERSE_SLIPPAGE",
                 "intrabar_ambiguity": self.intrabar_policy + "_CAUSAL_OHLC_SCENARIO_NOT_TRADE_SEQUENCE",
                 "emergency_breaker": "LATCH_CANCEL_THEN_MARKET_EXIT_AT_NEXT_OBSERVED_OPEN_FULL_FILL_ASSUMPTION",
-                "funding": "ARCHIVED_BINANCE_FUNDING_RATE_AT_MARK_PRICE",
+                "funding": "ARCHIVED_EXACT_ECONOMIC_TIMESTAMP_WITH_CAUSAL_M5_MARK_OPEN_PROXY",
+                "funding_boundary_policy": self.funding_boundary_policy,
                 "partial_fills": "NOT_RECONSTRUCTABLE_FROM_OHLC; NOT SIMULATED",
                 "historical_contract_filters": "CURRENT_EXCHANGE_INFO_PROXY_ONLY",
                 "liquidation_brackets": "HISTORICAL_BRACKETS_UNAVAILABLE; 2X DEFAULT AND 50% PORTFOLIO MARGIN CAP",

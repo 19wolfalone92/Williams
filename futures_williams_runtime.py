@@ -25,8 +25,9 @@ import uuid
 import math
 import json
 from decimal import Decimal, localcontext
+from fractions import Fraction
 
-from db import Database
+from db import Database, DispatchEvidenceConflict
 from execution_barrier import ExecutionBarrier, OrderIntent
 from market_context import ContextCache
 
@@ -91,7 +92,7 @@ from williams_directional_context import evaluate_direction
 from williams_wave_hierarchy import (
     FRAME_MS, REQUIRED_FRAMES, WaveHierarchy, build_wave_hierarchy,
     correction_entry_context, correction_price_allowed, correction_bounds_valid, wave_bars_from_dataframe,
-    suggested_analytical_frames,
+    suggested_analytical_frames, closed_wave_bars,
 )
 from williams_exit_policy import zone_trailing_activation, plan_williams_stop
 from williams_scenario_lifecycle import (ScenarioSignal, scenario_opposition, assess_scenario_opposition,
@@ -114,12 +115,22 @@ def closed_strategy_frame(frame, interval, now_ms):
     import pandas as pd
     if "close_time" in frame.columns:
         stamps = pd.to_datetime(frame["close_time"], utc=True, errors="coerce")
-        return frame.loc[stamps <= pd.Timestamp(now_ms,unit="ms",tz="UTC")].copy()
+        # Binance closeTime is the inclusive final millisecond, not the
+        # exclusive availability boundary. Equality is still forming.
+        closed = stamps < pd.Timestamp(now_ms,unit="ms",tz="UTC")
+        if interval in FRAME_MS:
+            if "open_time_ms" in frame.columns:
+                opens = pd.to_numeric(frame["open_time_ms"],errors="coerce")
+                closed &= opens.notna() & (opens > 0) & (opens + FRAME_MS[interval] <= now_ms)
+            elif isinstance(frame.index,pd.DatetimeIndex):
+                opens = frame.index.as_unit("ms").asi8
+                closed &= (opens > 0) & (opens + FRAME_MS[interval] <= now_ms)
+        return frame.loc[closed].copy()
     if "open_time_ms" in frame.columns and interval in FRAME_MS:
         stamps=pd.to_numeric(frame["open_time_ms"],errors="coerce")
         return frame.loc[stamps.notna() & (stamps>0) & (stamps+FRAME_MS[interval]<=now_ms)].copy()
     if isinstance(frame.index,pd.DatetimeIndex) and interval in FRAME_MS:
-        closed = frame.index.asi8 // 1_000_000 + FRAME_MS[interval] <= now_ms
+        closed = frame.index.as_unit("ms").asi8 + FRAME_MS[interval] <= now_ms
         return frame.loc[closed].copy()
     # Legacy offline fixtures without exchange timestamps are never accepted
     # by the wave hierarchy. Keep their established forming-last-row contract.
@@ -415,8 +426,17 @@ class FuturesWilliamsScanner:
 
         def closed_context(frame_name: str):
             frame = fetch_klines(self.client, symbol, frame_name, limit=canonical_alligator_raw_history_limit())
-            closed = closed_strategy_frame(frame,frame_name,int(time.time()*1000)+int(getattr(self.client,"time_offset_ms",0)))
+            now = int(time.time()*1000)+int(getattr(self.client,"time_offset_ms",0))
+            closed = closed_strategy_frame(frame,frame_name,now)
             if len(closed) < CANONICAL_ALLIGATOR_WARMUP_BARS:
+                return None
+            # A contiguous but shifted, stale or malformed HTF series is
+            # not evidence of direction. It must not influence candidate rank.
+            try:
+                bars = wave_bars_from_dataframe(closed)
+                if len(closed_wave_bars(bars,frame_name,now)) != len(closed):
+                    return None
+            except (ValueError,TypeError,KeyError,OverflowError):
                 return None
             indicators = calculate_indicators(closed, self.config)
             last = indicators.iloc[-1]
@@ -1805,13 +1825,14 @@ class FuturesWilliamsRuntime:
         self._require_quote_risk(intent, equity)
         return started, equity
 
-    def _require_quote_risk(self, intent, equity):
+    def _require_quote_risk(self, intent, equity, *, dispatch_revision=None):
         return self.db.require_campaign_quote_risk(
             campaign_id=intent.campaign_id, reservation_id=intent.client_order_id,
             expected_pending_quote=intent.risk_quote, equity_quote=equity,
             portfolio_limit_pct=self.config.max_total_risk_pct,
             campaign_limit_pct=min(self.config.campaign_risk_limit_pct, 0.006),
-            entry_limit_pct=0.0025, intent_id=intent.intent_id)
+            entry_limit_pct=0.0025, intent_id=intent.intent_id,
+            dispatch_intent=intent if dispatch_revision is not None else None, expected_revision=dispatch_revision)
 
     def _submit(self, intent, fn, checks=None):
         if self.dry_run:
@@ -1900,7 +1921,11 @@ class FuturesWilliamsRuntime:
                     self.db.require_unconsumed_campaign_signal(intent.signal_id)
                     # Re-read durable liabilities AFTER any rate/clock wait.
                     # The signed equity lease is bounded by the margin fence.
-                    self._require_quote_risk(intent, risk_equity)
+                    self._require_quote_risk(intent, risk_equity, dispatch_revision=latest.state_revision)
+                except DispatchEvidenceConflict:
+                    # Even though this attempt has not sent HTTP, another
+                    # writer's outcome is unknown. Do not retire its reserve.
+                    raise
                 except Exception as failure:
                     raise ExposureNotSubmittedError(str(failure)) from failure
                 if previous is not None:
@@ -2062,6 +2087,68 @@ class FuturesWilliamsRuntime:
             number(unrealized.copy_abs())
             return number(wallet+unrealized,positive=True)
 
+    # Explicit local research switch, not an environment/configured production policy.
+    r96_financial_research=False
+
+    def _r96_capture_incremental_financial(self,campaign,client_id,receipt):
+        if not self.r96_financial_research or Decimal(receipt['executedQty'])<=0:return
+        # First preserve the new-risk fence even if the signed transport is lost.
+        self.db.state_set('r96_incremental_research','BLOCK_NEW_RISK')
+        account_id=None;rows=None;unavailable=False
+        try:
+            account_id=self._financial_account_identity()
+            rows=self.client.raw_entry_trades(campaign.symbol,receipt.get('actualOrderId') or receipt['orderId'])
+        except Exception:
+            unavailable=True
+        self.db.record_r96_incremental_entry_page(campaign,client_id,receipt,account_id,rows,transport_unavailable=unavailable)
+
+    def _r95_commitment_projection(self, campaign, client_id, proof):
+        """Local research policy A, terminal signed trade page only.
+
+        The immutable pre-transport outbox binds the plan. Per-tranche exact
+        commitments are keyed by client ID; the REAL legacy field is an upward
+        representation for old readers, never permission to reduce liability.
+        This does not claim migration of pre-R95 open positions or partial exits.
+        """
+        import hashlib
+        from futures_entry_financial import entry_commitment
+        rows = self.db.conn.execute("SELECT i.intent_id,i.purpose,e.payload_json FROM execution_intents i "
+            "JOIN execution_events e ON i.intent_id=e.intent_id AND e.event='OUTBOX_PREPARED' "
+            "WHERE i.client_order_id=? AND i.symbol=? AND i.purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON')",
+            (client_id,campaign.symbol)).fetchall()
+        if len(rows)!=1: raise RuntimeError("R95_ORIGINAL_COMMITMENT_PLAN_UNPROVEN")
+        row=rows[0]; event=json.loads(row['payload_json']); raw=event['payload']
+        if hashlib.sha256(raw.encode()).hexdigest()!=event['sha256']:
+            raise RuntimeError("R95_ORIGINAL_COMMITMENT_PLAN_UNPROVEN")
+        envelope=json.loads(raw); plan=envelope['intent']
+        if (envelope.get('schema')!='CAMPAIGN_INTENT_V1' or plan['intent_id']!=row['intent_id']
+                or plan['client_order_id']!=client_id or plan['campaign_id']!=campaign.campaign_id
+                or plan['symbol']!=campaign.symbol or plan['side']!=campaign.side or plan['purpose']!=row['purpose']):
+            raise RuntimeError("R95_ORIGINAL_COMMITMENT_PLAN_UNPROVEN")
+        receipt=proof['receipt']; oid=receipt.get('actualOrderId') or receipt['orderId']
+        p=entry_commitment(campaign.symbol,campaign.side,oid,str(plan['quantity']),str(plan['risk_quote']),
+            str(plan['invalidation_level']),receipt['status'],receipt['executedQty'],proof['trades'])
+        # No pending remainder may be silently retired before terminal proof.
+        if p['pending'] or p['unpriced_qty']:
+            raise RuntimeError("R95_ENTRY_COMMITMENT_RECONCILIATION_REQUIRED")
+        record={k:str(p[k]) for k in ('qty','filled','actual','total','realized_pnl','observed_qty','unpriced_qty')}
+        record.update(order_id=str(oid),trade_ids=p['ids'],budget=str(plan['risk_quote']),planned_qty=str(plan['quantity']),
+            initial_stop=str(plan['invalidation_level']),blocker=p['blocker'],geometry_invalid=p['geometry_invalid'],
+            commissions={k:str(v) for k,v in p['commissions'].items()})
+        records=dict(campaign.tags.get('r95_entry_commitments',{}))
+        if row['purpose']=='CAMPAIGN_ADD_ON' and not records:
+            raise RuntimeError("R95_LEGACY_FILLED_COMMITMENT_UNPROVEN")
+        if client_id in records and records[client_id]!=record:
+            raise RuntimeError("R95_ENTRY_COMMITMENT_ID_CONFLICT")
+        records[client_id]=record
+        exact=sum((Fraction(r['filled']) for r in records.values()),Fraction(0))
+        represented=float(exact)
+        if not math.isfinite(represented): raise RuntimeError("R95_COMMITMENT_REPRESENTATION_UNPROVEN")
+        if Fraction(str(represented))<exact: represented=math.nextafter(represented,math.inf)
+        if not math.isfinite(represented) or Fraction(str(represented))<exact:
+            raise RuntimeError("R95_COMMITMENT_REPRESENTATION_UNPROVEN")
+        return records,exact,represented,p['blocker']
+
     def _audit_confirmed_futures_risk(self, campaign, *, final_client_id=None, liquidation_status=None):
         """Account for existing exposure, even if it exceeds the admission cap.
 
@@ -2093,7 +2180,8 @@ class FuturesWilliamsRuntime:
         with localcontext() as ctx:
             ctx.prec=1000
             exact,measured,allowance=self._measured_open_risk(campaign)
-            campaign.open_risk_quote=measured
+            # The measured current STOP risk is diagnostic. The retained
+            # original commitment is not released by tightening protection.
             reason=""
             for fill in campaign.tags.get("verified_entry_risk_components",[]):
                 try:
@@ -2103,6 +2191,10 @@ class FuturesWilliamsRuntime:
                 if q*(abs(p-st)+p*allowance)>e*Decimal("0.0025"):
                     reason="ACTUAL_ENTRY_RISK_EXCEEDS_0_25_PERCENT";break
             with self.db.transaction():
+                # A confirmed STOP is not evidence that an ambiguous exit was
+                # allocated. Keep the durable financial reconciliation fence.
+                if self.db.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='R97_EXIT_ALLOCATION_UNRESOLVED' LIMIT 1",(campaign.campaign_id,)).fetchone():
+                    reason=reason or "R97_TRANCHE_ALLOCATION_UNRESOLVED"
                 if final_client_id is not None:
                     marker=campaign.tags.get("entry_fill_finalize") or {}
                     if (marker.get("client_id")!=final_client_id or
@@ -2112,6 +2204,11 @@ class FuturesWilliamsRuntime:
                     if self.db.state_get("entry_fill_conflict:"+campaign.symbol) is not None:
                         raise RuntimeError("ENTRY_FILL_PRIOR_CONFLICT_UNRESOLVED")
                     self.db.require_entry_financial_page(campaign,final_client_id,financial_proof)
+                    records,commitment,represented,commitment_blocker=self._r95_commitment_projection(campaign,final_client_id,financial_proof)
+                    campaign.tags['r95_entry_commitments']=records
+                    campaign.tags['r95_filled_commitment_exact']=str(commitment)
+                    campaign.open_risk_quote=represented
+                    if commitment_blocker: reason=reason or commitment_blocker
                     self.db.archive_retired_entry(campaign,final_client_id,marker["receipt"],financial_proof["account_id"])
                     entry_trade=self.db.open_trade(campaign.symbol)
                     if entry_trade is None:raise RuntimeError("ENTRY_TRADE_JOURNAL_OWNER_MISSING")
@@ -2125,7 +2222,7 @@ class FuturesWilliamsRuntime:
                 try:
                     others=sum((a+b for row,a,b in self.db._quote_risk_rows_exact()
                                 if row['campaign_id']!=campaign.campaign_id),Decimal(0))
-                    total=number(measured)+others+number(campaign.pending_risk_quote)
+                    total=number(campaign.open_risk_quote)+others+number(campaign.pending_risk_quote)
                     limit=number(self.config.max_total_risk_pct,positive=True)
                     if limit>Decimal("0.006"):
                         raise ValueError("portfolio limit")
@@ -2141,7 +2238,9 @@ class FuturesWilliamsRuntime:
                     campaign.reconciliation_state="REQUIRED" if reason else "CLEAN"
                     campaign.health="RED" if reason else "GREEN"
                 campaign.tags["actual_risk_audit"]={"status":"BLOCKED" if reason else "PASS","reason":reason,
-                    "measured_quote":measured,"measured_exact_quote":str(exact),"equity":float(equity),"checked_at":int(time.time()*1000)}
+                    "measured_quote":measured,"measured_exact_quote":str(exact),
+                    "retained_commitment_quote":campaign.open_risk_quote,
+                    "equity":float(equity),"checked_at":int(time.time()*1000)}
                 if reason:
                     campaign.reconciliation_state="REQUIRED";campaign.health="RED"
                 if final_client_id is not None:
@@ -2870,14 +2969,21 @@ class FuturesWilliamsRuntime:
         """Place the new reduce-only stop before removing the old stop."""
         current = float(campaign.current_stop_price or 0)
         if not stop_only_reduces_risk(campaign.side, current, proposed):
-            if not (allow_same_price and abs(float(proposed) - current) <= max(self._tick(campaign.symbol), 1e-12)):
-                return False
+            return False
+        if not allow_same_price and Decimal(str(proposed)) == Decimal(str(current)):
+            return False
         symbol = campaign.symbol
         proposed = self._normalize_price(
             symbol,
             proposed,
             upward=campaign.side == "SELL",
         )
+        # The transport uses the grid-normalized value, not the raw proposal.
+        if not stop_only_reduces_risk(campaign.side, current, proposed):
+            return False
+        if not allow_same_price and Decimal(str(proposed)) == Decimal(str(current)):
+            return False
+        old_order_id = str(campaign.tags.get("protective_order_id", "") or "")
         qty = abs(float(campaign.position_qty))
         if not math.isfinite(qty) or qty <= 0:
             raise RuntimeError("cannot replace protection for empty position")
@@ -2917,39 +3023,47 @@ class FuturesWilliamsRuntime:
             ),
             lambda _snapshot: None,
         )
-        result = self.client.get_order(symbol, order_id=result.get("orderId"), conditional=True)
-        if not self._protection_matches(campaign, result):
-            raise RuntimeError("replacement protection was not confirmed; retaining old stop")
-        new_order_id = str(result.get("orderId", ""))
-        if not new_order_id:
+        submitted_id = str(result.get("orderId", "") or "")
+        if not submitted_id or submitted_id == old_order_id:
             self._set_state(symbol, "RECONCILE_REQUIRED")
-            raise RuntimeError(f"{symbol}: new protective order has no orderId")
+            raise RuntimeError("replacement protection was not confirmed; retaining old stop")
+        # Persist transport identity independently of later confirmation.
+        campaign.tags["pending_protection_order_id"] = submitted_id
+        self.db.save_campaign(campaign)
+        result = self.client.get_order(symbol, order_id=submitted_id, conditional=True)
+        new_order_id = str(result.get("orderId", "") or "")
+        if (new_order_id != submitted_id or new_order_id == old_order_id
+                or str(result.get("clientOrderId", "")) != cid
+                or not self._protection_matches(campaign, result)):
+            self._set_state(symbol, "RECONCILE_REQUIRED")
+            raise RuntimeError("replacement protection was not confirmed; retaining old stop")
         # Persist the new stop before touching the old one. Recovery can then
         # prove ownership even if the process crashes during replacement.
-        self.db.save_campaign_order(
-            PendingOrderRecord(
-                order_id=new_order_id,
-                client_order_id=cid,
-                symbol=symbol,
-                side=side,
-                order_type="STOP_MARKET",
-                purpose="PROTECTION",
-                status=str(result.get("status", "NEW")),
-                stop_price=proposed,
-                quantity=qty,
-                risk_quote=campaign.open_risk_quote,
-                signal_id=campaign.current_signal_id,
-                campaign_id=campaign.campaign_id,
+        with self.db.transaction():
+            self.db.save_campaign_order(
+                PendingOrderRecord(
+                    order_id=new_order_id,
+                    client_order_id=cid,
+                    symbol=symbol,
+                    side=side,
+                    order_type="STOP_MARKET",
+                    purpose="PROTECTION",
+                    status=str(result.get("status", "NEW")),
+                    stop_price=proposed,
+                    quantity=qty,
+                    risk_quote=campaign.open_risk_quote,
+                    signal_id=campaign.current_signal_id,
+                    campaign_id=campaign.campaign_id,
+                )
             )
-        )
-        old_order_id = str(campaign.tags.get("protective_order_id", "") or "")
-        campaign.current_stop_price = proposed
-        campaign.structural_stop_source = "3_5_BAR_STRUCTURE"
-        campaign.tags["protective_order_id"] = new_order_id
-        campaign.tags["protective_order_client_id"] = cid
-        campaign.tags.pop("pending_protection_client_id", None)
-        campaign.tags.pop("pending_protection_price", None)
-        self.db.save_campaign(campaign)
+            campaign.current_stop_price = proposed
+            campaign.structural_stop_source = "3_5_BAR_STRUCTURE"
+            campaign.tags["protective_order_id"] = new_order_id
+            campaign.tags["protective_order_client_id"] = cid
+            campaign.tags.pop("pending_protection_client_id", None)
+            campaign.tags.pop("pending_protection_price", None)
+            campaign.tags.pop("pending_protection_order_id", None)
+            self.db.save_campaign(campaign)
 
         if old_order_id and old_order_id != "0" and old_order_id != new_order_id:
             try:
@@ -3533,7 +3647,7 @@ class FuturesWilliamsRuntime:
                         results.append({
                             "symbol": symbol,
                             "campaign_id": campaign.campaign_id,
-                            "state": "TREND_ACTIVE",
+                            "state": "RECONCILE_REQUIRED" if campaign.reconciliation_state == "REQUIRED" else "TREND_ACTIVE",
                             "order_status": status,
                         })
                     else:
@@ -3618,14 +3732,50 @@ class FuturesWilliamsRuntime:
                 elif course_blocker:campaign.tags["course_quantity_blocker"]=course_blocker
                 campaign.tags.pop("pending_exit_is_course_reduction",None)
                 campaign.tags.pop("course_pending_trim_quantity",None)
-            campaign.open_risk_quote *= remaining / original
+            # R97: net-position evidence does not identify which WM tranche
+            # was closed. Under the existing research fence, retain the whole
+            # commitment until signed allocation is resolved. Accounting for
+            # the confirmed exit above is independent of reserve release.
+            unresolved_allocation = partial is not None and (
+                self.r96_financial_research or self.db.state_get('r96_incremental_research') is not None)
+            if unresolved_allocation:
+                self.db.state_set('r96_incremental_research','BLOCK_NEW_RISK')
+                campaign.reconciliation_state = 'REQUIRED'
+                campaign.health = 'RED'
+                # Compare attribution alternatives only when the signed entry
+                # lots explain the exact pre-exit quantity. No choice is made.
+                from fractions import Fraction
+                from futures_entry_financial import exit_allocation_comparison
+                comparison=None
+                try:
+                    view=self.db.r97_retained_commitment_view()
+                    entries=[r for r in view['orders'] if r['campaign_id']==campaign.campaign_id]
+                    if not entries or any(r['pending'] or r['blocker'] for r in entries):
+                        raise ValueError('incomplete entry evidence')
+                    signed_closed=Fraction(proof['totals']['quantity'])
+                    signed_remaining=abs(Fraction(str(position['positionAmt'])))
+                    lots=sorted([(int(l['time']),r['client_id']+':'+l['trade_id'],l['quantity'],l['commitment'])
+                                 for r in entries for l in r['lots']],key=lambda l:(l[0],l[1]))
+                    if sum((l[2] for l in lots),Fraction(0))!=signed_closed+signed_remaining:
+                        raise ValueError('prior exits or missing lot identity')
+                    comparison={k:str(v) if v is not None else None for k,v in
+                        exit_allocation_comparison([(l[1],l[2],l[3]) for l in lots],signed_closed).items()}
+                except (KeyError,ValueError,TypeError,ArithmeticError,RuntimeError):
+                    comparison=None
+                self.db.log_campaign_event(campaign.campaign_id,'R97_EXIT_ALLOCATION_UNRESOLVED',
+                    order_id=order['clientOrderId'], reason='TRANCHE_IDENTITY_UNPROVEN', payload={
+                        'receipt':proof['receipt'], 'totals':proof['totals'],
+                        'retained_commitment':str(campaign.open_risk_quote),
+                        'remaining_quantity':str(remaining), 'allocation_comparison':comparison})
+            else:
+                campaign.open_risk_quote *= remaining / original
             campaign.position_qty = remaining
             if campaign.state == CampaignState.EXIT_PENDING:
                 campaign.transition(CampaignState.TREND_ACTIVE, reason="terminal exit remainder confirmed")
             campaign.tags.pop("pending_exit_client_id", None)
             campaign.tags.pop("pending_exit_order_id", None)
             self.db.state_delete(f"exit_client_order_id:{campaign.symbol}")
-            self._set_state(campaign.symbol, "OPEN")
+            self._set_state(campaign.symbol, "RECONCILE_REQUIRED" if unresolved_allocation else "OPEN")
             self.db.save_campaign(campaign)
 
 
@@ -3670,6 +3820,7 @@ class FuturesWilliamsRuntime:
                 order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                 status = str(order.get("status", "")).upper()
                 receipt = self.db.record_entry_fill_observation(campaign,cid,order,account_id=self._cumulative_observation_identity())
+                self._r96_capture_incremental_financial(campaign,cid,receipt)
                 executed = float(receipt["executedQty"])
                 if campaign.tags.get("entry_fill_finalize"):
                     self._resume_protected_entry_audit(campaign,cid,receipt)
@@ -3800,6 +3951,7 @@ class FuturesWilliamsRuntime:
                         order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                         status = str(order.get("status", "")).upper()
                         receipt = self.db.record_entry_fill_observation(campaign,cid,order,account_id=self._cumulative_observation_identity())
+                        self._r96_capture_incremental_financial(campaign,cid,receipt)
                         executed = float(receipt["executedQty"])
                         if status == "FILLED" and executed <= 0:
                             raise RuntimeError("FILLED_WITHOUT_VERIFIED_EXECUTION_QUANTITY")
@@ -3856,6 +4008,7 @@ class FuturesWilliamsRuntime:
                             order = self.client.get_order(symbol, orig_client_order_id=cid, conditional=conditional)
                             status = str(order.get("status", "")).upper()
                             receipt = self.db.record_entry_fill_observation(campaign,cid,order,account_id=self._cumulative_observation_identity())
+                            self._r96_capture_incremental_financial(campaign,cid,receipt)
                             if status not in {"CANCELED", "EXPIRED", "FILLED", "EXPIRED_IN_MATCH"}:
                                 raise RuntimeError("partial entry remainder is still active/unknown after cancel")
                             executed = float(receipt["executedQty"])
@@ -4033,7 +4186,6 @@ class FuturesWilliamsRuntime:
                     campaign.tags["entry_fill_finalize"]={"client_id":cid,"receipt":receipt}
                     try:
                         exact,measured,_=self._measured_open_risk(campaign)
-                        campaign.open_risk_quote=measured
                         campaign.tags["actual_risk_audit"]={"status":"PENDING","measured_quote":measured,
                             "measured_exact_quote":str(exact),"reason":"ACCOUNT_AUDIT_PENDING"}
                     except (ArithmeticError, ValueError, TypeError, RuntimeError):
@@ -4190,7 +4342,9 @@ class FuturesWilliamsRuntime:
             if not all(math.isfinite(x) for x in (managed_qty,exit_price,pnl,fees)) or exit_price<=0:
                 raise RuntimeError("EXIT_TRADE_LEGACY_PROJECTION_UNPROVEN")
             self._cleanup_campaign_protection(campaign)
-            if self._signed_position_qty(self._position(campaign.symbol))!=0:
+            flat_observation=self._position(campaign.symbol)
+            flat_observed_at_ms=int(time.time()*1000)
+            if self._signed_position_qty(flat_observation)!=0:
                 raise RuntimeError("EXIT_POSITION_CHANGED_DURING_CLEANUP")
             with self.db.transaction():
                 self.db.consume_exit_financial_page(campaign,proof)
@@ -4224,6 +4378,9 @@ class FuturesWilliamsRuntime:
                 self.db.state_delete(f"entry_client_order_id:{campaign.symbol}")
                 self.db.state_delete(f"exit_client_order_id:{campaign.symbol}")
                 self._set_state(campaign.symbol,"FLAT")
+                if self.r96_financial_research:
+                    self.db.state_set("r96_incremental_research","BLOCK_NEW_RISK")
+                    self.db.record_r100_reconciliation_certificate(campaign.campaign_id,flat_observation,flat_observed_at_ms)
         except Exception as exc:
             self._set_state(campaign.symbol,"RECONCILE_REQUIRED")
             self.db.log_event("ERROR","futures_exit_financial_reconciliation",str(exc),{"symbol":campaign.symbol})
@@ -4275,10 +4432,17 @@ class FuturesWilliamsRuntime:
         if not cid or cid not in expected:
             return False
         owner = self.db.conn.execute(
-            "SELECT campaign_id,purpose FROM campaign_orders WHERE client_order_id=? ORDER BY id DESC LIMIT 1",
+            "SELECT campaign_id,purpose,order_id FROM campaign_orders WHERE client_order_id=? ORDER BY id DESC LIMIT 1",
             (cid,),
         ).fetchone()
         if not owner or str(owner["campaign_id"]) != campaign.campaign_id or str(owner["purpose"]).upper() not in {"PROTECTION", "CAMPAIGN_TRAIL"}:
+            return False
+        actual_id = str(order.get("orderId", "") or "")
+        recorded_id = str(owner["order_id"] or "")
+        pending_id = str(campaign.tags.get("pending_protection_order_id", "") or "") if cid == campaign.tags.get("pending_protection_client_id") else ""
+        if not actual_id or (recorded_id and actual_id != recorded_id) or (pending_id and actual_id != pending_id):
+            return False
+        if cid == campaign.tags.get("pending_protection_client_id") and actual_id == str(campaign.tags.get("protective_order_id", "")):
             return False
         try:
             actual_stop = Decimal(str(order.get("stopPrice", "0")))
@@ -4356,6 +4520,7 @@ class FuturesWilliamsRuntime:
                     campaign.current_stop_price = float(managed[0].get("stopPrice", campaign.current_stop_price) or campaign.current_stop_price)
                     campaign.tags.pop("pending_protection_client_id", None)
                     campaign.tags.pop("pending_protection_price", None)
+                    campaign.tags.pop("pending_protection_order_id", None)
                 # Never infer an initial unit or a completed addition merely
                 # from a target-shaped position. Exact signed fill receipts are
                 # recorded in _reconcile_pending after protection succeeds.

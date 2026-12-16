@@ -93,7 +93,7 @@ internal object WilliamsBookCausalUnderstanding {
         type:String,signalBarAt:Long,closedH1At:Long,candles:JSONArray?
     ):String {
         if(candles==null || candles.length()<37 || candles.length()>160) return "NOT_VERIFIED"
-        data class Bar(val at:Long,val mid:Double)
+        data class Bar(val at:Long,val high:Double,val low:Double)
         val bars=mutableListOf<Bar>()
         for(i in 0 until candles.length()) {
             val row=candles.optJSONArray(i) ?: return "NOT_VERIFIED"
@@ -110,13 +110,15 @@ internal object WilliamsBookCausalUnderstanding {
                 high<maxOf(open,low,close) || low>minOf(open,close) ||
                 bars.lastOrNull()?.let { at-it.at != WILLIAMS_H1_MS }==true)
                 return "NOT_VERIFIED"
-            bars+=Bar(at,(high+low)/2.0)
+            bars+=Bar(at,high,low)
         }
         val index=bars.indexOfFirst { it.at==signalBarAt }
         if(index<36) return "NOT_VERIFIED"
         fun ao(i:Int):Double {
-            fun mean(n:Int)=bars.subList(i-n+1,i+1).sumOf { it.mid }/n
-            return mean(5)-mean(34)
+            fun sum(n:Int)=bars.subList(i-n+1,i+1).fold(java.math.BigDecimal.ZERO) { acc,b ->
+                acc.add(java.math.BigDecimal.valueOf(b.high)).add(java.math.BigDecimal.valueOf(b.low)) }
+            return sum(5).multiply(java.math.BigDecimal.valueOf(34)).subtract(sum(34).multiply(java.math.BigDecimal.valueOf(5)))
+                .divide(java.math.BigDecimal.valueOf(340),java.math.MathContext(80,java.math.RoundingMode.HALF_EVEN)).toDouble()
         }
         val history=(index-3..index).map(::ao)
         if(history.any { !it.isFinite() }) return "NOT_VERIFIED"

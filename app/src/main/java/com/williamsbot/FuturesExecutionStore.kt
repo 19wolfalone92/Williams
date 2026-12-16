@@ -250,9 +250,26 @@ internal class FuturesExecutionStore(context: Context, databaseName: String = DA
     override fun readVersionedState(key: String): FuturesStateSnapshot =
         readVersionedState(readableDatabase, key)
 
+    @Synchronized
+    override fun readVersionedPair(journalKey:String,ledgerKey:String):FuturesStatePair? = try {
+        check(journalKey!=ledgerKey)
+        val db=readableDatabase
+        var pair:FuturesStatePair?=null
+        // The two SELECTs share a SQLite snapshot, not merely a JVM lock.
+        db.transaction {
+            pair=FuturesStatePair(readVersionedState(db,journalKey),readVersionedState(db,ledgerKey))
+        }
+        pair
+    } catch (_:Exception) { null }
+
     // Called only within an existing SQLite write transaction. Revision advances
     // even for identical bytes: a write-restore (ABA) cannot reuse an old permit.
-    private fun commitState(db: SQLiteDatabase, key: String, value: String, revision: Long): FuturesStateSnapshot {
+    private fun commitState(db: SQLiteDatabase, key: String, value: String, revision: Long,
+                            settlementGuardRevision:Long?=null): FuturesStateSnapshot {
+        if(key==KEY_CAMPAIGN_INTENTS) check(FuturesCampaignSettlement.journalWriteAllowed(
+            readVersionedState(db,key).value,value,revision,settlementGuardRevision)) {
+            "FUTURES_SETTLEMENT_RECEIPT_WRITE_CONFLICT"
+        }
         val next = Math.addExact(revision, 1L)
         val row = ContentValues().apply {
             put("state_key", key)
@@ -284,6 +301,24 @@ internal class FuturesExecutionStore(context: Context, databaseName: String = DA
         } catch (_: Exception) {
             null
         }
+    }
+
+    @Synchronized
+    override fun compareAndSwapStateWithGuard(key:String,expected:FuturesStateSnapshot,value:String,
+        guardKey:String,guard:FuturesStateSnapshot):FuturesStateSnapshot? {
+        return try {
+            check(key!=guardKey && expected.revision!=null && guard.revision!=null)
+            val db=writableDatabase
+            var committed:FuturesStateSnapshot?=null
+            db.transaction {
+                val current=readVersionedState(db,key)
+                if(current==expected && readVersionedState(db,guardKey)==guard) {
+                    committed=commitState(db,key,value,checkNotNull(current.revision),
+                        if(guardKey==FUTURES_ENTRY_FINANCIAL_LEDGER_KEY) guard.revision else null)
+                }
+            }
+            committed
+        } catch (_:Exception) { null }
     }
 
     private fun writeStates(values: Map<String, String>): Boolean {

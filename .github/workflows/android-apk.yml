@@ -52,34 +52,25 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
-      - name: Verify frozen R84 product tree and exact R85 fixture-only overlay
+      - name: Verify exact Release First V1.0 product and contract tree
         run: |
           set -euo pipefail
+          # The original candidate is preserved as an exact GitHub commit.
+          # The only excluded blob in this projection is this workflow itself,
+          # whose pin would otherwise be self-referential. No product files,
+          # fixtures, tests or release-contract checks are excluded.
+          git fetch --no-tags --depth=1 origin 25c085774f45fb717809dfc9539d307b94e0515f
+          test "$(git rev-parse FETCH_HEAD^{tree})" = 06091694c98d7f2e44467f23bc2fef7adbea7ba3
+          test "$(git rev-parse FETCH_HEAD:.github/workflows/android-apk.yml)" = 69f61c046acbdb4eae4a40be318b00134ae769df
           index=$(mktemp)
           rm "$index"
           export GIT_INDEX_FILE="$index"
           trap 'rm -f "$index"' EXIT
-          git fetch --no-tags --depth=1 origin 1bd5a3567b5158f2931220b8b8fdca664f8b4206
-          git fetch --no-tags --depth=1 origin 56105805681489a20bb66d6e9528ed1d5e0ee658
-          test "$(git rev-parse FETCH_HEAD^{tree})" = fa1d16115013c58a460da5f819957f6f7a068e79
           git read-tree HEAD
-          # Exact allowlist: each approved fixture byte must match; no blanket
-          # exclusion of tests, source directories or production Kotlin.
-          restore_fixture() {
-            local path="$1" before="$2" after="$3"
-            test "$(git rev-parse HEAD:"$path")" = "$after"
-            test "$(git rev-parse 56105805681489a20bb66d6e9528ed1d5e0ee658:"$path")" = "$before"
-            git update-index --cacheinfo "100644,$before,$path"
-          }
-          restore_fixture app/src/androidTest/java/com/williamsbot/NativeReconciliationQualification.kt ead9686a72202e4816c2ba1484f150dcde40ef22 297d6e1c8f38d9d6e588ef82b053ed1509e6dd0c
-          restore_fixture app/src/androidTest/java/com/williamsbot/OutboxCrashQualification.kt c562af465c622743190d0dfae0eeb521747d1e37 f6464fb15a85fe510612ba8c3dc008ef2b922e47
-          restore_fixture app/src/test/java/com/williamsbot/NativeFuturesCoordinatorLifecycleTest.kt 65a08581bda457fc001052a16b39ecb113cd2f21 29a898d72b22b7438ecb02c6719e0ab3091e8456
-          restore_fixture app/src/testShared/java/com/williamsbot/CoordinatorTestExchange.kt 3cd4b6d32b25af232ed6af88a50f9ead1f93213d 2b6d261eb14a806f1e89d1e1752d09bd31d40981
-          git update-index --cacheinfo 100644,6adfde01b32dceabe7e0f481bcb4cd89ce09480c,.github/workflows/android-apk.yml
+          git update-index --cacheinfo 100644,69f61c046acbdb4eae4a40be318b00134ae769df,.github/workflows/android-apk.yml
           product_tree=$(git write-tree)
-          test "$product_tree" = fa1d16115013c58a460da5f819957f6f7a068e79
-          echo "R84_PRODUCT_TREE=$product_tree"
-          echo "R85_FIXTURE_OVERLAY_VERIFIED=4"
+          test "$product_tree" = 73f86d6814b1af688ea81ef01134ceafc4dc3d3a
+          echo "RELEASE_FIRST_V1_PRODUCT_AND_CONTRACT_TREE=$product_tree"
       - name: Archive exact source tree and R62 patch
         run: |
           set -euo pipefail
@@ -342,10 +333,28 @@ jobs:
           SMOKE_ANDROID_API: ${{ matrix.api }}
         run: |
           set -euo pipefail
-          sdkmanager "emulator" "platform-tools" "system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64"
-          echo no | avdmanager create avd --force --name williams-smoke --package "system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64" --device pixel
           mkdir -p build/emulator-smoke
-          "$ANDROID_HOME/emulator/emulator" -avd williams-smoke -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > build/emulator-smoke/emulator.log 2>&1 &
+          sdkmanager "emulator" "platform-tools"
+          image="system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64"
+          memory=()
+          if [ "$SMOKE_ANDROID_API" = 37 ]; then
+            # Android 17 uses major.minor package IDs; confirm an exact
+            # API 37.0 stable SDK listing before installing. Never use API 36.
+            sdkmanager --list --channel=0 > build/emulator-smoke/sdk-list.txt
+            image=""
+            for candidate in 'system-images;android-37.0;google_apis;x86_64' 'system-images;android-37.0;google_apis_ps16k;x86_64' 'system-images;android-37;google_apis;x86_64'; do
+              if awk -v path="$candidate" '$1==path {found=1} END{exit !found}' build/emulator-smoke/sdk-list.txt; then
+                image="$candidate"
+                break
+              fi
+            done
+            test -n "$image" || { echo 'API 37.0 official Google APIs x86_64 image unavailable'; exit 1; }
+            memory=(-memory 4096)
+          fi
+          printf '%s\n' "$image" > build/emulator-smoke/sdk-image.txt
+          sdkmanager "$image"
+          echo no | avdmanager create avd --force --name williams-smoke --package "$image" --device pixel
+          "$ANDROID_HOME/emulator/emulator" -avd williams-smoke -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect "${memory[@]}" > build/emulator-smoke/emulator.log 2>&1 &
           timeout 180 adb wait-for-device
           booted=false
           for attempt in $(seq 1 90); do
@@ -356,6 +365,7 @@ jobs:
             sleep 2
           done
           test "$booted" = true
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$SMOKE_ANDROID_API"
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
@@ -476,7 +486,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Preserve exact original archive and field-by-field conflict
-        run: python3 tools/r71_long_source_diagnostic.py --output build/r71-long-source --download-public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/r71-long-source
+          gh run download 47380492643 --repo "$GITHUB_REPOSITORY" --name williams-causal-lifecycle-R44-125-5502 --dir restored-long-source
+          cp restored-long-source/r70-public/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-10.zip build/r71-long-source/
+          python3 tools/r71_long_source_diagnostic.py --output build/r71-long-source
       - name: Upload source diagnostic, not source acceptance
         if: always()
         uses: actions/upload-artifact@v7
@@ -521,17 +538,37 @@ jobs:
         timeout-minutes: 35
         run: |
           set -euo pipefail
-          mkdir -p build/causal-lifecycle/input data/original
-          for symbol in BTCUSDT ETHUSDT BNBUSDT SOLUSDT XRPUSDT DOGEUSDT ADAUSDT LINKUSDT AVAXUSDT LTCUSDT SUIUSDT NEARUSDT DOTUSDT TRXUSDT BCHUSDT; do
-            target="data/original/portfolio-archives-${symbol}"
-            mkdir -p "$target"
-            gh run download 45633468011 --repo "$GITHUB_REPOSITORY" --name "portfolio-archives-${symbol}" --dir "$target"
-          done
-          # Preserve the exact downloaded original, even if an overlap fails.
-          status=0
-          python3 tools/r70_extended_fixture.py --data-root data --output build/causal-lifecycle/input --case ${{ matrix.case_id }} --download-public || status=$?
-          if [ -d data/r70-public ]; then cp -a data/r70-public build/causal-lifecycle/; fi
-          exit "$status"
+          mkdir -p build/causal-lifecycle/input
+          case_id='${{ matrix.case_id }}'
+          # These are the surviving original R85 artifacts. R44-053 input
+          # was independently rebuilt offline from the 60 exact November
+          # and 15 exact October archives preserved in owner storage. All
+          # four input payloads AND the source receipt matched byte-for-byte.
+          gh run download 47380492643 --repo "$GITHUB_REPOSITORY" --name "williams-causal-lifecycle-${case_id}-5502" --dir restored-causal-source
+          cp -a restored-causal-source/input/. build/causal-lifecycle/input/
+          if [ "$case_id" = R44-053 ]; then
+            echo 'de6ebd70225cde87ce50d3e7f12fc9c432678deb8e1fa18ea2798463c419ded0  build/causal-lifecycle/input/r70-input-receipt.json' | sha256sum -c -
+            python3 -c 'from pathlib import Path; from tools.android_causal_lifecycle import load_extended_input; _,_,r=load_extended_input(Path("build/causal-lifecycle/input"),"R44-053"); print("R44-053 ORIGINAL INPUT VERIFIED", len(r["sources"]), r["m1_m5_matches"])'
+          else
+            # The preserved LONG artifact is a verified source conflict, not
+            # a valid tape. Reproduce the original comparison; do not choose
+            # between the conflicting archive and API history or run on a
+            # replacement source. The mandatory preflight must remain red.
+            cp -a restored-causal-source/r70-public build/causal-lifecycle/
+            echo 'b42f5f2e31cf9e60b74ab035eaba612f47251e81cbe4830ca1625a7aef99640b  build/causal-lifecycle/input/BTCUSDT-source-conflict.json' | sha256sum -c -
+            mkdir -p build/causal-lifecycle/source-diagnostic
+            cp restored-causal-source/r70-public/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-10.zip build/causal-lifecycle/source-diagnostic/
+            python3 tools/r71_long_source_diagnostic.py --output build/causal-lifecycle/source-diagnostic
+            python3 -c 'import json; from pathlib import Path; r=json.loads(Path("build/causal-lifecycle/source-diagnostic/source-comparison.json").read_text()); assert r["source_qualification"] == "PASS", "R44-125 ORIGINAL SOURCE CONFLICT: " + str(r["meaningful_conflict_count"])'
+            # Even a resolved diagnostic is insufficient without a complete
+            # new validated input receipt; never run using missing inputs.
+            python3 -c 'from pathlib import Path; from tools.android_causal_lifecycle import load_extended_input; load_extended_input(Path("build/causal-lifecycle/input"),"R44-125")'
+          fi
+      - name: Preserve R44-053 unresolved lifecycle gate without duplicate runtime
+        if: matrix.case_id == 'R44-053'
+        run: |
+          echo '::error::R44-053 remains NOT QUALIFIED: CI 5512 job 152890889833 reached the full horizon without a completed SHORT campaign; do not repeat until the causal window is qualified.'
+          exit 1
       - name: Enable disposable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

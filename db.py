@@ -15,6 +15,10 @@ def _db_locked(method):
     return wrapped
 
 
+class DispatchEvidenceConflict(RuntimeError):
+    """The local dispatch authority is no longer provable; retain the obligation."""
+
+
 class Database:
     SCHEMA_VERSION = 8
 
@@ -344,19 +348,19 @@ class Database:
         CREATE INDEX IF NOT EXISTS idx_campaign_events_campaign
             ON campaign_events(campaign_id, id);
         ''')
-        self._migrate_trade_columns()
-        # Commit legacy trade-column migration before the versioned campaign
-        # migration. The writer transaction prevents concurrent ALTER races.
-        self.conn.commit()
+        # SQLite ALTER statements outside a transaction may auto-commit.
+        # Serialize column inspection, all legacy ALTERs and the schema marker
+        # in one writer transaction. The preceding CREATE IF NOT EXISTS script
+        # is independently idempotent and does not infer financial obligations.
         with self.transaction():
+            self._migrate_trade_columns()
             columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(campaigns)")}
             if "state_revision" not in columns:
                 self.conn.execute(
                     "ALTER TABLE campaigns ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 1"
                 )
-        self.state_set('schema_version', self.SCHEMA_VERSION)
-        self.state_set('position_state', self.state_get('position_state', 'FLAT'))
-        self.conn.commit()
+            self.state_set('schema_version', self.SCHEMA_VERSION)
+            self.state_set('position_state', self.state_get('position_state', 'FLAT'))
 
     @_db_locked
     def _migrate_trade_columns(self):
@@ -537,25 +541,39 @@ class Database:
                                "DISPATCHING": {"SUBMITTED","AMBIGUOUS","BLOCKED"}}
                     if status not in allowed.get(row["status"],set()):
                         return False
-                    if row["status"] == "PREPARED":
+                    if row["status"] == "PREPARED" or status == "DISPATCHING":
                         from dataclasses import asdict
                         import hashlib
                         prepared = self.conn.execute(
                             "SELECT payload_json FROM execution_events WHERE intent_id=? AND event='OUTBOX_PREPARED'",
                             (intent.intent_id,)).fetchall()
-                        if len(prepared) != 1:
-                            return False
-                        try:
-                            saved = json.loads(prepared[0]["payload_json"])
-                            raw = saved["payload"]
-                            if hashlib.sha256(raw.encode("utf-8")).hexdigest()!=saved["sha256"]:
+                        # Recheck the whole immutable plan at dispatch claim, not
+                        # only when changing PREPARED to PENDING. The anonymous
+                        # legacy barrier (no campaign/client ID) has no outbox;
+                        # it is not a valid managed campaign submission.
+                        managed = bool(prepared or intent.campaign_id or row["client_order_id"] or row["status"]=="PREPARED")
+                        if managed:
+                            if len(prepared) != 1:
                                 return False
-                            expected = json.loads(raw)["intent"]
-                            actual = json.loads(json.dumps(asdict(intent),allow_nan=False))
-                            if expected != actual:
+                            try:
+                                saved = json.loads(prepared[0]["payload_json"])
+                                raw = saved["payload"]
+                                if hashlib.sha256(raw.encode("utf-8")).hexdigest()!=saved["sha256"]:
+                                    return False
+                                envelope=json.loads(raw)
+                                expected = envelope["intent"]
+                                actual = json.loads(json.dumps(asdict(intent),allow_nan=False))
+                                if envelope.get("schema")!="CAMPAIGN_INTENT_V1" or expected != actual:
+                                    return False
+                            except (TypeError,ValueError,KeyError,AttributeError):
                                 return False
-                        except (TypeError,ValueError,KeyError):
-                            return False
+                        if status=="DISPATCHING" and managed:
+                            try:
+                                self._require_resolved_risk_ledger()
+                                if any(str(self.state_get(flag,"false")).strip().lower() not in {"false","0",""} for flag in ("kill_switch_latched","entry_admission_paused")):
+                                    return False
+                            except RuntimeError:
+                                return False
                     return self.conn.execute(
                         "UPDATE execution_intents SET status=?,reason=? WHERE intent_id=? AND status=?",
                         (status,reason,intent.intent_id,row["status"])).rowcount==1
@@ -1485,6 +1503,66 @@ class Database:
             (campaign.campaign_id,client_id,account_id,campaign.symbol,campaign.side,json.dumps(receipt,sort_keys=True)))
         self._schedule_retired_financial_recheck("ENTRY",campaign.campaign_id,client_id,account_id,campaign.symbol)
 
+    def record_r96_incremental_entry_page(self,campaign,client_id,receipt,account_id,rows,*,transport_unavailable=False):
+        """Research-only durable projection before terminal/protection certification.
+
+        Use the existing immutable trade table and campaign event transaction.
+        Do not retire a pointer, release legacy reserve or authorize new exposure.
+        A terminal R95 certificate later consumes the SAME individual trade IDs.
+        """
+        import hashlib
+        from futures_entry_financial import entry_commitment, evaluate_trade_page, canonical_trade, canonical_id, PERMANENT_CONFLICTS
+        dump=lambda x:json.dumps(x,sort_keys=True,separators=(",",":"),default=str)
+        with self.transaction():
+            self.state_set('r96_incremental_research','BLOCK_NEW_RISK')
+            owner=self.get_campaign(campaign.campaign_id)
+            observed=self.conn.execute("SELECT reason,payload_json FROM campaign_events WHERE campaign_id=? AND event='ENTRY_FILL_OBSERVATION' AND order_id=? ORDER BY id DESC LIMIT 1",(campaign.campaign_id,client_id)).fetchone()
+            reason=None;plan=None;projection=None
+            try:
+                if (not account_id or not owner or owner['symbol']!=campaign.symbol or owner['side']!=campaign.side or
+                        self.state_get('entry_client_order_id:'+campaign.symbol)!=client_id or
+                        self.state_get('entry_fill_audit:'+campaign.symbol)!=client_id or not observed or observed['reason'] or
+                        json.loads(observed['payload_json'])!=receipt):
+                    raise RuntimeError('ENTRY_TRADE_ACCOUNT_OR_OWNER_CHANGED')
+                plan_rows=self.conn.execute("SELECT i.intent_id,i.purpose,e.payload_json FROM execution_intents i JOIN execution_events e ON i.intent_id=e.intent_id AND e.event='OUTBOX_PREPARED' WHERE i.client_order_id=? AND i.symbol=? AND i.purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON')",(client_id,campaign.symbol)).fetchall()
+                if len(plan_rows)!=1:raise RuntimeError('R95_ORIGINAL_COMMITMENT_PLAN_UNPROVEN')
+                row=plan_rows[0];event=json.loads(row['payload_json']);raw=event['payload']
+                if hashlib.sha256(raw.encode()).hexdigest()!=event['sha256']:raise RuntimeError('R95_ORIGINAL_COMMITMENT_PLAN_UNPROVEN')
+                envelope=json.loads(raw);plan=envelope['intent']
+                if (envelope.get('schema')!='CAMPAIGN_INTENT_V1' or plan['intent_id']!=row['intent_id'] or plan['client_order_id']!=client_id or
+                    plan['campaign_id']!=campaign.campaign_id or plan['symbol']!=campaign.symbol or plan['side']!=campaign.side or plan['purpose']!=row['purpose']):
+                    raise RuntimeError('R95_ORIGINAL_COMMITMENT_PLAN_UNPROVEN')
+                oid=canonical_id(receipt.get('actualOrderId') or receipt['orderId'],positive=True)
+                prior_rows=self.conn.execute('SELECT * FROM entry_financial_trades WHERE campaign_id=? AND client_id=?',(campaign.campaign_id,client_id)).fetchall()
+                if any(r['account_id']!=account_id or r['symbol']!=campaign.symbol or r['order_id']!=oid for r in prior_rows):raise RuntimeError('ENTRY_TRADE_ACCOUNT_OR_OWNER_CHANGED')
+                prior=[json.loads(r['payload_json']) for r in prior_rows]
+                clean=[] if isinstance(rows,list) else None
+                foreign=False
+                for item in rows if isinstance(rows,list) else []:
+                    try:c=canonical_trade(item,campaign.symbol,campaign.side,oid)
+                    except (ValueError,LookupError,TypeError,ArithmeticError):clean.append(item);continue
+                    old=self.conn.execute('SELECT * FROM entry_financial_trades WHERE account_id=? AND symbol=? AND trade_id=?',(account_id,campaign.symbol,c['id'])).fetchone()
+                    if old is not None and (old['campaign_id']!=campaign.campaign_id or old['client_id']!=client_id):foreign=True;continue
+                    clean.append(item)
+                p=entry_commitment(campaign.symbol,campaign.side,oid,str(plan['quantity']),str(plan['risk_quote']),str(plan['invalidation_level']),receipt['status'],receipt['executedQty'],clean,prior)
+                accepted,_,_=evaluate_trade_page(campaign.symbol,campaign.side,oid,receipt['executedQty'],clean,prior)
+                for item in accepted:
+                    self.conn.execute('INSERT OR IGNORE INTO entry_financial_trades VALUES(?,?,?,?,?,?,?)',(account_id,campaign.symbol,item['id'],campaign.campaign_id,client_id,oid,dump(item)))
+                reason='ENTRY_TRADE_ID_CONFLICT' if foreign else ('ENTRY_TRADE_SIGNED_PAGE_UNAVAILABLE' if transport_unavailable else p['blocker'])
+                if self.state_get('entry_fill_conflict:'+campaign.symbol) is not None:reason=reason or 'ENTRY_TRADE_PRIOR_CONFLICT_UNRESOLVED'
+                if reason in PERMANENT_CONFLICTS:self.state_set('entry_fill_conflict:'+campaign.symbol,'RECONCILIATION_REQUIRED')
+                reason=reason or ('ENTRY_TRADE_NONTERMINAL_RECONCILIATION_REQUIRED' if receipt['status'] in {'NEW','PARTIALLY_FILLED'} else '')
+                projection={k:str(p[k]) for k in ('qty','pending','filled','actual','total','realized_pnl','observed_qty','unpriced_qty','unpriced_commitment')}
+                projection.update(geometry_invalid=p['geometry_invalid'],trade_ids=p['ids'],commissions={k:str(v) for k,v in p['commissions'].items()})
+            except (ValueError,KeyError,TypeError,ArithmeticError,RuntimeError) as e:
+                reason=str(e) if isinstance(e,RuntimeError) else 'R96_ENTRY_FINANCIAL_INPUT_UNPROVEN'
+            payload={'schema':'R96_ENTRY_INCREMENTAL_RESEARCH_V1','account_id':account_id,'receipt':receipt,'rows':rows,'reason':reason,'projection':projection,
+                'plan':{k:str(plan[k]) for k in ('quantity','risk_quote','invalidation_level') if k in plan} if isinstance(plan,dict) else None}
+            text=json.dumps(payload,sort_keys=True)
+            if not self.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='R96_ENTRY_INCREMENTAL' AND order_id=? AND payload_json=? LIMIT 1",(campaign.campaign_id,client_id,text)).fetchone():
+                self.log_campaign_event(campaign.campaign_id,'R96_ENTRY_INCREMENTAL',order_id=client_id,reason=reason or '',payload=payload)
+            return payload
+
     def record_entry_financial_page(self,campaign,client_id,receipt,account_id,rows):
         """Immutable individual trade IDs, repeatable signed-page certification.
 
@@ -1958,10 +2036,439 @@ class Database:
         if row is None or row["reason"] or row["payload_json"]!=json.dumps(receipt,sort_keys=True):
             raise RuntimeError("ENTRY_RETIREMENT_WITHOUT_FILL_UNPROVEN")
 
-    def _require_resolved_risk_ledger(self):
+    def r97_retained_commitment_view(self):
+        """One writer-locked read of retained entry obligations, not a release certificate.
+
+        Rebuild from immutable outbox plans and owned signed receipts/trades;
+        do not trust cached projections or sum a reservation and its fills twice.
+        Ambiguous exits retain the original filled commitments. Legacy or
+        incomplete evidence is reported separately and never authorizes risk.
+        """
+        import hashlib
+        from fractions import Fraction as F
+        from futures_entry_financial import entry_commitment, canonical_id, canonical_decimal
+        if not self._transaction_active:
+            raise RuntimeError('QUOTE_RISK_LEDGER_TRANSACTION_REQUIRED')
+        orders=[]; blockers=set(); known=F(0); legacy=F(0); retained=F(0)
+        # R98: enumerate durable owners and outbox evidence, not just live UI
+        # rows or symbol-scoped pointers. Closed is not a release certificate.
+        owners={r['campaign_id']:dict(r) for r in self.conn.execute('SELECT * FROM campaigns')}
+        from collections import defaultdict
+        # All rows are read under the existing BEGIN IMMEDIATE. No persistent
+        # cache and no cross-transaction reuse of an admission decision.
+        plans_by_owner={}; orphan_plan_budget=F(0); terminal_retained=F(0)
+        plans_by_symbol_client=defaultdict(list)
+        evidence_ids=defaultdict(set)
+        by_key={}; by_owner={}
+        for table in ('entry_financial_trades','entry_financial_state','retired_entry_orders','exit_financial_state','retired_financial_rechecks'):
+            keyed=defaultdict(list); owned=defaultdict(list)
+            for row in self.conn.execute(f'SELECT * FROM {table}'):
+                c=row['campaign_id']; cid=row['client_id']
+                keyed[c,cid].append(row); owned[c].append(row)
+                if c not in owners: blockers.add('R98_ORPHAN_FINANCIAL_OWNER:'+table+':'+c)
+                if table in ('entry_financial_trades','entry_financial_state','retired_entry_orders') and cid:
+                    evidence_ids[c].add(cid)
+            by_key[table]=keyed; by_owner[table]=owned
+        observations_by_key=defaultdict(list); late_events=defaultdict(list); allocation_unresolved=set()
+        for row in self.conn.execute("SELECT campaign_id,order_id,event,reason,payload_json FROM campaign_events WHERE event IN ('ENTRY_FILL_OBSERVATION','RETIRED_ENTRY_RECEIPT_CONFLICT','R97_EXIT_ALLOCATION_UNRESOLVED') ORDER BY id"):
+            c=row['campaign_id']; cid=row['order_id']
+            if row['event']=='ENTRY_FILL_OBSERVATION':
+                if cid:evidence_ids[c].add(cid)
+                observations_by_key[c,cid].append(row)
+            elif row['event']=='RETIRED_ENTRY_RECEIPT_CONFLICT': late_events[c,cid].append(row)
+            else: allocation_unresolved.add(c)
+        pointers={r['key']:r['value'] for r in self.conn.execute("SELECT key,value FROM bot_state WHERE key GLOB 'entry_client_order_id:*'")}
+        # Exit proofs share the trade-ID namespace. Do not treat a proven
+        # exit as an entry, but never hide a contradictory role assignment.
+        exit_orders=defaultdict(list)
+        for row in self.conn.execute("SELECT campaign_id,client_order_id,symbol,side,purpose,order_id FROM campaign_orders WHERE purpose IN ('PROTECTION','CAMPAIGN_TRAIL','CAMPAIGN_EXIT') ORDER BY id"):
+            exit_orders[row['campaign_id'],row['client_order_id']].append(row)
+
+        plan_keys=set()
+        for r in self.conn.execute("SELECT i.intent_id,i.symbol,i.side,i.client_order_id,i.purpose,e.payload_json FROM execution_intents i LEFT JOIN execution_events e ON i.intent_id=e.intent_id AND e.event='OUTBOX_PREPARED' WHERE i.purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON')"):
+            if r['payload_json'] is not None: plans_by_symbol_client[r['symbol'],r['client_order_id']].append(r)
+            try:
+                outer=json.loads(r['payload_json']); raw=outer['payload']; env=json.loads(raw); plan=env['intent']
+                if hashlib.sha256(raw.encode()).hexdigest()!=outer['sha256'] or env['schema']!='CAMPAIGN_INTENT_V1': raise ValueError('digest/schema')
+                if any(plan.get(k)!=r[k] for k in ('intent_id','symbol','side','client_order_id','purpose')): raise ValueError('identity')
+                c=plan['campaign_id']; cid=plan['client_order_id']; budget=F(canonical_decimal(str(plan['risk_quote']),positive=True))
+                if not c or not cid: raise ValueError('missing owner')
+                key=(c,cid)
+                if key in plan_keys: raise ValueError('duplicate plan')
+                plan_keys.add(key)
+                if c not in owners:
+                    orphan_plan_budget+=budget; blockers.add('R98_ORPHAN_PLAN:'+c+':'+cid)
+                else:
+                    plans_by_owner.setdefault(c,set()).add(cid)
+            except (ArithmeticError,ValueError,TypeError,KeyError,AttributeError) as exc:
+                blockers.add('R98_OUTBOX_UNPROVEN:'+str(r['intent_id'])+':'+str(exc))
+        for owner in owners.values():
+            c=owner['campaign_id']; symbol=owner['symbol']; side=owner['side']
+            terminal=owner['state'] in {'CLOSED','FLAT'}
+            try:
+                old=F(self._bounded_quote_decimal(owner['open_risk_quote']))+F(self._bounded_quote_decimal(owner['pending_risk_quote']))
+            except (ArithmeticError,ValueError,TypeError):
+                old=F(0); blockers.add('R98_LEGACY_AMOUNT_UNKNOWN:'+c)
+            legacy+=old; campaign_total=F(0)
+            ids=set(evidence_ids[c]); ids.update(plans_by_owner.get(c,set()))
+            for cid in list(ids):
+                exits=by_key['exit_financial_state'][c,cid]
+                if not exits: continue
+                roles=exit_orders[c,cid]
+                entry_evidence=((c,cid) in plan_keys or bool(observations_by_key[c,cid]) or
+                    bool(by_key['entry_financial_state'][c,cid]) or bool(by_key['retired_entry_orders'][c,cid]) or
+                    bool(plans_by_symbol_client[symbol,cid]))
+                trades=by_key['entry_financial_trades'][c,cid]
+                try:
+                    if len(exits)!=1 or entry_evidence or not roles: raise ValueError('ambiguous role')
+                    exit_row=exits[0]; receipt=json.loads(exit_row['receipt_json'])
+                    opposite='SELL' if side=='BUY' else 'BUY'
+                    if any(receipt.get(k)!=v for k,v in {'symbol':symbol,'side':opposite,'clientOrderId':cid}.items()):raise ValueError('exit receipt owner')
+                    if any(r['symbol']!=symbol or r['side']!=opposite or (r['order_id'] and str(r['order_id'])!=receipt['orderId']) for r in roles):raise ValueError('exit order owner')
+                    if any(t['account_id']!=exit_row['account_id'] or t['symbol']!=symbol or t['order_id']!=receipt['actualOrderId'] or json.loads(t['payload_json']).get('side')!=opposite for t in trades):raise ValueError('exit trade owner')
+                    ids.remove(cid)
+                except (ArithmeticError,ValueError,TypeError,KeyError,AttributeError):
+                    blockers.add('R99_EXIT_ENTRY_ROLE_UNPROVEN:'+c+':'+cid)
+            # A symbol may have a new campaign after an old one was retired.
+            # Attach the pointer only to its known owner; otherwise flag it.
+            pending_id=pointers.get('entry_client_order_id:'+symbol)
+            if pending_id and (c,pending_id) not in plan_keys:
+                if not terminal and not any(cid==pending_id for _,cid in plan_keys):
+                    blockers.add('R98_PENDING_POINTER_OWNER_UNPROVEN:'+symbol+':'+pending_id)
+                    ids.add(pending_id)
+                pending_id=None
+            if not ids and old: blockers.add('R97_LEGACY_COMMITMENT_UNPROVEN:'+c)
+            for cid in sorted(ids):
+                budget=None
+                try:
+                    plans=plans_by_symbol_client[symbol,cid]
+                    if len(plans)!=1: raise ValueError('plan count')
+                    row=plans[0]; outer=json.loads(row['payload_json']); raw=outer['payload']
+                    if hashlib.sha256(raw.encode()).hexdigest()!=outer['sha256']: raise ValueError('plan digest')
+                    envelope=json.loads(raw); plan=envelope['intent']
+                    if envelope.get('schema')!='CAMPAIGN_INTENT_V1' or any(plan.get(k)!=v for k,v in {'intent_id':row['intent_id'],'purpose':row['purpose'],'client_order_id':cid,'campaign_id':c,'symbol':symbol,'side':side}.items()): raise ValueError('plan owner')
+                    budget=F(canonical_decimal(str(plan['risk_quote']),positive=True))
+                    events=observations_by_key[c,cid]
+                    retired=next(iter(by_key['retired_entry_orders'][c,cid]),None)
+                    financial=next(iter(by_key['entry_financial_state'][c,cid]),None)
+                    stored=by_key['entry_financial_trades'][c,cid]
+                    if not events and not retired and not stored and not financial:
+                        part={'pending':budget,'filled':F(0),'total':budget,'blocker':'R97_PENDING_ORDER_OBSERVATION_UNPROVEN'}
+                    else:
+                        if retired and (retired['symbol']!=symbol or retired['side']!=side): raise ValueError('retired owner')
+                        receipts=[json.loads(r['payload_json']) for r in events]
+                        if retired: receipts.append(json.loads(retired['receipt_json']))
+                        if not receipts: raise ValueError('observation missing')
+                        if any(r.get('symbol')!=symbol or r.get('side')!=side or r.get('clientOrderId')!=cid for r in receipts): raise ValueError('receipt owner')
+                        receipt=receipts[-1];status=receipt['status']; conflict=any(r['reason'] for r in events)
+                        # A retired zero-fill certificate is superseded as a
+                        # risk-release witness by a contradictory late receipt.
+                        # Retain the immutable certificate, but don't treat it
+                        # as a current authoritative zero.
+                        late=late_events[c,cid]
+                        if late:
+                            conflict=True
+                            blockers.add('R98_RETIRED_ENTRY_RECEIPT_CONFLICT:'+cid)
+                            for item in late:
+                                try:
+                                    obs=json.loads(item['payload_json'])['observed']
+                                    if any(obs.get(k)!=v for k,v in {'symbol':symbol,'side':side,'clientOrderId':cid}.items()): raise ValueError('late receipt identity')
+                                    canonical_decimal(obs['executedQty'])
+                                    receipts.append(obs)
+                                except (ArithmeticError,ValueError,TypeError,KeyError,AttributeError):
+                                    blockers.add('R98_LATE_RECEIPT_UNPRICED:'+cid)
+                        observed=max(F(canonical_decimal(r['executedQty'])) for r in receipts)
+                        accounts={r['account_id'] for r in stored}
+                        if retired: accounts.add(retired['account_id'])
+                        if financial: accounts.add(financial['account_id'])
+                        if len(accounts)>1 or any(not a for a in accounts): raise ValueError('account binding')
+                        if retired and not observed and not stored and not conflict and status in {'CANCELED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'}:
+                            part={'pending':F(0),'filled':F(0),'total':F(0),'blocker':None}
+                        else:
+                            if not observed and not stored:
+                                part={'pending':budget,'filled':F(0),'total':budget,'blocker':'R97_PENDING_ORDER_OBSERVATION_UNPROVEN'}
+                            else:
+                                observed_receipt=max(receipts,key=lambda r:F(canonical_decimal(r['executedQty'])))
+                                oid=canonical_id(observed_receipt.get('actualOrderId') or observed_receipt['orderId'],positive=True)
+                                if any(r['symbol']!=symbol or r['order_id']!=oid for r in stored): raise ValueError('trade owner')
+                                # Only an owned retired order and complete financial certificate
+                                # may release a terminal remainder. A contradiction retains it.
+                                final=bool(retired and financial and not financial['reason'] and not conflict and json.loads(financial['receipt_json'])==receipt)
+                                if not final and status in {'FILLED','CANCELED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'}:status='UNKNOWN'
+                                signed=[json.loads(r['payload_json']) for r in stored]
+                                part=entry_commitment(symbol,side,oid,str(plan['quantity']),str(plan['risk_quote']),str(plan['invalidation_level']),status,observed_receipt['executedQty'],signed)
+                                if conflict:part['blocker']='ENTRY_FILL_PRIOR_CONFLICT_UNRESOLVED'
+                                if cid==pending_id:part['blocker']=part['blocker'] or 'ENTRY_TRADE_NONTERMINAL_RECONCILIATION_REQUIRED'
+                    if part['blocker']: blockers.add(part['blocker']+':'+cid)
+                    campaign_total+=part['total'];orders.append({'campaign_id':c,'client_id':cid,'pending':part['pending'],'filled':part['filled'],'total':part['total'],'blocker':part['blocker'],'lots':part.get('lots',[])})
+                except (ArithmeticError,ValueError,TypeError,KeyError,RuntimeError,AttributeError) as exc:
+                    blockers.add('R97_ENTRY_EVIDENCE_UNPROVEN:'+cid+':'+str(exc))
+                    if budget is not None:
+                        campaign_total+=budget
+                        orders.append({'campaign_id':c,'client_id':cid,'pending':budget,'filled':F(0),'total':budget,'blocker':'R98_UNCLASSIFIED_PLAN_BUDGET','lots':[]})
+            if c in allocation_unresolved:blockers.add('R97_TRANCHE_ALLOCATION_UNRESOLVED:'+c)
+            if campaign_total<old: blockers.add('R97_LEGACY_OR_UNRECONCILED_REMAINDER:'+c)
+            envelope=max(old,campaign_total)
+            if terminal and envelope:
+                terminal_retained+=envelope
+                blockers.add('R98_TERMINAL_RELEASE_UNQUALIFIED:'+c)
+            if any(not r['applied'] or r['reason'] for r in by_owner['exit_financial_state'][c]):
+                blockers.add('R98_EXIT_FINANCIAL_UNRESOLVED:'+c)
+            if any(r['reason'] for r in by_owner['retired_financial_rechecks'][c]):
+                blockers.add('R98_RETIRED_RECHECK_UNRESOLVED:'+c)
+            known+=campaign_total;retained+=envelope
+        retained+=orphan_plan_budget
+        return {'orders':orders,'known':known,'legacy':legacy,'retained':retained,
+                'terminal_retained':terminal_retained,'orphan_plan_budget':orphan_plan_budget,
+                'blockers':sorted(blockers)}
+
+    def _r99_closure_source(self, campaign_id):
+        """Versioned contents of the existing financial journal, not a new ledger."""
+        import hashlib
+        if not self._transaction_active:
+            raise RuntimeError('QUOTE_RISK_LEDGER_TRANSACTION_REQUIRED')
+        owner=self.get_campaign(campaign_id)
+        if owner is None: raise ValueError('owner missing')
+        data={'owner':dict(owner)}
+        for table in ('entry_financial_trades','entry_financial_state','retired_entry_orders','exit_financial_state','retired_financial_rechecks','campaign_orders','campaign_events'):
+            sql=f'SELECT * FROM {table} WHERE campaign_id=?'
+            if table=='campaign_events':sql+=" AND event NOT IN ('R99_CLOSURE_WITNESS','R100_RECONCILIATION_CERTIFICATE')"
+            data[table]=sorted((dict(r) for r in self.conn.execute(sql,(campaign_id,))),key=lambda r:json.dumps(r,sort_keys=True))
+        data['outbox']=[dict(r) for r in self.conn.execute("SELECT i.intent_id,i.status,i.client_order_id,i.purpose,e.payload_json FROM execution_intents i LEFT JOIN execution_events e ON i.intent_id=e.intent_id AND e.event='OUTBOX_PREPARED' WHERE i.symbol=? AND i.purpose IN ('CAMPAIGN_ENTRY','CAMPAIGN_ADD_ON') ORDER BY i.intent_id,e.id",(owner['symbol'],))]
+        # Binding and unresolved symbol-scoped flags are part of the proof.
+        keys=['financial_account_binding_v1','financial_account_binding_conflict']+[p+owner['symbol'] for p in ('entry_client_order_id:','entry_fill_audit:','entry_fill_conflict:','exit_client_order_id:','exit_financial_conflict:','position_state:')]
+        data['state']={k:self.state_get(k) for k in keys}
+        account_ids={r['account_id'] for t in ('entry_financial_state','exit_financial_state','retired_entry_orders') for r in data[t]}
+        for table in ('account_income_windows','account_income_postings','account_income_anomalies','account_wallet_reconciliation'):
+            data[table]=sorted((dict(r) for aid in sorted(account_ids) for r in self.conn.execute(f'SELECT * FROM {table} WHERE account_id=?',(aid,))),key=lambda r:json.dumps(r,sort_keys=True))
+        digest=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+        return data,digest
+
+    def record_r99_closure_witness(self, campaign_id, flat_observation):
+        """Persist a historical exposure closure witness, never a release permit.
+
+        Quantity and fees are rederived from the existing certified signed pages.
+        Account-level income does not prove campaign-level funding completeness.
+        The flat observation is supplied by the existing signed read at final exit.
+        """
+        import hashlib
+        from fractions import Fraction as F
+        from collections import defaultdict
+        from futures_entry_financial import evaluate_trade_page
+        source,digest=self._r99_closure_source(campaign_id)
+        owner=source['owner']; symbol=owner['symbol']; side=owner['side']; opposite='SELL' if side=='BUY' else 'BUY'
+        errors=[]; entry=F(0); closed=F(0); fees=defaultdict(F); pnl=F(0); sequence=[]; page_ids=[]
+        try:
+            if owner['state']!='CLOSED' or F(str(owner['position_qty']))!=0:raise ValueError('local closure')
+            if flat_observation.get('symbol')!=symbol or flat_observation.get('positionSide')!='BOTH' or F(str(flat_observation['positionAmt']))!=0:raise ValueError('flat observation')
+            binding=json.loads(source['state']['financial_account_binding_v1']); aid=binding['ledger_account_id']
+            if not aid or any(v is not None for k,v in source['state'].items() if k not in ('financial_account_binding_v1','position_state:'+symbol)):raise ValueError('account or unresolved pointer')
+            if any(r['reason'] for r in source['retired_financial_rechecks']):raise ValueError('retired reconciliation')
+            if any(r['reason'] and r['event'] in ('RETIRED_ENTRY_RECEIPT_CONFLICT','RETIRED_ENTRY_TRADE_RECHECK','EXIT_TRADE_APPLIED_PROOF_CONFLICT','RETIRED_FINANCIAL_RECHECK') for r in source['campaign_events']):raise ValueError('historical conflict')
+            plans={}
+            for row in source['outbox']:
+                outer=json.loads(row['payload_json']); raw=outer['payload']; env=json.loads(raw); plan=env['intent']
+                if hashlib.sha256(raw.encode()).hexdigest()!=outer['sha256'] or env['schema']!='CAMPAIGN_INTENT_V1':raise ValueError('plan digest')
+                if plan.get('campaign_id')!=campaign_id:continue
+                cid=plan['client_order_id']
+                if cid in plans or any(plan.get(k)!=row[k] for k in ('intent_id','purpose','client_order_id')) or plan['symbol']!=symbol or plan['side']!=side:raise ValueError('plan identity')
+                plans[cid]=plan
+            retired={r['client_id']:r for r in source['retired_entry_orders']}
+            entries={r['client_id']:r for r in source['entry_financial_state']}
+            exits={r['client_id']:r for r in source['exit_financial_state']}
+            if not plans or set(plans)!=set(retired) or set(entries)-set(plans) or set(exits)&set(plans):raise ValueError('plan coverage')
+            seen=set()
+            for cid,r in retired.items():
+                receipt=json.loads(r['receipt_json']); qty=F(receipt['executedQty'])
+                if r['account_id']!=aid or r['symbol']!=symbol or r['side']!=side or receipt['symbol']!=symbol or receipt['side']!=side or receipt['clientOrderId']!=cid:raise ValueError('retired owner')
+                if receipt['status'] not in {'FILLED','CANCELED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'}:raise ValueError('nonterminal entry')
+                if qty==0:
+                    if receipt['status']=='FILLED' or cid in entries or any(t['client_id']==cid for t in source['entry_financial_trades']):raise ValueError('zero receipt conflict')
+                    page_ids.append({'role':'ENTRY_ZERO','client_id':cid,'receipt':receipt});continue
+                if cid not in entries or json.loads(entries[cid]['receipt_json'])!=receipt:raise ValueError('entry receipt mismatch')
+            for role,rows,expected_side in (('ENTRY',entries,side),('EXIT',exits,opposite)):
+                for cid,r in sorted(rows.items()):
+                    receipt=json.loads(r['receipt_json']); proof=json.loads(r['proof_json']); oid=receipt.get('actualOrderId') or receipt['orderId']
+                    if r['reason'] or r['account_id']!=aid or (role=='EXIT' and not r['applied']):raise ValueError('uncertified page')
+                    if any(receipt.get(k)!=v for k,v in {'symbol':symbol,'side':expected_side,'clientOrderId':cid}.items()):raise ValueError('page owner')
+                    if role=='EXIT' and not any(o['client_order_id']==cid and o['symbol']==symbol and o['side']==opposite and o['purpose'] in {'PROTECTION','CAMPAIGN_TRAIL','CAMPAIGN_EXIT'} and str(o['order_id'] or receipt['orderId'])==receipt['orderId'] for o in source['campaign_orders']):raise ValueError('exit owner')
+                    stored=[t for t in source['entry_financial_trades'] if t['client_id']==cid]
+                    if any(t['account_id']!=aid or t['symbol']!=symbol or t['order_id']!=oid for t in stored):raise ValueError('trade owner')
+                    raw=[json.loads(t['payload_json']) for t in stored]
+                    accepted,reason,totals=evaluate_trade_page(symbol,expected_side,oid,receipt['executedQty'],raw,[])
+                    if reason or proof!={'schema':role+'_TRADE_PAGE_V1','account_id':aid,'receipt':receipt,'totals':totals,'trades':accepted}:raise ValueError('page digest mismatch')
+                    page_ids.append({'role':role,'client_id':cid,'receipt':receipt,'trade_ids':totals['trade_ids']})
+                    for t in accepted:
+                        if t['id'] in seen:raise ValueError('duplicate trade')
+                        seen.add(t['id']); q=F(t['qty']); sequence.append((int(t['time']),role,t['id'],q))
+                        fees[t['commissionAsset']]+=F(t['commission']);pnl+=F(t['realizedPnl'])
+                        if role=='ENTRY':entry+=q
+                        else:closed+=q
+            if len(seen)!=len(source['entry_financial_trades']) or entry<=0 or entry!=closed:raise ValueError('quantity coverage')
+            # Time ties with opposite roles require a proven sequence; do not
+            # invent a chronological ordering from lexicographic IDs.
+            by_time=defaultdict(set)
+            for stamp,role,_,_ in sequence:by_time[stamp].add(role)
+            if any(len(x)>1 for x in by_time.values()):raise ValueError('ambiguous sequence')
+            remaining=F(0)
+            for _,role,_,q in sorted(sequence):
+                remaining+=q if role=='ENTRY' else -q
+                if remaining<0:raise ValueError('exit before entry')
+        except (ValueError,TypeError,ArithmeticError,KeyError,AttributeError,RuntimeError) as exc:
+            errors.append(str(exc))
+        cert={'schema':'R99_CLOSURE_WITNESS_V1','campaign_id':campaign_id,'campaign_revision':owner['state_revision'],'source_sha256':digest,
+              'flat_observation':{k:flat_observation.get(k) for k in ('symbol','positionSide','positionAmt')},
+              'quantity_closed':not errors,'entry_quantity':str(entry),'exit_quantity':str(closed),
+              'fees_by_asset':{k:str(v) for k,v in sorted(fees.items())},'realized_pnl_before_fees':str(pnl),'pages':page_ids,
+              'sequence':[[ms,role,tid,str(q)] for ms,role,tid,q in sorted(sequence)],'funding_status':'UNVERIFIED',
+              'release_authorized':False,'blockers':errors+['CAMPAIGN_FUNDING_COMPLETENESS_UNPROVEN','RELEASE_POLICY_NOT_APPROVED']}
+        cert['witness_sha256']=hashlib.sha256(json.dumps(cert,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+        text=json.dumps(cert,sort_keys=True)
+        if not self.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='R99_CLOSURE_WITNESS' AND payload_json=?",(campaign_id,text)).fetchone():
+            self.log_campaign_event(campaign_id,'R99_CLOSURE_WITNESS',reason='HISTORICAL_ONLY' if not errors else 'UNPROVEN',payload=cert)
+        return cert
+
+    def r99_closure_witness_status(self,campaign_id):
+        """A historical witness cannot silently authorize a later state."""
+        import hashlib
+        _,digest=self._r99_closure_source(campaign_id)
+        row=self.conn.execute("SELECT payload_json FROM campaign_events WHERE campaign_id=? AND event='R99_CLOSURE_WITNESS' ORDER BY id DESC LIMIT 1",(campaign_id,)).fetchone()
+        if not row:return 'MISSING'
+        try:
+            cert=json.loads(row[0]); checksum=cert.pop('witness_sha256')
+            if checksum!=hashlib.sha256(json.dumps(cert,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest():return 'UNPROVEN'
+            if cert['campaign_id']!=campaign_id or cert['schema']!='R99_CLOSURE_WITNESS_V1' or cert['release_authorized'] is not False:return 'UNPROVEN'
+            if cert['source_sha256']!=digest:return 'STALE_OR_CONTRADICTORY'
+            return 'CURRENT_HISTORICAL_WITNESS' if cert['quantity_closed'] is True else 'UNPROVEN'
+        except (ValueError,TypeError,KeyError,AttributeError):return 'UNPROVEN'
+
+    def _r100_certificate_source(self,campaign_id):
+        """Versioned account and order evidence for the existing closure journal.
+
+        Keep the R99 digest contract separate so old witnesses remain readable.
+        Account history can invalidate a certificate but does not establish that
+        an income amount belongs to one named entry tranche.
+        """
+        import hashlib
+        source,r99_digest=self._r99_closure_source(campaign_id)
+        account_ids={r['account_id'] for t in ('entry_financial_state','exit_financial_state','retired_entry_orders') for r in source[t]}
+        source['account_wallet_reconciliation_events']=sorted((dict(r) for aid in sorted(account_ids) for r in self.conn.execute('SELECT * FROM account_wallet_reconciliation_events WHERE account_id=?',(aid,))),key=lambda r:json.dumps(r,sort_keys=True))
+        # Other owners of the same symbol matter even if a local campaign is closed.
+        # A local timestamp is not an authoritative exchange exposure interval.
+        source['other_symbol_owners']=[dict(r) for r in self.conn.execute('SELECT campaign_id,state,state_revision FROM campaigns WHERE symbol=? AND campaign_id!=? ORDER BY campaign_id',(source['owner']['symbol'],campaign_id))]
+        digest=hashlib.sha256(json.dumps(source,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+        return source,r99_digest,digest
+
+    def record_r100_reconciliation_certificate(self,campaign_id,flat_observation,observed_at_ms):
+        """Extend the existing closure witness, not a financial-release authority.
+
+        The caller must supply a fresh signed flat observation from the existing
+        runtime. The local observed timestamp is not an exchange execution time.
+        Known signed fill arithmetic and economic-time income candidates are
+        separated from account completeness and owner-approved release.
+        """
+        import hashlib
+        from fractions import Fraction as F
+        from collections import defaultdict
+        if not self._transaction_active:raise RuntimeError('RECONCILIATION_CERTIFICATE_TRANSACTION_REQUIRED')
+        if type(observed_at_ms) is not int or observed_at_ms<=0:raise ValueError('observation time')
+        witness=self.record_r99_closure_witness(campaign_id,flat_observation)
+        source,r99_digest,digest=self._r100_certificate_source(campaign_id)
+        owner=source['owner']; symbol=owner['symbol']
+        blockers=list(witness['blockers']); fill_rows=[]; income=[]; covered=False; candidate=defaultdict(F)
+        quantities={'ENTRY':F(0),'EXIT':F(0)}; notional={'ENTRY':F(0),'EXIT':F(0)}
+        if witness['quantity_closed'] and witness['source_sha256']==r99_digest:
+            roles={p['client_id']:p['role'] for p in witness['pages']}
+            plans={}
+            for row in source['outbox']:
+                plan=json.loads(json.loads(row['payload_json'])['payload'])['intent']
+                if plan.get('campaign_id')==campaign_id:plans[plan['client_order_id']]=plan
+            for row in source['entry_financial_trades']:
+                t=json.loads(row['payload_json']);cid=row['client_id'];role=roles[cid]
+                q=F(t['qty']);price=F(t['price']);quantities[role]+=q;notional[role]+=q*price
+                # Entry order grouping is proven; exit-to-entry tranche identity is not.
+                fill_rows.append({'role':role,'client_id':cid,'order_id':t['orderId'],'trade_id':t['id'],
+                    'economic_ms':int(t['time']),'quantity':str(q),'price':str(price),
+                    'commission':t['commission'],'commission_asset':t['commissionAsset'],'realized_pnl':t['realizedPnl'],
+                    'entry_intent_id':plans[cid]['intent_id'] if role=='ENTRY' else None,
+                    'signal_id':plans[cid]['signal_id'] if role=='ENTRY' else None,
+                    'exit_tranche_attribution':'UNPROVEN' if role=='EXIT' else 'NOT_APPLICABLE'})
+            fill_rows.sort(key=lambda t:(t['economic_ms'],t['trade_id']))
+            stamps={t['economic_ms'] for t in fill_rows};first=min(stamps);last=max(stamps)
+            # Coverage is inclusive and must be gap-free. Even a recorded clean
+            # income window is not a permanent guarantee against late events.
+            end=first-1
+            for w in sorted(source['account_income_windows'],key=lambda x:(x['start_ms'],x['end_ms'])):
+                if w['reason'] or w['end_ms']<first or w['start_ms']>last:continue
+                if w['start_ms']<=end+1:end=max(end,w['end_ms'])
+            covered=end>=last
+            if not covered:blockers.append('CAMPAIGN_INCOME_WINDOW_COVERAGE_UNPROVEN')
+            if any(w['reason'] and w['start_ms']<=last and w['end_ms']>=first for w in source['account_income_windows']) or any(w['start_ms']<=last and w['end_ms']>=first for w in source['account_income_anomalies']):
+                blockers.append('CAMPAIGN_INCOME_WINDOW_CONFLICT')
+            if source['other_symbol_owners']:blockers.append('OTHER_SYMBOL_CAMPAIGN_EXPOSURE_UNPROVEN')
+            for row in source['account_income_postings']:
+                t=json.loads(row['payload_json'])
+                if t['incomeType']!='FUNDING_FEE' or t['symbol'] not in (symbol,''):continue
+                stamp=int(t['time']);q=None
+                if t['symbol']=='':kind='SYMBOL_UNATTRIBUTED'
+                elif stamp in stamps:kind='EXECUTION_TIME_TIE_UNRESOLVED'
+                else:
+                    q=sum((F(x['quantity'])*(1 if x['role']=='ENTRY' else -1) for x in fill_rows if x['economic_ms']<stamp),F(0))
+                    kind='OPEN_POSITION_CANDIDATE' if q>0 else 'OUTSIDE_PROVEN_POSITION'
+                    if q>0:candidate[t['asset']]+=F(t['income'])
+                income.append({'transaction_id':t['tranId'],'economic_ms':stamp,'symbol':t['symbol'],'asset':t['asset'],
+                    'amount':t['income'],'position_qty_before':None if q is None else str(q),'classification':kind,
+                    'campaign_attribution':'UNPROVEN','observation_ms':None})
+            if any(i['classification'] in ('EXECUTION_TIME_TIE_UNRESOLVED','SYMBOL_UNATTRIBUTED') for i in income):blockers.append('FUNDING_ATTRIBUTION_AMBIGUOUS')
+        else:blockers.append('SIGNED_FILL_ARITHMETIC_UNPROVEN')
+        cert={'schema':'R100_RECONCILIATION_CERTIFICATE_V1','campaign_id':campaign_id,'symbol':symbol,'side':owner['side'],
+            'financial_revision':owner['state_revision'],'source_sha256':digest,'closure_witness_sha256':witness['witness_sha256'],
+            'observation_ms_local':observed_at_ms,'flat_observation':witness['flat_observation'],
+            'exposure_closed':witness['quantity_closed'],'signed_fill_arithmetic':'PROVEN' if witness['quantity_closed'] else 'UNPROVEN',
+            'campaign_financial_finalization':'UNVERIFIED','financial_event_completeness':'UNVERIFIED','release_authorized':False,
+            'quantity_by_role':{k:str(v) for k,v in quantities.items()},'notional_by_role':{k:str(v) for k,v in notional.items()},
+            'average_price_by_role':{k:str(notional[k]/v) if v else None for k,v in quantities.items()},
+            'fees_by_asset':witness['fees_by_asset'],'realized_pnl_before_fees':witness['realized_pnl_before_fees'],
+            'signed_fills':fill_rows,'order_pages':witness['pages'],'funding_observed_window_covered':covered,
+            'funding_candidates':sorted(income,key=lambda t:(t['economic_ms'],t['transaction_id'])),
+            'funding_candidate_sum_by_asset':{k:str(v) for k,v in sorted(candidate.items())},
+            'funding_final_attribution':'UNPROVEN','blockers':sorted(set(blockers))}
+        # Do not let a local persistence timestamp impersonate an exchange clock.
+        # The existing campaign_events row has its own SQLite creation timestamp.
+        cert['certificate_sha256']=hashlib.sha256(json.dumps(cert,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+        text=json.dumps(cert,sort_keys=True)
+        if not self.conn.execute("SELECT 1 FROM campaign_events WHERE campaign_id=? AND event='R100_RECONCILIATION_CERTIFICATE' AND payload_json=?",(campaign_id,text)).fetchone():
+            self.log_campaign_event(campaign_id,'R100_RECONCILIATION_CERTIFICATE',reason='HISTORICAL_ONLY_NO_RELEASE',payload=cert)
+        return cert
+
+    def r100_reconciliation_certificate_status(self,campaign_id):
+        import hashlib
+        _,_,digest=self._r100_certificate_source(campaign_id)
+        row=self.conn.execute("SELECT payload_json FROM campaign_events WHERE campaign_id=? AND event='R100_RECONCILIATION_CERTIFICATE' ORDER BY id DESC LIMIT 1",(campaign_id,)).fetchone()
+        if not row:return 'MISSING'
+        try:
+            cert=json.loads(row[0]);checksum=cert.pop('certificate_sha256')
+            if checksum!=hashlib.sha256(json.dumps(cert,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest():return 'UNPROVEN'
+            if cert['campaign_id']!=campaign_id or cert['schema']!='R100_RECONCILIATION_CERTIFICATE_V1' or cert['release_authorized'] is not False:return 'UNPROVEN'
+            if cert['source_sha256']!=digest:return 'STALE_OR_CONTRADICTORY'
+            if self.r99_closure_witness_status(campaign_id)!='CURRENT_HISTORICAL_WITNESS':return 'UNPROVEN'
+            witness_row=self.conn.execute("SELECT payload_json FROM campaign_events WHERE campaign_id=? AND event='R99_CLOSURE_WITNESS' ORDER BY id DESC LIMIT 1",(campaign_id,)).fetchone()
+            if cert['closure_witness_sha256']!=json.loads(witness_row[0])['witness_sha256']:return 'STALE_OR_CONTRADICTORY'
+            return 'CURRENT_HISTORICAL_CERTIFICATE_NO_RELEASE' if cert['exposure_closed'] is True else 'UNPROVEN'
+        except (ValueError,TypeError,KeyError,AttributeError):return 'UNPROVEN'
+
+    def _require_resolved_risk_ledger(self, equity=None, portfolio_limit=None):
         """Called under BEGIN IMMEDIATE; uncertainty is not available risk."""
         if not self._transaction_active:
             raise RuntimeError("QUOTE_RISK_LEDGER_TRANSACTION_REQUIRED")
+        if self.state_get('r96_incremental_research') is not None:
+            from fractions import Fraction
+            view=self.r97_retained_commitment_view()
+            if equity is not None and portfolio_limit is not None and view['retained']>Fraction(equity)*Fraction(portfolio_limit):
+                raise RuntimeError('R97_EXACT_PORTFOLIO_CAP')
+            # Even a complete retained-entry view does not prove exit allocation,
+            # cross-store recovery, account equity freshness or owner approval.
+            raise RuntimeError('R96_EXACT_LEDGER_RESEARCH_NO_NEW_RISK')
         if self.conn.execute("SELECT 1 FROM bot_state WHERE key GLOB 'entry_fill_audit:*' "
                              "OR key GLOB 'entry_fill_conflict:*' OR key GLOB 'exit_client_order_id:*' "
                              "OR key GLOB 'exit_financial_conflict:*' LIMIT 1").fetchone():
@@ -1995,9 +2502,40 @@ class Database:
                 raise RuntimeError("PORTFOLIO_RISK_LEDGER_UNPROVEN") from exc
             yield row, opened, pending
 
+    def _require_current_dispatch_evidence(self, intent, expected_revision):
+        """Called in the same writer snapshot as the final quote-risk fence.
+
+        A conflict cannot prove that *another* writer never sent the order.
+        Consequently the caller must reconcile, not retire the reservation.
+        This is not a distributed transaction with the exchange.
+        """
+        import hashlib
+        from dataclasses import asdict
+        if not self._transaction_active:
+            raise DispatchEvidenceConflict('DISPATCH_EVIDENCE_CHANGED:TRANSACTION_REQUIRED')
+        try:
+            row=self.conn.execute('SELECT * FROM execution_intents WHERE intent_id=?',(intent.intent_id,)).fetchone()
+            if row is None or row['status']!='DISPATCHING':raise ValueError('STATUS')
+            if any(row[k]!=getattr(intent,k) for k in ('symbol','side','order_type','purpose','client_order_id','hypothesis_id')):raise ValueError('IDENTITY')
+            if row['required_context_versions_json']!=json.dumps(dict(intent.required_context_versions),sort_keys=True) or row['invalidation_level']!=float(intent.invalidation_level or 0):raise ValueError('CONTEXT')
+            events=self.conn.execute("SELECT payload_json FROM execution_events WHERE intent_id=? AND event='OUTBOX_PREPARED'",(intent.intent_id,)).fetchall()
+            if len(events)!=1:raise ValueError('OUTBOX_COUNT')
+            outer=json.loads(events[0][0]);raw=outer['payload'];digest=hashlib.sha256(raw.encode()).hexdigest()
+            if digest!=outer['sha256']:raise ValueError('OUTBOX_DIGEST')
+            env=json.loads(raw)
+            if env.get('schema')!='CAMPAIGN_INTENT_V1' or env['intent']!=json.loads(json.dumps(asdict(intent),allow_nan=False)):raise ValueError('PLAN')
+            owner=self.get_campaign(intent.campaign_id)
+            if owner is None or owner['state_revision']!=expected_revision or owner['symbol']!=intent.symbol or owner['side']!=intent.side or owner['state']!=('ENTRY_PENDING' if intent.purpose=='CAMPAIGN_ENTRY' else 'ADD_ON_PENDING'):raise ValueError('OWNER_REVISION_OR_STATE')
+            tags=json.loads(owner['tags_json'] or '{}')
+            if tags.get('pending_order_client_id')!=intent.client_order_id or self.state_get('entry_client_order_id:'+intent.symbol)!=intent.client_order_id:raise ValueError('OWNER_POINTER')
+            if Decimal(str(env['trigger_price']))!=Decimal(str(tags['pending_order_trigger'])) or Decimal(str(intent.quantity))!=Decimal(str(tags['pending_order_quantity'])) or Decimal(str(intent.capital_reserved_quote))!=Decimal(str(owner['capital_reserved_quote'])):raise ValueError('OWNER_PLAN')
+            return digest
+        except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError) as exc:
+            raise DispatchEvidenceConflict('DISPATCH_EVIDENCE_CHANGED:'+str(exc)) from exc
+
     def require_campaign_quote_risk(self, *, campaign_id, reservation_id, expected_pending_quote,
                                     equity_quote, portfolio_limit_pct, campaign_limit_pct,
-                                    entry_limit_pct, intent_id=None):
+                                    entry_limit_pct, intent_id=None, dispatch_intent=None, expected_revision=None):
         """Revalidate committed USDT liabilities against ONE signed equity basis.
 
         The caller supplies a short-lived authenticated observation. This
@@ -2018,7 +2556,15 @@ class Database:
         expected = number(expected_pending_quote, positive=True)
         with self.transaction(), localcontext() as ctx:
             ctx.prec = 1000  # exact sum/product of finite binary64 representations
-            self._require_resolved_risk_ledger()
+            dispatch_digest=None
+            if dispatch_intent is not None:
+                if (dispatch_intent.intent_id!=intent_id or dispatch_intent.campaign_id!=campaign_id or
+                    dispatch_intent.client_order_id!=reservation_id):
+                    raise DispatchEvidenceConflict('DISPATCH_EVIDENCE_CHANGED:FENCE_ARGUMENTS')
+                dispatch_digest=self._require_current_dispatch_evidence(dispatch_intent,expected_revision)
+                if any(str(self.state_get(flag,'false')).strip().lower() not in {'false','0',''} for flag in ('kill_switch_latched','entry_admission_paused')):
+                    raise RuntimeError('QUOTE_RISK_LEDGER_ADMISSION_REVOKED')
+            self._require_resolved_risk_ledger(equity,portfolio_limit)
             total = Decimal(0)
             target = None
             for row, opened, pending in self._quote_risk_rows_exact():
@@ -2041,6 +2587,8 @@ class Database:
                      "campaign_id": campaign_id, "equity_usdt": str(equity),
                      "pending_usdt": str(expected), "campaign_usdt": str(target),
                      "portfolio_usdt": str(total), "portfolio_cap_usdt": str(equity * portfolio_limit)}
+            if dispatch_digest is not None:
+                proof.update({'dispatch_outbox_sha256':dispatch_digest,'dispatch_campaign_revision':expected_revision,'dispatch_status':'DISPATCHING'})
             if intent_id is not None:
                 self.save_execution_event(intent_id, "QUOTE_RISK_REVALIDATED", proof)
             return proof
@@ -2102,6 +2650,10 @@ class Database:
                 old_open, old_pending = float(previous["open_risk_quote"]), float(previous["pending_risk_quote"])
                 if not all(math.isfinite(x) and x >= 0 for x in (old_open, old_pending)):
                     raise RuntimeError("PORTFOLIO_RISK_RESERVATION_AMOUNT_INVALID")
+            # A retry receipt is not authority to bypass a newly latched
+            # research reconciliation fence or an increased exact obligation.
+            if self.state_get('r96_incremental_research') is not None:
+                self._require_resolved_risk_ledger(equity_exact,limit_exact)
             prior_event = self.conn.execute(
                 "SELECT payload_json FROM campaign_events "
                 "WHERE campaign_id=? AND event='RESERVE' AND order_id=? LIMIT 1",
@@ -2120,6 +2672,13 @@ class Database:
                         or old_open != new_open or old_pending != new_pending
                         or not math.isfinite(prior_risk) or abs(prior_risk - new_risk) > tolerance):
                     raise RuntimeError("PORTFOLIO_RISK_RESERVATION_IDEMPOTENCY_CONFLICT")
+                # A durable receipt identifies an existing reservation, not
+                # permission to dispatch against a newer equity/recovery state.
+                # Revalidate under this same writer lock, without adding risk.
+                self._require_resolved_risk_ledger(equity_exact,limit_exact)
+                current_total=sum((a+b for _,a,b in self._quote_risk_rows_exact()),Decimal(0))
+                if current_total>equity_exact*limit_exact:
+                    raise RuntimeError("PORTFOLIO_RISK_RESERVATION_EXCEEDED:RETRY_CURRENT_CAP")
                 return prior_payload
             # A different order ID must never implicitly replace an order whose
             # exchange terminal outcome has not yet been consumed by recovery.

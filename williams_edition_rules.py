@@ -4,6 +4,7 @@ NTD PDF103-111: Balance Line (base +1/+2, adverse zone doubles).
 Course PDF61-72/86-92: Hump leverage, Thumb fingers, two-fractal stop,
 and the higher-frame two-bar Air Bag. Volumes are explicit kline proxies.
 """
+from williams_exact_oscillators import bar_oscillators
 from dataclasses import dataclass, field
 from math import isfinite
 from decimal import Decimal, InvalidOperation
@@ -301,13 +302,11 @@ def course_rhythm(bars):
     twr="UP" if fast>max(medium,slow) else "DOWN" if fast<min(medium,slow) else "NEUTRAL"
     # Course Level II p14/PDF45: trading side is 5/34 versus its SMA(5).
     # The direction of the latest AO bar is a different rhythm observation.
-    momentum="UNKNOWN";signal=None;oscillator=fast-slow
+    osc=bar_oscillators(bars)
+    momentum="UNKNOWN";signal=None;oscillator=osc.ao[-1]
     if len(bars)>=38:
-        recent=[]
-        for end in range(len(bars)-5,len(bars)):
-            recent.append(sum(mids[end-4:end+1])/5-sum(mids[end-33:end+1])/34)
-        signal=sum(recent)/5
-        momentum="UP" if oscillator>signal else "DOWN" if oscillator<signal else "NEUTRAL"
+        signal=osc.signal[-1]
+        momentum="UP" if osc.ac[-1]>0 else "DOWN" if osc.ac[-1]<0 else "NEUTRAL"
     return {"twr":twr,"momentum":momentum,"momentum_basis":"OSCILLATOR_VS_SIGNAL_SMA5",
             "oscillator":oscillator,"signal":signal}
 

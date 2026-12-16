@@ -1359,7 +1359,7 @@ def test_verified_book_editions_are_available_but_unknown_profile_is_blocked():
 def test_python_protection_proof_requires_explicit_exchange_semantics():
     class Cursor:
         def fetchone(self):
-            return {"campaign_id": "C1", "purpose": "PROTECTION"}
+            return {"campaign_id": "C1", "purpose": "PROTECTION", "order_id": "algo:7"}
 
     class Connection:
         def execute(self, *_args, **_kwargs):
@@ -1373,13 +1373,13 @@ def test_python_protection_proof_requires_explicit_exchange_semantics():
     )
     valid = {
         "symbol": "BTCUSDT", "side": "SELL", "type": "STOP_MARKET", "status": "NEW",
-        "clientOrderId": "STOP-1", "stopPrice": "95", "positionSide": "BOTH",
+        "clientOrderId": "STOP-1", "orderId": "algo:7", "stopPrice": "95", "positionSide": "BOTH",
         "workingType": "MARK_PRICE", "priceProtect": False,
         "closePosition": True, "reduceOnly": False,
     }
     assert FuturesWilliamsRuntime._protection_matches(runtime, campaign, valid)
 
-    for missing in ("positionSide", "workingType", "priceProtect", "closePosition"):
+    for missing in ("orderId", "positionSide", "workingType", "priceProtect", "closePosition"):
         incomplete = dict(valid)
         incomplete.pop(missing)
         if missing == "closePosition":
@@ -1387,6 +1387,7 @@ def test_python_protection_proof_requires_explicit_exchange_semantics():
             incomplete["origQty"] = "1"
         assert not FuturesWilliamsRuntime._protection_matches(runtime, campaign, incomplete), missing
 
+    assert not FuturesWilliamsRuntime._protection_matches(runtime, campaign, dict(valid, orderId="algo:8"))
     wrong_working_type = dict(valid, workingType="CONTRACT_PRICE")
     assert not FuturesWilliamsRuntime._protection_matches(runtime, campaign, wrong_working_type)
     price_protected = dict(valid, priceProtect=True)

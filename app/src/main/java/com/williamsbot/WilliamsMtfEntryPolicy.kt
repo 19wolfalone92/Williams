@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 
-internal const val WILLIAMS_H1_MS = 3_600_000L
 internal const val WILLIAMS_M15_MS = 900_000L
 internal const val WILLIAMS_MTF_ENTRY_MODE = "H1_CONTEXT_M15_FRACTAL"
 

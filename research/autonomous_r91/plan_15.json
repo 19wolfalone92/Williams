@@ -1,0 +1,173 @@
+{
+  "schema": "WILLIAMS_RESEARCH_PLAN_V1",
+  "source_tree": "f8cc9581f28883131fb42b11f6d3eafad5fc5aad",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "ADAUSDT",
+    "LINKUSDT",
+    "AVAXUSDT",
+    "LTCUSDT",
+    "SUIUSDT",
+    "NEARUSDT",
+    "DOTUSDT",
+    "TRXUSDT",
+    "BCHUSDT"
+  ],
+  "warmup_start_utc": "2024-03-01T00:00:00Z",
+  "start_utc": "2026-09-01T00:00:00Z",
+  "split_utc": "2026-10-01T00:00:00Z",
+  "end_exclusive_utc": "2026-11-01T00:00:00Z",
+  "wallet_usdt": 5000,
+  "fee_per_side": 0.0005,
+  "slippage_per_side": 0.0005,
+  "trail_bars": 5,
+  "experiments": [
+    {
+      "id": "U",
+      "opposite_policy": "U",
+      "intrabar_policy": "ENTRY_FIRST"
+    },
+    {
+      "id": "T",
+      "opposite_policy": "T",
+      "intrabar_policy": "ENTRY_FIRST"
+    },
+    {
+      "id": "U_REPEAT",
+      "opposite_policy": "U",
+      "intrabar_policy": "ENTRY_FIRST"
+    }
+  ],
+  "max_workers": 4,
+  "max_experiments": 3,
+  "runtime_budget_seconds": 480,
+  "source_bundles": {
+    "Williams_R85_historical_originals_part1.zip": "eee0f11f14ec4ae7c1608fdee4d32a2e22422ba1c41ebcc42e109f1119c790dc",
+    "Williams_R85_historical_originals_part3.zip": "f172be05770611ff7147ff0d3efb56c09182b4c7c1632bda9b75f6f668628f03",
+    "Williams_R85_historical_originals_part2.zip": "67c1b35ed3beb82b431caa9eee2c02850460a7b724e4b0d0550c333d3cdd8cdb"
+  },
+  "symbol_artifacts": {
+    "BTCUSDT": 15031437630,
+    "ETHUSDT": 15032386801,
+    "BNBUSDT": 15032585995,
+    "SOLUSDT": 15031477874,
+    "XRPUSDT": 15031153953,
+    "DOGEUSDT": 15032157532,
+    "ADAUSDT": 15030958422,
+    "LINKUSDT": 15032706012,
+    "AVAXUSDT": 15031214153,
+    "LTCUSDT": 15031027909,
+    "SUIUSDT": 15031244129,
+    "NEARUSDT": 15030758675,
+    "DOTUSDT": 15030873930,
+    "TRXUSDT": 15031523267,
+    "BCHUSDT": 15031833275
+  },
+  "warmup_artifact": 15303589988,
+  "qualified_manifest_artifact": 15046445768,
+  "qualified_manifest_sha256": "21e5f9ce105d5aeb2ffd636bed0925b3994908e23c3dfe63f78d8683e43f3758",
+  "scope": "All 15 symbols, fixed dates and costs from initial plan, no tuning, strict source audit before replay. Not untouched OOS.",
+  "hypotheses": [
+    {
+      "id": "H-DATA",
+      "role": "Market Data Auditor",
+      "observation": "R71 BTC archive/API conflict; R85 archive hashes checked but full row validation timed out.",
+      "cause": "Different source aggregation or data gaps may alter signal and execution input.",
+      "claim": "Selected original monthly H1 and M5 contract, M5 Mark, funding and warmup match saved original digests; timestamps and OHLCV grid valid; exact M5 aggregation matches H1.",
+      "control": "All 15 instruments; pinned R85 originals; 2026-09 and 2026-10; warmup from 2024-03.",
+      "accept": "All selected files verified, zero OHLCV/count discrepancies; distinguish quote/taker fields.",
+      "reject": "Any missing, duplicate, nonfinite or conflicting OHLCV row.",
+      "stop": "Stop strict replay if data fail; record conflict without repair.",
+      "source": "R85 original run 45633468011 and 46246201945; Binance Vision; plan.source_bundles"
+    },
+    {
+      "id": "H-CAUSAL",
+      "role": "Strategy Specification Auditor",
+      "observation": "R79 WM1 geometry only partially qualified; historical context requires closed bars.",
+      "cause": "Future-bar features or shifted references may change entry decisions.",
+      "claim": "WM1\u2013WM3/TC2 decisions in sampled closed prefixes equal full-context extraction at the same close; H4/D1 context never later than decision.",
+      "control": "Fixed first H1 closes of Sep and Oct on all 15 instruments, prior closed history only.",
+      "accept": "All sampled decisions and relevant indicator values agree; zero late context.",
+      "reject": "Any changed signal or future timestamp.",
+      "stop": "Reject causality claim if any sample differs; not full parity.",
+      "source": "strategy.py; williams_signals.py; run_williams_h1_paper_replay.py"
+    },
+    {
+      "id": "H-STOP",
+      "role": "Trading Risk Auditor",
+      "observation": "R79 Android observer refused 3170 Python proposed STOP replacements; R90 coordinator JUnit blocked.",
+      "cause": "Research proposal logic may lack Android admission filters.",
+      "claim": "Logged simulated protective stops are directional and tightening; identify eligibility of actual STOP history and post-fill timing.",
+      "control": "All closed/open modeled campaigns, all fixed experiments; compare against original logs.",
+      "accept": "No widening, invalid initial STOP, or chain mismatch in modeled history.",
+      "reject": "Any mandatory modeled risk violation; cannot infer Android STOP confirmation.",
+      "stop": "NO GO for runtime parity until JUnit and production observer evidence.",
+      "source": "research/williams_portfolio_engine.py; williams_exit_policy.py; R90 fixture checkpoint"
+    },
+    {
+      "id": "H-FUNDING",
+      "role": "Trading Risk Auditor",
+      "observation": "R79 identified early funding and post-close accruals.",
+      "cause": "Simulator buckets event to containing M5 opening.",
+      "claim": "No simulated funding event occurs before exact archived event timestamp or outside its campaign interval.",
+      "control": "All funding event rows in fixed replay, raw source timestamp retained.",
+      "accept": "Zero early/out-of-position accruals; ledger arithmetic reconciles.",
+      "reject": "One counterexample suffices.",
+      "stop": "Record FAIL, no strategy changes; never claim exact funding settlement.",
+      "source": "research/williams_portfolio_engine.py::_apply_funding; saved funding archives"
+    },
+    {
+      "id": "H-RISK",
+      "role": "Trading Risk Auditor",
+      "observation": "R79 recorded portfolio reserve transitions over 0.6%.",
+      "cause": "Equity drift or fill changes may exceed reserve after admission.",
+      "claim": "No M5 reserve >0.6%, margin >50%, >10 campaigns, or risk-cap breach transition.",
+      "control": "Shared account all M5 snapshots in each fixed experiment.",
+      "accept": "Zero violations; separately report daily 3%, emergency 5%, streak latch.",
+      "reject": "Any violation or unknown mandatory risk input.",
+      "stop": "NO GO; do not lower or widen limits.",
+      "source": "research/williams_portfolio_engine.py::_record_equity; trading_config.py"
+    },
+    {
+      "id": "H-ECON",
+      "role": "Economic Evaluator",
+      "observation": "R79 and prior two-year diagnostics were net negative.",
+      "cause": "Initial and structural STOP losses, costs, and modeled execution can dominate winners.",
+      "claim": "Independently recomputed net PnL, PF, expectancy, win rate, drawdown and breakdown equal replay output; report negative outcomes without selection.",
+      "control": "Two sequential fixed periods, U/T and intrabar sensitivity; one wallet; no parameter selection.",
+      "accept": "Arithmetic consistency only; strict economic approval additionally requires positive robust all-15 unseen OOS and no risk violation.",
+      "reject": "Arithmetic mismatch, non-positive performance or unresolved execution/risk prevents readiness.",
+      "stop": "Retain adverse outcomes; no coefficient optimization.",
+      "source": "research/williams_portfolio_engine.py; raw fills, campaigns, funding, equity"
+    },
+    {
+      "id": "H-ANDROID",
+      "role": "Android Parity Tester",
+      "observation": "R90 has eight named tests plus STOP mutation control; R89 wrapper DNS failure.",
+      "cause": "No qualified local SDK/Gradle cache.",
+      "claim": "Actual JUnit XML and Android instrumentation are necessary for parity.",
+      "control": "Exact R90 tree and prior fixture patch; all nine named JUnit cases.",
+      "accept": "Qualified build and actual XML; separate physical/Demo lifecycle proof.",
+      "reject": "Missing executor or XML means BLOCKED, never PASS.",
+      "stop": "Do not retry failed DNS or use stubs.",
+      "source": "R90 checkpoint; app/src/test/java/com/williamsbot/NativeFuturesCoordinatorLifecycleTest.kt"
+    },
+    {
+      "id": "H-REPRO",
+      "role": "Independent Reviewer",
+      "observation": "Prior evidence requires independently reproducible results.",
+      "cause": "Unsealed data, code or experiment changes can invalidate comparison.",
+      "claim": "U and U_REPEAT same simulation digest and metrics; independent reviewer recalculates from artifacts, validates manifest.",
+      "control": "Pinned same tree, plan, data, costs and policy.",
+      "accept": "Exact digest/metrics agreement; source integrity and independent arithmetic.",
+      "reject": "Any disagreement or modified evidence.",
+      "stop": "No publish/merge; save all outcomes.",
+      "source": "This plan; independent reviewer process"
+    }
+  ]
+}
