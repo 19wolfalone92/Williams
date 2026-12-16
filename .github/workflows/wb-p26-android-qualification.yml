@@ -1,0 +1,87 @@
+name: WB-P26 Android compilation
+on:
+  push:
+    branches: [qualification/wb-p26-android-20261216]
+    paths: ['.github/workflows/wb-p26-android-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  instrumentation-compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Confirm source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:app/src/main)" = c65a018d51fa1c2619177514892d394a970ae680
+          git rev-parse HEAD HEAD^{tree} HEAD:app/src/main
+          sha256sum -c <<'HASHES'
+          1c3bbac226c52fd90774b3f1606b470f5f74a301f44b6d1728c2bf2a0b9ff6d0  app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt
+          d6642ab63f0c692777c32a8ed9892d0f32a8b084211377b96c4c1599b76b15e1  app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt
+          76e29d3ac94b5c838a673f5f494320be7d042d53ff22b58b2dbd8cf832f1434a  app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt
+          3d470e87fbb8cc120dd1104b1181d95945c126b2ccc7b028dd3036c018ca4ad0  app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt
+          HASHES
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.14.6'
+          validate-wrappers: false
+          cache-disabled: true
+      - name: Resolve Android test graph and verify original JARs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wbp26-evidence"
+          cat > "$RUNNER_TEMP/wbp26.init.gradle" <<'GROOVY'
+          gradle.projectsEvaluated {
+              def p = gradle.rootProject.project(':app')
+              p.tasks.register('verifyWbp26OkHttp') {
+                  doLast {
+                      def expected = [
+                          'mockwebserver':'6784673687f4ac8f21679b9d4bc7cdb46e1a1ce1be9d3133b36bede59a741561',
+                          'okhttp-tls':'969896cca029c2bb436cbdf7dc325de0f27e5629e246f3920c9b6c2f6be63af4'
+                      ]
+                      def seen = [] as Set
+                      p.configurations.getByName('debugAndroidTestRuntimeClasspath').resolvedConfiguration.resolvedArtifacts.each { art ->
+                          def id = art.moduleVersion.id
+                          if (id.group == 'com.squareup.okhttp3' && expected.containsKey(id.name)) {
+                              assert id.version == '4.12.0' && art.file.name.endsWith('.jar')
+                              def digest = java.security.MessageDigest.getInstance('SHA-256')
+                              art.file.withInputStream { input ->
+                                  byte[] buf = new byte[16384]
+                                  for (int n; (n = input.read(buf)) != -1;) digest.update(buf, 0, n)
+                              }
+                              def hash = digest.digest().encodeHex().toString()
+                              assert hash == expected[id.name]
+                              seen.add(id.name)
+                              println "OK ${id} SHA-256 ${hash}"
+                          }
+                      }
+                      assert seen == expected.keySet()
+                  }
+              }
+          }
+          GROOVY
+          gradle --no-daemon --max-workers=2 -I "$RUNNER_TEMP/wbp26.init.gradle" :app:verifyWbp26OkHttp :app:dependencies --configuration debugAndroidTestRuntimeClasspath --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/resolved-gradle.log"
+      - name: Compile Android application and instrumentation APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --max-workers=2 :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/compile.log"
+          find app/build/outputs/apk -type f -name '*.apk' -print0 | sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/wbp26-evidence/apk-sha256.txt"
+          test -s "$RUNNER_TEMP/wbp26-evidence/apk-sha256.txt"
+      - name: Preserve build evidence, not release APKs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wbp26-android-compile-evidence
+          path: ${{ runner.temp }}/wbp26-evidence/
+          if-no-files-found: warn
+          retention-days: 7
