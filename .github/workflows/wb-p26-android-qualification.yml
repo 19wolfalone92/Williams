@@ -1,17 +1,19 @@
-name: WB-P26 Android safety regression and signed qualification APK
+name: WB-P26 exact signed candidate Android acceptance
 on:
   push:
     branches: [qualification/wb-p26-android-20261216]
     paths: ['.github/workflows/wb-p26-android-qualification.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
-  instrumentation-compile:
+  build-apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: 5f75836c0e2bb5e5c95224206dd47d61e00be3de
           persist-credentials: false
       - name: Confirm source identity
         shell: bash
@@ -85,46 +87,180 @@ jobs:
           printf '%s' "$DEBUG_KEYSTORE_B64" | base64 --decode > build/williams-debug.p12
           test -s build/williams-debug.p12
           printf 'WILLIAMS_DEBUG_KEYSTORE_PASSWORD=%s\n' "$DEBUG_KEYSTORE_PASSWORD_SECRET" >> "$GITHUB_ENV"
-      - name: Release contract and changed financial-path regression
+      - name: Compile matching signed instrumentation only
         run: |
           set -euo pipefail
-          python3 ci_release_gate.py
-          gradle --no-daemon --max-workers=2 :app:testDebugUnitTest --tests com.williamsbot.R81CumulativeEntryFillTest --tests com.williamsbot.FuturesTerminalOwnerObservationTest --tests com.williamsbot.FuturesSettlementAcceptanceV2Test --tests com.williamsbot.Wb07ContinuousRiskTest --tests com.williamsbot.NativeFuturesCoordinatorLifecycleTest --tests com.williamsbot.R131FinancialResponseReceiptTest --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/safety-regression.log"
-      - name: Compile Android application and instrumentation APKs
-        shell: bash
-        run: |
-          set -euo pipefail
-          gradle --no-daemon --max-workers=2 :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/compile.log"
-          find app/build/outputs/apk -type f -name '*.apk' -print0 | sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/wbp26-evidence/apk-sha256.txt"
-          test -s "$RUNNER_TEMP/wbp26-evidence/apk-sha256.txt"
-      - name: Verify unchanged public signing certificate and debug identity
-        run: |
-          set -euo pipefail
-          APK=app/build/outputs/apk/debug/app-debug.apk
-          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
-          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/wbp26-evidence/signer.txt"
-          grep -Fx 'Signer #1 certificate SHA-256 digest: c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9' "$RUNNER_TEMP/wbp26-evidence/signer.txt"
-          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/wbp26-evidence/badging.txt"
-          grep -E "^package: name='com\.williamsbot\.debug' versionCode='[0-9]+' versionName='4\.64\.72-debug'" "$RUNNER_TEMP/wbp26-evidence/badging.txt"
-          git rev-parse HEAD HEAD^{tree} HEAD:app/src/main > "$RUNNER_TEMP/wbp26-evidence/source-identities.txt"
+          gradle --no-daemon --max-workers=2 :app:assembleDebugAndroidTest --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/instrumentation.log"
+          APK=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/wbp26-evidence/test-signer.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9' "$RUNNER_TEMP/wbp26-evidence/test-signer.txt"
           sha256sum "$APK" > "$APK.sha256"
-      - name: Preserve build evidence
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exact-p0-instrumentation
+          path: app/build/outputs/apk/androidTest/debug/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: exact-p0-instrumentation-evidence
+          path: ${{ runner.temp }}/wbp26-evidence/
+          if-no-files-found: error
+  emulator-smoke:
+    name: APK UI and lifecycle (API ${{ matrix.api }})
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [33, 34, 35, 36, 37]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 5f75836c0e2bb5e5c95224206dd47d61e00be3de
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v8
+        with:
+          name: wbp26-safety-signed-debug-candidate
+          run-id: 50028818363
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: smoke-apk
+      - uses: actions/download-artifact@v8
+        with:
+          name: williams-bot-debug-apk-5514
+          run-id: 49713034216
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: previous-apk
+      - uses: actions/download-artifact@v8
+        with:
+          name: exact-p0-instrumentation
+          path: smoke-test-apk
+      - name: Verify immutable APK input bytes
+        run: |
+          set -euo pipefail
+          echo 'cc1d30e51f17ec1f7265cf1136db2426d0eb500c2e4cc8052ea8b5d2b26eee5f  smoke-apk/app-debug.apk' | sha256sum -c
+          echo '6c48094ff82378a4b0fbd367fe0c2f67e9c5cb2aac0319b9b74c5cba77cc9ef7  previous-apk/app-debug.apk' | sha256sum -c
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Set up official Android SDK tools
+        uses: android-actions/setup-android@v4
+      - name: Install and start disposable Google emulator
+        env:
+          SMOKE_ANDROID_API: ${{ matrix.api }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/emulator-smoke
+          sdkmanager "emulator" "platform-tools"
+          image="system-images;android-${SMOKE_ANDROID_API};google_apis;x86_64"
+          memory=()
+          if [ "$SMOKE_ANDROID_API" = 37 ]; then
+            # Android 17 uses major.minor package IDs; confirm an exact
+            # API 37.0 stable SDK listing before installing. Never use API 36.
+            sdkmanager --list --channel=0 > build/emulator-smoke/sdk-list.txt
+            image=""
+            for candidate in 'system-images;android-37.0;google_apis;x86_64' 'system-images;android-37.0;google_apis_ps16k;x86_64' 'system-images;android-37;google_apis;x86_64'; do
+              if awk -v path="$candidate" '$1==path {found=1} END{exit !found}' build/emulator-smoke/sdk-list.txt; then
+                image="$candidate"
+                break
+              fi
+            done
+            test -n "$image" || { echo 'API 37.0 official Google APIs x86_64 image unavailable'; exit 1; }
+            memory=(-memory 4096)
+          fi
+          printf '%s\n' "$image" > build/emulator-smoke/sdk-image.txt
+          sdkmanager "$image"
+          echo no | avdmanager create avd --force --name williams-smoke --package "$image" --device pixel
+          "$ANDROID_HOME/emulator/emulator" -avd williams-smoke -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect "${memory[@]}" > build/emulator-smoke/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          booted=false
+          for attempt in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then
+              booted=true
+              break
+            fi
+            sleep 2
+          done
+          test "$booted" = true
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$SMOKE_ANDROID_API"
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell wm dismiss-keyguard
+      - name: Exercise upgrade from original CI5514 without credentials
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb install -g previous-apk/app-debug.apk
+          adb shell am start -W -n com.williamsbot.debug/com.williamsbot.MainActivity
+          adb shell am force-stop com.williamsbot.debug
+          adb shell run-as com.williamsbot.debug mkdir -p files
+          adb shell run-as com.williamsbot.debug sh -c "'echo P0_PERSISTENCE_WITNESS > files/p0-upgrade-witness.txt'"
+          adb shell dumpsys package com.williamsbot.debug > build/emulator-smoke/pre-upgrade-package.txt
+          adb install -r -g smoke-apk/app-debug.apk
+          adb shell run-as com.williamsbot.debug cat files/p0-upgrade-witness.txt | tr -d '\r' | tee build/emulator-smoke/upgrade-witness.txt
+          grep -Fx P0_PERSISTENCE_WITNESS build/emulator-smoke/upgrade-witness.txt
+          adb shell dumpsys package com.williamsbot.debug > build/emulator-smoke/post-upgrade-package.txt
+          adb shell svc wifi enable
+          adb shell svc data enable
+      - name: Exercise the exact built APK without trading credentials
+        run: python3 tools/android_emulator_smoke.py --apk smoke-apk/app-debug.apk --output build/emulator-smoke
+      - name: Exercise real SQLite history and migration on the device
+        if: always()
+        run: |
+          set -euo pipefail
+          adb install -r -g smoke-apk/app-debug.apk
+          adb install -r -t smoke-test-apk/app-debug-androidTest.apk
+          adb shell am instrument -w com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/history-sqlite.txt
+          grep -qx HISTORY_SQLITE_PASS <(tr -d '\r' < build/emulator-smoke/history-sqlite.txt)
+      - name: R83 financial ledger on actual disposable Android SQLite
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb shell am force-stop com.williamsbot.debug
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          adb shell am instrument -w -e r83_mode financial_sqlite com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r83-financial-sqlite.txt
+          grep -qx R83_FINANCIAL_SQLITE_PASS <(tr -d '\r' < build/emulator-smoke/r83-financial-sqlite.txt)
+      - name: Actual Android process termination and SQLite outbox recovery
+        timeout-minutes: 8
+        run: python3 tools/android_outbox_crash_qualification.py --apk smoke-apk/app-debug.apk --output build/emulator-smoke/r58-outbox
+      - name: NativeEngine signed deterministic reconciliation through Execution Door
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb shell am force-stop com.williamsbot.debug
+          adb shell pm clear com.williamsbot.debug
+          adb shell svc wifi disable
+          adb shell svc data disable
+          trap 'adb shell am force-stop com.williamsbot.debug; adb shell pm clear com.williamsbot.debug; adb shell svc wifi enable; adb shell svc data enable' EXIT
+          adb shell am instrument -w -e r61_mode native_reconciliation com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation | tee build/emulator-smoke/r61-reconciliation.log
+          adb shell run-as com.williamsbot.debug cat files/r61-reconciliation.json > build/emulator-smoke/r61-reconciliation.json
+          grep -qx 'R61_NATIVE_RECONCILIATION_PASS 15' <(tr -d '\r' < build/emulator-smoke/r61-reconciliation.log)
+      - name: NativeEngine signed writer recovery and manual exit (bounded)
+        timeout-minutes: 8
+        run: python3 -m tools.android_writer_qualification --api ${{ matrix.api }} --output build/emulator-smoke --version "$(cat VERSION)-debug"
+      - name: Upload UI assertions, screenshots and crash evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: wbp26-android-compile-evidence
-          path: |
-            ${{ runner.temp }}/wbp26-evidence/
-            app/build/test-results/testDebugUnitTest/**/*.xml
+          name: williams-ui-lifecycle-api-${{ matrix.api }}
+          path: build/emulator-smoke/
           if-no-files-found: warn
-          retention-days: 7
-      - name: Upload signed debug qualification APK (not a V1.0 release)
-        uses: actions/upload-artifact@v7
-        with:
-          name: wbp26-safety-signed-debug-candidate
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/debug/app-debug.apk.sha256
           retention-days: 14
-          if-no-files-found: error
+      - name: Stop disposable emulator
+        if: always()
+        run: adb emu kill || true
+
