@@ -164,4 +164,31 @@ class FuturesTerminalOwnerObservationTest {
     @Test fun positiveCloseLong()=positive(NativeFuturesCampaignCoordinator.Direction.LONG)
     @Test fun positiveCloseShort()=positive(NativeFuturesCampaignCoordinator.Direction.SHORT)
     @Test fun positiveCloseGuardFailureRecoversOnce()=positive(NativeFuturesCampaignCoordinator.Direction.LONG,true)
+    @Test fun unknownSignedChildStatusRetainsReservationAcrossRestart() {
+        val dir = NativeFuturesCampaignCoordinator.Direction.LONG
+        val s = SettlementTestStore(); val e = CoordinatorTestExchange(dir)
+        val c = NativeFuturesCampaignCoordinator(s) { e.adapter() }
+        assertTrue(c.reconcile().getBoolean("ok"))
+        assertTrue(c.submitPendingEntry(plan(dir)).getBoolean("accepted"))
+        val parent = e.algos.values.single()
+        parent.put("algoStatus", "TRIGGERED").put("actualOrderId", "42")
+        e.orders["42"] = JSONObject().put("symbol", e.symbol).put("orderId", "42")
+            .put("clientOrderId", "CHILD_UNKNOWN_STATUS").put("side", parent.getString("side"))
+            .put("positionSide", "BOTH").put("type", "MARKET").put("reduceOnly", false)
+            .put("origQty", parent.getString("quantity")).put("executedQty", "0")
+            .put("avgPrice", "0").put("status", "UNKNOWN")
+        val beforePosts = e.posts("/fapi/v1/order")
+        val restored = NativeFuturesCampaignCoordinator(s) { e.adapter() }
+        restored.reconcile()
+        assertEquals("ENTRY_FILL_STATUS_UNPROVEN", owner(s).optString("entry_fill_observation_blocker"))
+        assertEquals(1, rows(s,e)); assertEquals(0, s.successfulReleaseWrites)
+        assertFalse(restored.status().optBoolean("ready_for_new_entry"))
+        e.orders.getValue("42").put("status", "NEW")
+        val again = NativeFuturesCampaignCoordinator(s) { e.adapter() }
+        again.reconcile()
+        assertEquals("ENTRY_FILL_STATUS_UNPROVEN", owner(s).optString("entry_fill_observation_blocker"))
+        assertEquals(1, rows(s,e)); assertEquals(0, s.successfulReleaseWrites)
+        assertFalse(again.status().optBoolean("ready_for_new_entry"))
+        assertEquals(beforePosts, e.posts("/fapi/v1/order"))
+    }
 }

@@ -1,4 +1,4 @@
-name: WB-P26 Android compilation
+name: WB-P26 Android safety regression and signed qualification APK
 on:
   push:
     branches: [qualification/wb-p26-android-20261216]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   instrumentation-compile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -17,13 +17,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD:app/src/main)" = c65a018d51fa1c2619177514892d394a970ae680
+          test "$(git rev-parse HEAD:app/src/main)" = 3fa6cc24f87e2d31732aa3824fb92e45d968bb97
           git rev-parse HEAD HEAD^{tree} HEAD:app/src/main
           sha256sum -c <<'HASHES'
           1c3bbac226c52fd90774b3f1606b470f5f74a301f44b6d1728c2bf2a0b9ff6d0  app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt
           d6642ab63f0c692777c32a8ed9892d0f32a8b084211377b96c4c1599b76b15e1  app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt
           76e29d3ac94b5c838a673f5f494320be7d042d53ff22b58b2dbd8cf832f1434a  app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt
           3d470e87fbb8cc120dd1104b1181d95945c126b2ccc7b028dd3036c018ca4ad0  app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt
+          d71d81a4a3aa483620fef4095069b70708f48abfb36c9209fe725e7e6f4cef75  app/src/main/java/com/williamsbot/FuturesCumulativeEntryFill.kt
+          863df74761f949ff993545f01de6fb5a5fd4bb761880a3c091a3153a8d064c2a  app/src/test/java/com/williamsbot/R81CumulativeEntryFillTest.kt
+          765869efc4e96ab1139b223b6bef1cb40e41b4976a4e11d9b5f16c5419f55521  app/src/test/java/com/williamsbot/FuturesTerminalOwnerObservationTest.kt
           HASHES
       - uses: actions/setup-java@v6
         with:
@@ -70,6 +73,23 @@ jobs:
           }
           GROOVY
           gradle --no-daemon --max-workers=2 -I "$RUNNER_TEMP/wbp26.init.gradle" :app:verifyWbp26OkHttp :app:dependencies --configuration debugAndroidTestRuntimeClasspath --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/resolved-gradle.log"
+      - name: Restore original approved qualification signer
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_B64 }}
+          DEBUG_KEYSTORE_PASSWORD_SECRET: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$DEBUG_KEYSTORE_B64" && test -n "$DEBUG_KEYSTORE_PASSWORD_SECRET"
+          mkdir -p build
+          umask 077
+          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 --decode > build/williams-debug.p12
+          test -s build/williams-debug.p12
+          printf 'WILLIAMS_DEBUG_KEYSTORE_PASSWORD=%s\n' "$DEBUG_KEYSTORE_PASSWORD_SECRET" >> "$GITHUB_ENV"
+      - name: Release contract and changed financial-path regression
+        run: |
+          set -euo pipefail
+          python3 ci_release_gate.py
+          gradle --no-daemon --max-workers=2 :app:testDebugUnitTest --tests com.williamsbot.R81CumulativeEntryFillTest --tests com.williamsbot.FuturesTerminalOwnerObservationTest --tests com.williamsbot.FuturesSettlementAcceptanceV2Test --tests com.williamsbot.Wb07ContinuousRiskTest --tests com.williamsbot.NativeFuturesCoordinatorLifecycleTest --tests com.williamsbot.R131FinancialResponseReceiptTest --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/safety-regression.log"
       - name: Compile Android application and instrumentation APKs
         shell: bash
         run: |
@@ -77,11 +97,34 @@ jobs:
           gradle --no-daemon --max-workers=2 :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/compile.log"
           find app/build/outputs/apk -type f -name '*.apk' -print0 | sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/wbp26-evidence/apk-sha256.txt"
           test -s "$RUNNER_TEMP/wbp26-evidence/apk-sha256.txt"
-      - name: Preserve build evidence, not release APKs
+      - name: Verify unchanged public signing certificate and debug identity
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/wbp26-evidence/signer.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9' "$RUNNER_TEMP/wbp26-evidence/signer.txt"
+          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/wbp26-evidence/badging.txt"
+          grep -E "^package: name='com\.williamsbot\.debug' versionCode='[0-9]+' versionName='4\.64\.72-debug'" "$RUNNER_TEMP/wbp26-evidence/badging.txt"
+          git rev-parse HEAD HEAD^{tree} HEAD:app/src/main > "$RUNNER_TEMP/wbp26-evidence/source-identities.txt"
+          sha256sum "$APK" > "$APK.sha256"
+      - name: Preserve build evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: wbp26-android-compile-evidence
-          path: ${{ runner.temp }}/wbp26-evidence/
+          path: |
+            ${{ runner.temp }}/wbp26-evidence/
+            app/build/test-results/testDebugUnitTest/**/*.xml
           if-no-files-found: warn
           retention-days: 7
+      - name: Upload signed debug qualification APK (not a V1.0 release)
+        uses: actions/upload-artifact@v7
+        with:
+          name: wbp26-safety-signed-debug-candidate
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
+          retention-days: 14
+          if-no-files-found: error
