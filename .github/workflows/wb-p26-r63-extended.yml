@@ -1,0 +1,353 @@
+name: WB-P26 R63 Extended exact signer
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime:
+    name: R63 Extended on API 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - name: Check approved signing configuration without exposing values
+      env:
+        WB_KEY_CONFIGURED: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_B64 != '' && secrets.WILLIAMS_DEBUG_KEYSTORE_PASSWORD != '' }}
+      run: |
+        set -eu
+        test "$WB_KEY_CONFIGURED" = true || { echo '::error::Approved signing configuration unavailable on qualification branch'; exit 1; }
+    - uses: actions/checkout@v5
+      with:
+        ref: 8353e5a9759639defdca1197c69c521b16e70167
+        persist-credentials: 'false'
+        path: original
+    - uses: actions/checkout@v5
+      with:
+        ref: 84893c5fcf5d6112413da5e2b3f536c92823718a
+        persist-credentials: 'false'
+        path: candidate
+    - name: Authenticate source and materialize original gates
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/wb-r63-kit"
+        test "$(git -C candidate rev-parse HEAD^{tree})" = 1eada8c66bb4fe264ead4e77308505e79b118ab8
+        test "$(git -C candidate rev-parse HEAD:app/src/main)" = c65a018d51fa1c2619177514892d394a970ae680
+        cat > "$RUNNER_TEMP/wb-r63-kit/integrated-source-sha256.json" <<'WB_ORIGINAL_0'
+        {
+          "app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt": "1c3bbac226c52fd90774b3f1606b470f5f74a301f44b6d1728c2bf2a0b9ff6d0",
+          "app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt": "d6642ab63f0c692777c32a8ed9892d0f32a8b084211377b96c4c1599b76b15e1",
+          "app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt": "76e29d3ac94b5c838a673f5f494320be7d042d53ff22b58b2dbd8cf832f1434a",
+          "app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt": "3d470e87fbb8cc120dd1104b1181d95945c126b2ccc7b028dd3036c018ca4ad0"
+        }
+        WB_ORIGINAL_0
+        printf '%s  %s\n' 'f5ac62f313ad0b8f9007c214c97ea396a3f4b68a29660d1747a569a2216016c1' "$RUNNER_TEMP/wb-r63-kit/integrated-source-sha256.json" | sha256sum -c
+        cat > "$RUNNER_TEMP/wb-r63-kit/source_admission_check.py" <<'WB_ORIGINAL_1'
+        """Independent read-only source admission check. Does not launch Android or trading."""
+        import json,hashlib,subprocess,os,tempfile,sys
+        from pathlib import Path
+        root=Path(sys.argv[1]).resolve();out=Path(__file__).resolve().parent
+        manifest=json.loads((out/'integrated-source-sha256.json').read_text());paths=list(manifest)
+        base='f3c54ef569411f88c6b808115afcb3e1da66c5a3';expected='1eada8c66bb4fe264ead4e77308505e79b118ab8'
+        def g(args,env=None):return subprocess.check_output(['git']+args,cwd=root,env=env,text=True).strip()
+        def admitted():
+         if g(['rev-parse','HEAD^{tree}'])!=base:return False
+         if g(['diff','--cached','--name-only']):return False
+         if set(g(['diff','--name-only']).splitlines())!=set(paths[:2]):return False
+         if set(g(['ls-files','--others','--exclude-standard']).splitlines())!=set(paths[2:]):return False
+         if any(hashlib.sha256((root/p).read_bytes()).hexdigest()!=h for p,h in manifest.items()):return False
+         with tempfile.TemporaryDirectory() as t:
+          env=dict(os.environ,GIT_INDEX_FILE=t+'/index');g(['read-tree','HEAD'],env);g(['add','--']+paths,env);return g(['write-tree'],env)==expected
+        if __name__=='__main__':
+         try: result=admitted()
+         except (OSError,ValueError,subprocess.SubprocessError):result=False
+         print(json.dumps({'admitted_exact_test_tree':result,'base':base,'candidate':expected,'scope':'source only, not Android or release admission'}));sys.exit(0 if result else 1)
+        WB_ORIGINAL_1
+        printf '%s  %s\n' '06455decd7cabaab1d430bffb2715dd5d7a1326fb5a94ecf5cbfb4b6581a92fb' "$RUNNER_TEMP/wb-r63-kit/source_admission_check.py" | sha256sum -c
+        cat > "$RUNNER_TEMP/wb-r63-kit/r63_evidence_gate_v1.py" <<'WB_ORIGINAL_2'
+        """Independent fail-closed evaluator. Input is a real instrumentation report, never a trading authorization."""
+        import json,sys
+        from pathlib import Path
+
+        def evaluate(d):
+         errors=[]
+         def need(condition,message):
+          if not condition: errors.append(message)
+         def intv(v):return isinstance(v,int) and not isinstance(v,bool)
+         need(d.get('status')=='OBSERVED','report status not OBSERVED')
+         need(d.get('termination_reason')=='R63_FULL_HORIZON_OBSERVED','full horizon not recorded')
+         need(d.get('cleanup_result')=='COMPLETE','cleanup incomplete')
+         need(d.get('forbidden')==0 and d.get('denied_mutations')==0,'unexpected/denied requests')
+         s,e=d.get('observation_start_monotonic_ms'),d.get('observation_end_monotonic_ms')
+         need(d.get('requested_observation_ms')==180000 and d.get('effective_observation_ms')==180000 and intv(s) and intv(e) and e-s>=180000,'insufficient monotonic duration')
+         rows=d.get('snapshots');rows=rows if isinstance(rows,list) else []
+         rs=[x for x in rows if isinstance(x,dict) and x.get('stage')=='r63_extended_receipts']
+         need(len(rs)==1,'missing/duplicate receipt summary')
+         if len(rs)==1:
+          r=rs[0];need(r.get('unique_account_events')==2 and r.get('duplicate_durable_receives')==2,'missing actual unique/duplicate receipt count')
+          need(r.get('disconnected_observed') is True and intv(r.get('outage_observed_ms')) and r['outage_observed_ms']>=30000,'private outage not proven')
+          g1,g2=r.get('initial_generation'),r.get('restored_generation');need(intv(g1) and intv(g2) and g2>g1,'no new private connection generation')
+          receipts=[r.get('before'),r.get('after')]
+          for x in receipts:
+           need(isinstance(x,dict) and intv(x.get('id')) and x['id']>0 and x.get('status')=='PROCESSED' and x.get('attempts')==0 and x.get('raw_matches') is True and intv(x.get('processed_at_ms')) and x['processed_at_ms']>0,'unproven durable receipt')
+          need(all(isinstance(x,dict) for x in receipts) and receipts[0].get('id')!=receipts[1].get('id'),'non-distinct event IDs')
+         stages=[x for x in rows if isinstance(x,dict) and x.get('stage') in {'extended_before_disconnect','extended_private_outage','extended_private_reconnect','extended_duplicate_resync','extended_sustained_observation','extended_terminal_resync'}]
+         need(bool(stages) and all(isinstance(x.get('health'),dict) and x['health'].get('execution_ready') is False and x.get('worker_alive') is True for x in stages),'worker/execution safety observations incomplete')
+         for name in ['extended_before_disconnect','extended_private_outage','extended_private_reconnect','extended_duplicate_resync','extended_sustained_observation','extended_terminal_resync']:
+          need(any(x.get('stage')==name for x in stages),'missing stage '+name)
+         generation={x.get('generation') for x in stages};need(len(generation)==1 and None not in generation,'worker generation drift')
+         need(any(isinstance(x,dict) and x.get('stage')=='shutdown' and isinstance(x.get('result'),dict) and x['result'].get('stopped') is True for x in rows),'shutdown not proven')
+         return {'status':'PASS_BOUNDED_ACCOUNT_EVENT_INBOX' if not errors else 'NOT_QUALIFIED','errors':errors,'limitations':['synthetic nonfinancial account-event payloads only','not missing exchange event reconstruction or financial fill/STOP proof','not physical Android or Binance admission']}
+        if __name__=='__main__':
+         report=evaluate(json.loads(Path(sys.argv[1]).read_text()));print(json.dumps(report,indent=2));sys.exit(0 if not report['errors'] else 1)
+        WB_ORIGINAL_2
+        printf '%s  %s\n' 'b87ad284f67f5b5827d20b9c245df4c15a9411db8d27e0d296b7a80ee0aff34d' "$RUNNER_TEMP/wb-r63-kit/r63_evidence_gate_v1.py" | sha256sum -c
+        cat > "$RUNNER_TEMP/wb-r63-kit/r63_evidence_gate.py" <<'WB_ORIGINAL_3'
+        """Independent v2 host evaluator. Not Android execution or a financial authorization."""
+        import json,sys
+        from pathlib import Path
+        from r63_evidence_gate_v1 import evaluate as previous
+
+        def evaluate(d,api):
+         errors=[]
+         def need(condition,message):
+          if not condition: errors.append(message)
+         def intv(v): return isinstance(v,int) and not isinstance(v,bool)
+         try:
+          old=previous(d);errors.extend(old['errors'])
+          need(api in (33,34,35,36,37) and intv(d.get('api')) and d['api']==api,'wrong API')
+          need('first_failure' in d and d['first_failure'] is None,'failure field missing/non-null')
+          rows=d['snapshots']; summary=[r for r in rows if r.get('stage')=='r63_extended_receipts']
+          need(len(summary)==1,'missing unique summary');r=summary[0]
+          need(r.get('duplicate_send_attempts')==2,'missing duplicate sends')
+          need(r.get('before_final')==r.get('before') and r.get('after_final')==r.get('after'),'final durable receipts drift or absent')
+          ordered=['extended_before_disconnect','extended_disconnect_pending','extended_private_outage','extended_private_reconnect','extended_duplicate_resync','extended_sustained_observation','extended_terminal_resync']
+          stage_rows=[x for x in rows if x.get('stage') in ordered]
+          need(all(any(x.get('stage')==s for x in stage_rows) for s in ordered),'missing extended phase')
+          need(all(x.get('paused') is True and x.get('running') is True and x.get('worker_alive') is True and x['health'].get('execution_ready') is False for x in stage_rows),'unsafe/non-paused observation')
+          gen={x.get('generation') for x in stage_rows};need(len(gen)==1 and all(intv(g) and g>0 for g in gen),'worker generation not stable')
+          idx=[ordered.index(x['stage']) for x in stage_rows];need(idx==sorted(idx),'phases out of order')
+          times=[x.get('elapsed_ms') for x in stage_rows];need(all(intv(t) and t>=0 for t in times) and times==sorted(times),'non-monotonic sample chronology')
+          outage=[x for x in stage_rows if x['stage']=='extended_private_outage']
+          need(len(outage)>=2 and all(x['health'].get('user_stream_connected') is False for x in outage),'outage not continuously disconnected in samples')
+          first,last=outage[0]['elapsed_ms'],outage[-1]['elapsed_ms']
+          need(intv(first) and intv(last) and last-first>=30000 and r.get('outage_first_elapsed_ms')==first and r.get('outage_last_elapsed_ms')==last and r.get('outage_observed_ms')==last-first,'outage sampled duration mismatch')
+          for phase,generation in [('extended_before_disconnect','initial_generation'),('extended_private_reconnect','restored_generation'),('extended_duplicate_resync','restored_generation'),('extended_terminal_resync','restored_generation')]:
+           x=[x for x in stage_rows if x['stage']==phase][-1];h=x['health'];need(h.get('user_stream_connected') is True and h.get('user_stream_sync_required') is False and h.get('history_ready') is True and h.get('user_stream_connection_generation')==r[generation],'terminal resync not proven: '+phase)
+          need(intv(d.get('elapsed_ms')) and d['elapsed_ms']>=d['observation_end_monotonic_ms']-d['observation_start_monotonic_ms'],'observation exceeds elapsed run')
+         except (KeyError,IndexError,TypeError,AttributeError,ValueError) as e: errors.append('malformed report: '+type(e).__name__)
+         return {'status':'PASS_BOUNDED_ACCOUNT_EVENT_INBOX' if not errors else 'NOT_QUALIFIED','errors':errors,'limitations':['synthetic nonfinancial account-event payloads only','sampled outage and blocked private upgrades; not proof of recovery of a missing financial fill','not physical Android or Binance admission']}
+        if __name__=='__main__':
+         try:r=evaluate(json.loads(Path(sys.argv[1]).read_text()),int(sys.argv[2]))
+         except (ValueError,OSError,IndexError) as e:r={'status':'NOT_QUALIFIED','errors':['input failure: '+type(e).__name__]}
+         print(json.dumps(r,indent=2));sys.exit(0 if not r['errors'] else 1)
+        WB_ORIGINAL_3
+        printf '%s  %s\n' '4d6b8f3f806d70a9313838eb1ca74d2e544e1cab6b63400959cdba9ad40fdbe7' "$RUNNER_TEMP/wb-r63-kit/r63_evidence_gate.py" | sha256sum -c
+        cat > "$RUNNER_TEMP/wb-r63-kit/run_integrated_r63.sh" <<'WB_ORIGINAL_4'
+        #!/usr/bin/env bash
+        # Disposable emulator only. Never run on an owner phone, real exchange, or funded account.
+        # Authorized author supplies the freshly compiled instrumentation APK using the existing CI signer.
+        set -euo pipefail
+        [[ $# == 6 && "$1" == --execute ]] || { echo 'Usage: --execute API PATCHED_EXACT_CHECKOUT ORIGINAL_DEBUG_APK NEW_TEST_APK NEW_OUTPUT_DIR' >&2; exit 64; }
+        api=$2; case "$api" in 33|34|35|36|37) ;; *) exit 65;; esac
+        for tool in adb git python3 timeout sha256sum apksigner; do command -v "$tool" >/dev/null || { echo "BLOCKED: missing $tool" >&2;exit 69; };done
+        repo=$(realpath "$3");apk=$(realpath "$4");testapk=$(realpath "$5");out=$(realpath -m "$6")
+        [[ ! -e "$out" ]];script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+        python3 "$script_dir/source_admission_check.py" "$repo"
+        cd "$repo";[[ $(git rev-parse HEAD^{tree}) == f3c54ef569411f88c6b808115afcb3e1da66c5a3 ]]
+        # Verify the full candidate tree using a separate temporary index without changing the owner checkout.
+        index=$(mktemp); rm -f "$index"
+        actual_tree=$(GIT_INDEX_FILE="$index" git read-tree HEAD && GIT_INDEX_FILE="$index" git add -- app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt && GIT_INDEX_FILE="$index" git write-tree); rm -f "$index"
+        [[ "$actual_tree" == 1eada8c66bb4fe264ead4e77308505e79b118ab8 ]]
+        # Require the complete integrated four-file patch, no other tracked or untracked changes.
+        [[ -z $(git diff --cached --name-only) ]]
+        [[ -z $(git ls-files --others --exclude-standard | grep -vE '^app/src/(test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt|testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt)$' || true) ]]
+        [[ $(git diff --name-only | sort) == $'app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt\napp/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt' ]]
+        printf '%s\n' '1c3bbac226c52fd90774b3f1606b470f5f74a301f44b6d1728c2bf2a0b9ff6d0  app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt' 'd6642ab63f0c692777c32a8ed9892d0f32a8b084211377b96c4c1599b76b15e1  app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt' '76e29d3ac94b5c838a673f5f494320be7d042d53ff22b58b2dbd8cf832f1434a  app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt' '3d470e87fbb8cc120dd1104b1181d95945c126b2ccc7b028dd3036c018ca4ad0  app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt' | sha256sum -c -
+        [[ $(sha256sum "$apk" | cut -d' ' -f1) == 6c48094ff82378a4b0fbd367fe0c2f67e9c5cb2aac0319b9b74c5cba77cc9ef7 ]]
+        cert=c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9
+        for file in "$apk" "$testapk";do
+         result=$(apksigner verify --print-certs "$file"); grep -Fqx "Signer #1 certificate SHA-256 digest: $cert" <<< "$result"
+        done
+        mapfile -t devices < <(adb devices | awk 'NR>1 && NF>0 {print $1 ":" $2}')
+        [[ ${#devices[@]} == 1 && ${devices[0]} =~ ^emulator-[0-9]+:device$ ]] || { echo 'BLOCKED: exactly one disposable emulator required' >&2;exit 69; }
+        export ANDROID_SERIAL=${devices[0]%:device}
+        [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
+        [[ $(adb shell getprop ro.build.version.sdk | tr -d '\r') == "$api" ]]
+        [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
+        mkdir -p "$out";script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+        # Preserve independent evidence before cleaning the disposable emulator.
+        pkg=com.williamsbot.debug; inst=com.williamsbot.debug.test/com.williamsbot.HistoryStoreInstrumentation
+        cleanup(){ adb shell am force-stop "$pkg" || true; adb shell pm clear "$pkg" || true; adb shell svc wifi enable || true; adb shell svc data enable || true; }
+        trap cleanup EXIT
+        adb shell svc wifi disable;adb shell svc data disable
+        adb install -r -g "$apk";adb install -r -t "$testapk"
+        adb shell am force-stop "$pkg";adb shell pm clear "$pkg";adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS
+        python3 tools/r63_runtime_history.py "$out/input" --h6-extension research/r64/h6-extension
+        adb shell run-as "$pkg" mkdir -p files
+        adb shell run-as "$pkg" sh -c "'cat > files/r63-original-history.json'" < "$out/input/r63-original-history.json"
+        sha256sum "$apk" "$testapk" > "$out/apk-sha256.txt"
+        set +e
+        timeout 480 adb shell am instrument -w -e r63_mode runtime_extended "$inst" | tee "$out/r63-runtime.log"
+        rc=${PIPESTATUS[0]};set -e
+        adb shell run-as "$pkg" cat files/r63-runtime.json > "$out/r63-runtime.json" || true
+        adb shell dumpsys activity services "$pkg" > "$out/services-after.txt" || true
+        adb logcat -d -t 2000 > "$out/logcat.txt" || true
+        [[ "$rc" == 0 ]];grep -qx R63_EXTENDED_RUNTIME_OBSERVED <(tr -d '\r' < "$out/r63-runtime.log")
+        python3 "$script_dir/r63_evidence_gate.py" "$out/r63-runtime.json" "$api" | tee "$out/gate-result.json"
+        WB_ORIGINAL_4
+        printf '%s  %s\n' 'df56250e598a1a0796bf2e14cc2835022b93d34fa0809346f7aebf0622dc58d0' "$RUNNER_TEMP/wb-r63-kit/run_integrated_r63.sh" | sha256sum -c
+        install -D -m 0644 "candidate/app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt" "original/app/src/androidTest/java/com/williamsbot/HistoryStoreInstrumentation.kt"
+        install -D -m 0644 "candidate/app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt" "original/app/src/androidTest/java/com/williamsbot/RuntimeNetworkQualification.kt"
+        install -D -m 0644 "candidate/app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt" "original/app/src/test/java/com/williamsbot/R131FinancialResponseReceiptTest.kt"
+        install -D -m 0644 "candidate/app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt" "original/app/src/testShared/java/com/williamsbot/R131FinancialResponseReceipt.kt"
+        python3 "$RUNNER_TEMP/wb-r63-kit/source_admission_check.py" "$GITHUB_WORKSPACE/original"
+    - name: Fetch and verify exact original CI artifacts
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/wb-input"
+        cd "$RUNNER_TEMP/wb-input"
+        gh api repos/19wolfalone92/Williams/actions/artifacts/16960723279/zip > app.zip
+        echo 'ff75bc1133a29cff2fcb48fa9461470fdafa6e96720eca913977a70a1bc79932  app.zip' | sha256sum -c
+        unzip -p app.zip app-debug.apk > app-debug.apk
+        echo '6c48094ff82378a4b0fbd367fe0c2f67e9c5cb2aac0319b9b74c5cba77cc9ef7  app-debug.apk' | sha256sum -c
+    - uses: android-actions/setup-android@v4
+    - name: Provision exact Android image
+      env:
+        WB_API: '35'
+      run: |
+        set -euo pipefail
+        sdkmanager emulator platform-tools "build-tools;36.0.0"
+        image="system-images;android-${WB_API};google_apis;x86_64"
+        sdkmanager "$image"
+        avdmanager create avd --force --name wb-exact --package "$image" --device pixel <<< no
+    - uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: '17'
+    - uses: gradle/actions/setup-gradle@v5
+      with:
+        gradle-version: 8.14.6
+        validate-wrappers: 'false'
+        cache-disabled: 'true'
+    - name: Resolve Android test graph and verify original JARs
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/wbp26-evidence"
+        cat > "$RUNNER_TEMP/wbp26.init.gradle" <<'GROOVY'
+        gradle.projectsEvaluated {
+            def p = gradle.rootProject.project(':app')
+            p.tasks.register('verifyWbp26OkHttp') {
+                doLast {
+                    def expected = [
+                        'mockwebserver':'6784673687f4ac8f21679b9d4bc7cdb46e1a1ce1be9d3133b36bede59a741561',
+                        'okhttp-tls':'969896cca029c2bb436cbdf7dc325de0f27e5629e246f3920c9b6c2f6be63af4'
+                    ]
+                    def seen = [] as Set
+                    p.configurations.getByName('debugAndroidTestRuntimeClasspath').resolvedConfiguration.resolvedArtifacts.each { art ->
+                        def id = art.moduleVersion.id
+                        if (id.group == 'com.squareup.okhttp3' && expected.containsKey(id.name)) {
+                            assert id.version == '4.12.0' && art.file.name.endsWith('.jar')
+                            def digest = java.security.MessageDigest.getInstance('SHA-256')
+                            art.file.withInputStream { input ->
+                                byte[] buf = new byte[16384]
+                                for (int n; (n = input.read(buf)) != -1;) digest.update(buf, 0, n)
+                            }
+                            def hash = digest.digest().encodeHex().toString()
+                            assert hash == expected[id.name]
+                            seen.add(id.name)
+                            println "OK ${id} SHA-256 ${hash}"
+                        }
+                    }
+                    assert seen == expected.keySet()
+                }
+            }
+        }
+        GROOVY
+        gradle --no-daemon --max-workers=2 -I "$RUNNER_TEMP/wbp26.init.gradle" :app:verifyWbp26OkHttp :app:dependencies --configuration debugAndroidTestRuntimeClasspath --stacktrace | tee "$RUNNER_TEMP/wbp26-evidence/resolved-gradle.log"
+      working-directory: candidate
+    - name: Compile exact instrumentation without signing secrets
+      working-directory: candidate
+      run: |
+        set -euo pipefail
+        gradle --no-daemon --max-workers=2 :app:assembleDebugAndroidTest
+        test -s app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+    - name: Use existing approved keystore and check both public fingerprints
+      env:
+        WB_KEYSTORE: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_B64 }}
+        WB_SIGN_PASSWORD: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_PASSWORD }}
+      run: |
+        set -euo pipefail
+        set +x
+        umask 077
+        ks=$(mktemp "$RUNNER_TEMP/wb-sign.XXXXXXXX")
+        trap 'rm -f -- "$ks"' EXIT
+        builtin printf '%s' "$WB_KEYSTORE" | /usr/bin/base64 -d > "$ks"
+        unset WB_KEYSTORE
+        apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+        pin="Signer #1 certificate SHA-256 digest: c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9"
+        "$apksigner" verify --print-certs "$RUNNER_TEMP/wb-input/app-debug.apk" | grep -Fx "$pin"
+        "$apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias williams-debug --ks-pass env:WB_SIGN_PASSWORD --key-pass env:WB_SIGN_PASSWORD --out "$RUNNER_TEMP/wb-input/instrumentation.apk" candidate/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+        unset WB_SIGN_PASSWORD
+        "$apksigner" verify --print-certs "$RUNNER_TEMP/wb-input/instrumentation.apk" | grep -Fx "$pin"
+    - name: Run exact R63 Extended harness with no external network
+      env:
+        WB_API: '35'
+      run: |
+        set -euo pipefail
+        test -c /dev/kvm
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+        fi
+        test -r /dev/kvm && test -w /dev/kvm
+        ns="wb-test-${GITHUB_RUN_ID}"
+        sudo ip netns add "$ns"
+        trap 'sudo ip netns pids "$ns" | xargs -r sudo kill -TERM || true; sudo ip netns del "$ns" || true' EXIT
+        sudo ip -n "$ns" link set lo up
+        sudo ip -n "$ns" -o link show | awk -F': ' '$2!="lo"{bad=1} END{exit bad || NR!=1}'
+        test -z "$(sudo ip -n "$ns" -4 route show)"
+        test -z "$(sudo ip -n "$ns" -6 route show default)"
+        payload="$RUNNER_TEMP/wb-runtime.sh"
+        cat > "$payload" <<'TEST'
+        set -euo pipefail
+        unset ADB_SERVER_SOCKET ANDROID_SERIAL
+        printf "%s\n" "WB_RUNTIME_PAYLOAD_ENTERED"
+        adb start-server
+        printf "%s\n" "WB_ADB_STARTED"
+        "$ANDROID_HOME/emulator/emulator" -avd wb-exact -accel on -memory 4096 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > "$JOB_TMP/wb-emulator.log" 2>&1 &
+        timeout 180 adb wait-for-device
+        for i in $(seq 1 90); do
+          [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" != 1 ] || break
+          sleep 2
+        done
+        test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+        test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+        test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$WB_API"
+        adb shell wm dismiss-keyguard </dev/null
+        printf "%s\n" "WB_EMULATOR_READY"
+        bash "$JOB_TMP/wb-r63-kit/run_integrated_r63.sh" --execute "$WB_API" "$ROOT/original" "$JOB_TMP/wb-input/app-debug.apk" "$JOB_TMP/wb-input/instrumentation.apk" "$JOB_TMP/wb-r63-result"
+        TEST
+        sudo ip netns exec "$ns" runuser -u "$(id -un)" -- env -i \
+          HOME="$HOME" PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/36.0.0:/usr/bin:/bin" \
+          ANDROID_HOME="$ANDROID_HOME" WB_API="$WB_API" JOB_TMP="$RUNNER_TEMP" ROOT="$GITHUB_WORKSPACE" bash "$payload" </dev/null
+        for receipt in r63-runtime.json r63-runtime.log gate-result.json apk-sha256.txt; do
+          test -s "$RUNNER_TEMP/wb-r63-result/$receipt"
+        done
+    - name: Preserve original receipts only (no APKs or keys)
+      uses: actions/upload-artifact@v7
+      if: always() && !cancelled()
+      with:
+        name: wb-r63-extended-api-35
+        if-no-files-found: ignore
+        retention-days: 7
+        path: |2
+           ${{ runner.temp }}/wb-r63-result/r63-runtime.json
+           ${{ runner.temp }}/wb-r63-result/r63-runtime.log
+           ${{ runner.temp }}/wb-r63-result/gate-result.json
+           ${{ runner.temp }}/wb-r63-result/apk-sha256.txt
+'on':
+  push:
+    branches:
+    - qualification/wb-p26-android-20261216
+    paths:
+    - .github/workflows/wb-p26-r63-extended.yml
