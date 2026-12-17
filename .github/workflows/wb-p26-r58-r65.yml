@@ -77,12 +77,13 @@ jobs:
           sudo ip -n "$ns" -o link show | awk -F': ' '$2!="lo"{bad=1} END{exit bad || NR!=1}'
           test -z "$(sudo ip -n "$ns" -4 route show)"
           test -z "$(sudo ip -n "$ns" -6 route show default)"
-          sudo ip netns exec "$ns" runuser -u "$(id -un)" -- env -i \
-            HOME="$HOME" PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/36.0.0:/usr/bin:/bin" \
-            ANDROID_HOME="$ANDROID_HOME" WB_API="$WB_API" JOB_TMP="$RUNNER_TEMP" ROOT="$GITHUB_WORKSPACE" bash -s <<'TEST'
+          payload="$RUNNER_TEMP/wb-runtime.sh"
+          cat > "$payload" <<'TEST'
           set -euo pipefail
           unset ADB_SERVER_SOCKET ANDROID_SERIAL
+          printf "%s\n" "WB_RUNTIME_PAYLOAD_ENTERED"
           adb start-server
+          printf "%s\n" "WB_ADB_STARTED"
           "$ANDROID_HOME/emulator/emulator" -avd wb-exact -accel on -memory 4096 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect > "$JOB_TMP/wb-emulator.log" 2>&1 &
           timeout 180 adb wait-for-device
           for i in $(seq 1 90); do
@@ -92,7 +93,8 @@ jobs:
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
           test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$WB_API"
-          adb shell wm dismiss-keyguard
+          adb shell wm dismiss-keyguard </dev/null
+          printf "%s\n" "WB_EMULATOR_READY"
           for name in app test; do
             apkname=app-debug.apk
             [ "$name" != test ] || apkname=app-debug-androidTest.apk
@@ -101,13 +103,20 @@ jobs:
           done
           bash "$ROOT/qualification/.github/wb-p26/run-r58-r65-original.sh" --execute "$WB_API" "$ROOT/original" "$JOB_TMP/wb-input/app.zip" "$JOB_TMP/wb-input/test.zip" "$JOB_TMP/wb-result"
           TEST
+          sudo ip netns exec "$ns" runuser -u "$(id -un)" -- env -i \
+            HOME="$HOME" PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/36.0.0:/usr/bin:/bin" \
+            ANDROID_HOME="$ANDROID_HOME" WB_API="$WB_API" JOB_TMP="$RUNNER_TEMP" ROOT="$GITHUB_WORKSPACE" bash "$payload" </dev/null
+          for receipt in scope-result.json r58-outbox/summary.json r65-R44-079.json r65-R44-119.json r65-R44-079.log r65-R44-119.log; do
+            test -s "$RUNNER_TEMP/wb-result/$receipt"
+          done
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["api"]==int(sys.argv[2]) and d["R58"]=="18/18 PASS" and d["R65"]=="2/2 OBSERVED, no fills" and d["release_gate"]=="HOLD / NO GO"' "$RUNNER_TEMP/wb-result/scope-result.json" "$WB_API"
       - name: Preserve original synthetic test receipts
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: wb-r58-r65-api-${{ matrix.api }}
           retention-days: 7
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
             ${{ runner.temp }}/wb-result/scope-result.json
             ${{ runner.temp }}/wb-result/r58-outbox/summary.json
