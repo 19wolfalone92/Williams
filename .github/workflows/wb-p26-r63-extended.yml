@@ -4,9 +4,13 @@ permissions:
   actions: read
 jobs:
   runtime:
-    name: R63 Extended on API 35
+    name: R63 Extended on API ${{ matrix.api }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ['33', '34', '36', '37']
     steps:
     - name: Check approved signing configuration without exposing values
       env:
@@ -213,11 +217,22 @@ jobs:
     - uses: android-actions/setup-android@v4
     - name: Provision exact Android image
       env:
-        WB_API: '35'
+        WB_API: ${{ matrix.api }}
       run: |
         set -euo pipefail
         sdkmanager emulator platform-tools "build-tools;36.0.0"
         image="system-images;android-${WB_API};google_apis;x86_64"
+        if [ "$WB_API" = 37 ]; then
+          sdkmanager --list --channel=0 > "$RUNNER_TEMP/wb-sdk-list.txt"
+          image=""
+          for candidate in 'system-images;android-37.0;google_apis;x86_64' 'system-images;android-37.0;google_apis_ps16k;x86_64' 'system-images;android-37;google_apis;x86_64'; do
+            if awk -v p="$candidate" '$1==p {found=1} END{exit !found}' "$RUNNER_TEMP/wb-sdk-list.txt"; then
+              image="$candidate"
+              break
+            fi
+          done
+          test -n "$image"
+        fi
         sdkmanager "$image"
         avdmanager create avd --force --name wb-exact --package "$image" --device pixel <<< no
     - uses: actions/setup-java@v6
@@ -292,7 +307,7 @@ jobs:
         "$apksigner" verify --print-certs "$RUNNER_TEMP/wb-input/instrumentation.apk" | grep -Fx "$pin"
     - name: Run exact R63 Extended harness with no external network
       env:
-        WB_API: '35'
+        WB_API: ${{ matrix.api }}
       run: |
         set -euo pipefail
         test -c /dev/kvm
@@ -337,7 +352,7 @@ jobs:
       uses: actions/upload-artifact@v7
       if: always() && !cancelled()
       with:
-        name: wb-r63-extended-api-35
+        name: wb-r63-extended-api-${{ matrix.api }}
         if-no-files-found: ignore
         retention-days: 7
         path: |2
