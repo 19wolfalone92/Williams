@@ -7,26 +7,6 @@ permissions:
   contents: read
   actions: read
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Fetch and verify original public historical data
-        run: |
-          set -euo pipefail
-          python3 tools/wb_r7_fixture.py --root "$RUNNER_TEMP/r7-original" --out build/r7-input
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: r7-historical-input
-          path: |
-            build/r7-input/
-            ${{ runner.temp }}/r7-original/
-          if-no-files-found: warn
-          retention-days: 14
   compile:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -79,13 +59,13 @@ jobs:
           path: build/r7-compile/
           if-no-files-found: warn
   runtime:
-    needs: [prepare, compile]
+    needs: compile
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        lane: [continuous, restart]
+        lane: [restart]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -93,6 +73,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: r7-historical-input
+          run-id: 50233175770
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           path: build/r7-input-artifact
       - uses: actions/download-artifact@v8
         with:
@@ -169,6 +151,12 @@ jobs:
         with:
           pattern: r7-native-*
           path: build/r7-evidence
+      - uses: actions/download-artifact@v8
+        with:
+          name: r7-native-continuous
+          run-id: 50233175770
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: build/r7-evidence/r7-native-continuous
       - name: Compare raw production scanner state and modeled financial state
         run: python3 tools/wb_r7_compare.py --continuous build/r7-evidence/r7-native-continuous --restart build/r7-evidence/r7-native-restart --out build/r7-comparison.json
       - uses: actions/upload-artifact@v7

@@ -721,7 +721,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             // Same real Android ACTION_START service path used by MainActivity.
             // Instrumentation first pauses entries with the normal operator API.
             // Do not wait on Compose first-draw/permission UI inside instrumentation.
-            check(command("/api/v1/control/pause").optBoolean("paused"))
+            if(r7Restore==null) check(command("/api/v1/control/pause").optBoolean("paused"))
             val activity=instrumentation.startActivitySync(Intent(app,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             instrumentation.runOnMainSync {
                 activity.startForegroundService(Intent(activity,TradingForegroundService::class.java)
@@ -737,12 +737,17 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                 systemServices.contains("isForeground=true")){"Foreground service not observed by Android: "+RuntimeServiceState.lastError}
             recordSnapshot(JSONObject().put("stage","android_service_started").put("active",true).put("system_services",systemServices))
             report("IN_PROGRESS")
-            val start=command("/api/v1/control/start")
-            recordSnapshot(JSONObject().put("stage","operator_start").put("result",start))
-            report("IN_PROGRESS")
-            check(start.optBoolean("started")){start.toString()}
+            if(r7Restore==null) {
+                val start=command("/api/v1/control/start")
+                recordSnapshot(JSONObject().put("stage","operator_start").put("result",start))
+                report("IN_PROGRESS")
+                check(start.optBoolean("started")){start.toString()}
+            } else {
+                // Cold service autostart reads the persisted operator state.
+                recordSnapshot(JSONObject().put("stage","r7_autostart_requested_by_service"))
+            }
             instrumentation.runOnMainSync { activity.finish() }
-            val first=await("paused_runtime_sync",90_000) {
+            val first=await(if(r7Restore==null)"paused_runtime_sync" else "r7_restored_runtime_sync",90_000) {
                 val x=it.getJSONObject("health")
                 it.optBoolean("worker_alive") && x.optBoolean("websocket") && x.optBoolean("public_websocket") &&
                     x.optBoolean("user_stream_connected") && !x.optBoolean("user_stream_sync_required") &&
@@ -752,7 +757,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(first.optBoolean("worker_alive") && first.optBoolean("running")){first.toString()}
             check(hh.getJSONObject("android_runtime").optBoolean("foreground_service_active"))
             check(hh.optBoolean("websocket") && hh.optBoolean("public_websocket") && hh.optBoolean("user_stream_connected")){hh.toString()}
-            check(!hh.optBoolean("execution_ready")) // explicit operator pause remains authoritative
+            if(r7Restore==null) check(!hh.optBoolean("execution_ready")) // explicit operator pause remains authoritative
             // Separate test-only mode. Remain operator-paused throughout; no resume or financial mutations.
             if(extendedRuntime) {
                 val dbFile=app.getDatabasePath("williams_trading_audit.db")
@@ -893,23 +898,29 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             }
             // Close a real private socket; require a new generation and signed resync.
             val generation=hh.optLong("user_stream_connection_generation")
-            connected["private"]?.send(JSONObject().put("e","listenKeyExpired").put("E",now()).toString())
-            val second=await("private_stream_reconnect",30_000) {
-                val x=it.getJSONObject("health")
-                x.optLong("user_stream_connection_generation")>generation && x.optBoolean("user_stream_connected") &&
-                    !x.optBoolean("user_stream_sync_required")
-            }
+            val second=if(r7Restore==null) {
+                connected["private"]?.send(JSONObject().put("e","listenKeyExpired").put("E",now()).toString())
+                await("private_stream_reconnect",30_000) {
+                    val x=it.getJSONObject("health")
+                    x.optLong("user_stream_connection_generation")>generation && x.optBoolean("user_stream_connected") &&
+                        !x.optBoolean("user_stream_sync_required")
+                }
+            } else first
             val ss=second.getJSONObject("health")
-            check(ss.optLong("user_stream_connection_generation")>generation && ss.optBoolean("user_stream_connected") &&
+            check((r7Restore!=null || ss.optLong("user_stream_connection_generation")>generation) && ss.optBoolean("user_stream_connected") &&
                 !ss.optBoolean("user_stream_sync_required"))
             // Resume using normal operator API, only after the actual runtime has
             // proven full history and baseline readiness. Only the isolated R65
             // pending-order model may accept a trading mutation.
             check(ss.optBoolean("history_ready") && second.optString("daily_risk_baseline_source")=="BINANCE_INCOME_USER_TRADES_MARK_PRICE_1M") { second.toString() }
             val scanBeforeResume=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner").optLong("last_scan_at")
-            check(command("/api/v1/control/resume").optBoolean("resumed"))
-            val resumed=await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
-            check(resumed.getJSONObject("health").optBoolean("execution_ready")){resumed.toString()}
+            if(r7Restore==null) {
+                check(command("/api/v1/control/resume").optBoolean("resumed"))
+                val resumed=await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
+                check(resumed.getJSONObject("health").optBoolean("execution_ready")){resumed.toString()}
+            } else {
+                recordSnapshot(JSONObject().put("stage","r7_restored_autostart_gate").put("observation",second))
+            }
             if(r7) {
                 val model=checkNotNull(pendingPeer)
                 val deadline=SystemClock.elapsedRealtime()+95_000L
@@ -935,7 +946,9 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         .put("frames_sha256",sha(JSONArray(replay.privateFrames().map{JSONObject(it)}).toString().toByteArray()))
                     val tmp=File(r7Checkpoint.path+".tmp");tmp.writeText(checkpoint.toString());check(tmp.renameTo(r7Checkpoint))
                     terminationReason="R7_BOUNDED_OBSERVATION_ONLY";report("R7_OBSERVED")
-                    File(app.filesDir,"r7-phase-ready.json").writeText(JSONObject().put("pid",Process.myPid()).put("at",now()).put("mode",r7Mode).toString())
+                    val ready=File(app.filesDir,"r7-phase-ready.json")
+                    val readyTmp=File(ready.path+".tmp");readyTmp.writeText(JSONObject().put("pid",Process.myPid()).put("at",now()).put("mode",r7Mode).toString())
+                    check(readyTmp.renameTo(ready))
                     // Host must force-stop this disposable process. The transport lock freezes peer mutations.
                     // No production stop/cancel/order action is invoked by the test at the checkpoint.
                     while(true) Thread.sleep(1000L)
