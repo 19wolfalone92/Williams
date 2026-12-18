@@ -710,10 +710,13 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val f=StandaloneRuntime::class.java.getDeclaredField("server").apply{isAccessible=true}
             val server=checkNotNull(f.get(StandaloneRuntime))
             val engine=server.javaClass.getDeclaredField("engine").apply{isAccessible=true}
-            check(engine.get(server)==null)
+            val prematureEngine=engine.get(server)
+            android.util.Log.i("WB_R7_INIT", "before_transport pid=${android.os.Process.myPid()} elapsed_ns=${SystemClock.elapsedRealtimeNanos()} tid=${android.os.Process.myTid()} application=${app.applicationContext.javaClass.name} engine_present=${prematureEngine!=null} mode=$r7Mode")
+            check(engine.get(server) == null)
             val transport=server.javaClass.getDeclaredField("client").apply{isAccessible=true}
             transport.set(server,client)
             check(transport.get(server)===client)
+            android.util.Log.i("WB_R7_INIT", "transport_installed pid=${android.os.Process.myPid()} elapsed_ns=${SystemClock.elapsedRealtimeNanos()} tid=${android.os.Process.myTid()}")
             if(r7Restore==null) {
                 val configured=StandaloneRuntime.configureCredentials(app,fakeKey,fakeSecret)
                 check(configured.optString("validation")=="FUTURES_CREDENTIALS_AND_ONE_WAY_MODE_PASS"){configured.toString()}
