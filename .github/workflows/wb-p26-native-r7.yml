@@ -2,7 +2,7 @@ name: WB-P26 R7 exact APK autonomous historical admission and restart
 on:
   push:
     branches: [qualification/wb-p26-android-20261216]
-    paths: ['.github/workflows/wb-p26-native-r7.yml','tools/wb_r7_*.py']
+    paths: ['tools/wb_r7_*.py']
 permissions:
   contents: read
   actions: read
@@ -151,12 +151,18 @@ jobs:
         with:
           pattern: r7-native-*
           path: build/r7-evidence
-      - uses: actions/download-artifact@v8
-        with:
-          name: r7-native-continuous
-          run-id: 50233175770
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: build/r7-evidence/r7-native-continuous
+      - name: Recover pinned Continuous artifact with archive integrity verification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/17199251391"
+          gh api "$api" > "$RUNNER_TEMP/r7-continuous-meta.json"
+          jq -e '.id == 17199251391 and .name == "r7-native-continuous" and .expired == false and .workflow_run.id == 50233175770 and .workflow_run.head_sha == "b831753389d5cc146c19ba2abb8faebc01766786" and .digest == "sha256:9f4057e913a016b8e1b753200c887f1b58b876a20786e8f35c25cc50590aba4d"' "$RUNNER_TEMP/r7-continuous-meta.json"
+          gh api "$api/zip" > "$RUNNER_TEMP/r7-continuous.zip"
+          echo "9f4057e913a016b8e1b753200c887f1b58b876a20786e8f35c25cc50590aba4d  $RUNNER_TEMP/r7-continuous.zip" | sha256sum -c -
+          unzip -tq "$RUNNER_TEMP/r7-continuous.zip"
+          unzip -q "$RUNNER_TEMP/r7-continuous.zip" -d build/r7-evidence/r7-native-continuous
       - name: Compare raw production scanner state and modeled financial state
         run: python3 tools/wb_r7_compare.py --continuous build/r7-evidence/r7-native-continuous --restart build/r7-evidence/r7-native-restart --out build/r7-comparison.json
       - uses: actions/upload-artifact@v7
