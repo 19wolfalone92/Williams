@@ -1,0 +1,179 @@
+name: WB-P26 R7 exact APK autonomous historical admission and restart
+on:
+  push:
+    branches: [qualification/wb-p26-android-20261216]
+    paths: ['.github/workflows/wb-p26-native-r7.yml','tools/wb_r7_*.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch and verify original public historical data
+        run: |
+          set -euo pipefail
+          python3 tools/wb_r7_fixture.py --root "$RUNNER_TEMP/r7-original" --out build/r7-input
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r7-historical-input
+          path: |
+            build/r7-input/
+            ${{ runner.temp }}/r7-original/
+          if-no-files-found: warn
+          retention-days: 14
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Assert frozen production tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:app/src/main)" = 3fa6cc24f87e2d31732aa3824fb92e45d968bb97
+          git rev-parse HEAD HEAD^{tree} HEAD:app/src/main
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.14.6'
+          validate-wrappers: false
+      - name: Restore original approved test signer
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_B64 }}
+          DEBUG_KEYSTORE_PASSWORD_SECRET: ${{ secrets.WILLIAMS_DEBUG_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$DEBUG_KEYSTORE_B64" && test -n "$DEBUG_KEYSTORE_PASSWORD_SECRET"
+          mkdir -p build
+          umask 077
+          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 --decode > build/williams-debug.p12
+          printf 'WILLIAMS_DEBUG_KEYSTORE_PASSWORD=%s\n' "$DEBUG_KEYSTORE_PASSWORD_SECRET" >> "$GITHUB_ENV"
+      - name: Compile only the updated test instrumentation
+        run: |
+          set -euo pipefail
+          mkdir -p build/r7-compile
+          gradle --no-daemon --max-workers=2 :app:assembleDebugAndroidTest --stacktrace | tee build/r7-compile/compile.log
+          APK=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | tee build/r7-compile/signer.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: c177bba354724c24e9668864720e9bfdb2cb545964702903a1fa306060912de9' build/r7-compile/signer.txt
+          sha256sum "$APK" > build/r7-compile/test-apk.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r7-native-instrumentation
+          path: app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r7-compile-evidence
+          path: build/r7-compile/
+          if-no-files-found: warn
+  runtime:
+    needs: [prepare, compile]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [continuous, restart]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: r7-historical-input
+          path: build/r7-input-artifact
+      - uses: actions/download-artifact@v8
+        with:
+          name: r7-native-instrumentation
+          path: build/r7-test
+      - uses: actions/download-artifact@v8
+        with:
+          name: wbp26-safety-signed-debug-candidate
+          run-id: 50028818363
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: build/r7-apk
+      - uses: android-actions/setup-android@v4
+      - name: Prepare disposable API35 emulator before isolation
+        run: |
+          set -euo pipefail
+          sdkmanager emulator platform-tools 'system-images;android-35;google_apis;x86_64'
+          avdmanager create avd --force --name wb-r7 --package 'system-images;android-35;google_apis;x86_64' <<< no
+          test -c /dev/kvm
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Run exact APK and real NativeEngine exclusively inside network namespace
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/r7-result
+          receipt=$(find build/r7-input-artifact -name r7-input-receipt.json -print -quit)
+          test -n "$receipt"
+          ns="wb-r7-${GITHUB_RUN_ID}"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns pids "$ns" | xargs -r sudo kill -TERM || true; sudo ip netns del "$ns" || true' EXIT
+          sudo ip -n "$ns" link set lo up
+          sudo ip -n "$ns" -o link show | tee build/r7-result/network-links.txt
+          sudo ip -n "$ns" -o link show | awk -F": " '$2!="lo"{bad=1} END{exit bad || NR!=1}'
+          test -z "$(sudo ip -n "$ns" -4 route show)"
+          test -z "$(sudo ip -n "$ns" -6 route show default)"
+          cat > "$RUNNER_TEMP/r7-runtime.sh" <<'SCRIPT'
+          set -euo pipefail
+          unset ADB_SERVER_SOCKET ANDROID_SERIAL
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd wb-r7 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 4096 > build/r7-result/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          booted=false
+          for i in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then booted=true; break; fi
+            sleep 2
+          done
+          test "$booted" = true
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          adb shell wm dismiss-keyguard
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          python3 tools/wb_r7_native_probe.py --apk build/r7-apk/app-debug.apk --test-apk build/r7-test/app-debug-androidTest.apk --input "$1" --out build/r7-result --lane "$2"
+          SCRIPT
+          sudo ip netns exec "$ns" sudo -u "$(id -un)" env HOME="$HOME" PATH="$PATH" ANDROID_HOME="$ANDROID_HOME" ANDROID_SDK_ROOT="$ANDROID_HOME" bash "$RUNNER_TEMP/r7-runtime.sh" "$(dirname "$receipt")" "$LANE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r7-native-${{ matrix.lane }}
+          path: build/r7-result/
+          if-no-files-found: warn
+          retention-days: 14
+  compare:
+    if: always() && !cancelled()
+    needs: runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: r7-native-*
+          path: build/r7-evidence
+      - name: Compare raw production scanner state and modeled financial state
+        run: python3 tools/wb_r7_compare.py --continuous build/r7-evidence/r7-native-continuous --restart build/r7-evidence/r7-native-restart --out build/r7-comparison.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r7-first-divergence
+          path: build/r7-comparison.json
+          if-no-files-found: warn

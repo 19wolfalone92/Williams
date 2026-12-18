@@ -26,6 +26,12 @@ class HistoryStoreInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK,result)
                 return
             }
+            if(testArguments.getString("r7_mode") in setOf("continuous","checkpoint","resume")) {
+                val digests=listOf("r65-synchronized-tape-24h.json","r63-original-history.json","original-mark1m-15-symbols.json","original-funding-15-symbols.json")
+                    .associateWith { requireNotNull(testArguments.getString("r70_"+it)) }
+                RuntimeNetworkQualification(this,"WB-R7-20251110",true,600_000L,null,true,digests,r7Mode=testArguments.getString("r7_mode")).run()
+                error("R7 expected host-controlled process termination")
+            }
             if(testArguments.getString("r67_mode")=="causal_lifecycle_probe") {
                 val caseId=requireNotNull(testArguments.getString("case_id"))
                 check(caseId in setOf("R44-079","R44-119","R44-053","R44-125"))

@@ -39,8 +39,12 @@ import javax.crypto.spec.SecretKeySpec
  * Quotes/book data are modeled connectivity inputs, not recorded historical ticks.
  * The only exchange time source is an advancing original-history cutoff.
  */
-internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false, private val extendedDigests:Map<String,String>?=null, private val extendedRuntime:Boolean=false) {
+internal class RuntimeNetworkQualification(private val instrumentation: Instrumentation, private val replayCase:String?=null, private val lifecycle:Boolean=false, private val observationMs:Long=180_000L, private val replayStartMs:Long?=null, private val clockHandshake:Boolean=false, private val extendedDigests:Map<String,String>?=null, private val extendedRuntime:Boolean=false, private val r7Mode:String?=null) {
     private val app = instrumentation.targetContext
+    private val r7 = r7Mode != null
+    private val r7Ops = JSONArray()
+    private val r7Checkpoint = File(app.filesDir,"r7-peer-checkpoint.json")
+    private val r7Restore = if(r7Mode=="resume") JSONObject(r7Checkpoint.readText()) else null
     private val fakeKey = "R63_SYNTHETIC_OFFLINE_KEY"
     private val fakeSecret = "R63_SYNTHETIC_OFFLINE_SECRET"
     private val listen = "R63_LOCAL_LISTEN"
@@ -50,9 +54,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     private val fundingSha=extendedDigests?.getValue("original-funding-15-symbols.json") ?: R68OriginalFinancialTape.FUNDING_SHA
     init {
         if(extendedDigests!=null) {
-            require(lifecycle && clockHandshake && replayCase in setOf("R44-053","R44-125"))
+            require(lifecycle && clockHandshake && (replayCase in setOf("R44-053","R44-125") || r7 && replayCase=="WB-R7-20251110"))
             require(extendedDigests.size==4 && extendedDigests.values.all{it.matches(Regex("[0-9a-f]{64}"))})
-            require(observationMs==if(replayCase=="R44-053")7_200_000L else 11_400_000L)
+            if(r7) require(r7Mode in setOf("continuous","checkpoint","resume") && observationMs==600_000L)
+            else require(observationMs==if(replayCase=="R44-053")7_200_000L else 11_400_000L)
             require(sha(File(app.filesDir,"r63-original-history.json").readBytes())==extendedDigests.getValue("r63-original-history.json"))
         } else require(replayCase !in setOf("R44-053","R44-125"))
     }
@@ -66,7 +71,8 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         require(!lifecycle || tape!=null)
         require(replayStartMs==null || (lifecycle && replayStartMs in checkNotNull(tape).epoch until tape.endExclusive))
     }
-    private val epoch = replayStartMs ?: tape?.epoch ?: 1732726830000L
+    private val epoch = if(r7) checkNotNull(tape).epoch else replayStartMs ?: tape?.epoch ?: 1732726830000L
+    private val clockTarget = r7Restore?.getLong("at")?.let { ((it+999L)/1000L)*1000L } ?: epoch
     private val financialTape=if(!lifecycle)null else R68OriginalFinancialTape.checked(
         File(app.filesDir,"original-mark1m-15-symbols.json").readBytes(),
         File(app.filesDir,"original-funding-15-symbols.json").readBytes(),markSha,fundingSha)
@@ -83,7 +89,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val preparing=File(app.filesDir,"r68-clock-ready.json.tmp")
             preparing.writeText(JSONObject()
                 .put("schema","R68_PRE_RUNTIME_CLOCK_V1").put("pid",Process.myPid())
-                .put("case_id",replayCase).put("target_epoch_ms",epoch).toString())
+                .put("case_id",replayCase).put("target_epoch_ms",clockTarget).toString())
             check(preparing.renameTo(ready)) { "R68_CLOCK_READY_ATOMIC_PUBLICATION" }
             val deadline=SystemClock.elapsedRealtime()+90_000L
             while(!release.isFile && SystemClock.elapsedRealtime()<deadline) Thread.sleep(50L)
@@ -91,7 +97,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val receipt=JSONObject(release.readText())
             check(receipt.optString("schema")=="R68_PRE_RUNTIME_CLOCK_V1" &&
                 receipt.optString("case_id")==replayCase && receipt.optLong("pid")==Process.myPid().toLong() &&
-                receipt.optLong("target_epoch_ms")==epoch) { "R68_CLOCK_RELEASE_IDENTITY" }
+                receipt.optLong("target_epoch_ms")==clockTarget) { "R68_CLOCK_RELEASE_IDENTITY" }
             check(release.delete())
         }
     }
@@ -184,8 +190,33 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val source=checkNotNull(tape)
             val finance=checkNotNull(financialTape)
             check(finance.symbols==symbols.toSet() && epoch>=finance.startMs && source.endExclusive<=finance.endExclusiveMs)
-            R67CausalReplaySession(checkNotNull(pendingPeer),epoch,source.endExclusive+1,
-                { boundary -> source.batchAt(boundary,symbols.toSet()) },finance.fundingInputs)
+            val model=checkNotNull(pendingPeer)
+            R67CausalReplaySession(model,epoch,source.endExclusive+1,
+                { boundary -> source.batchAt(boundary,symbols.toSet()) },finance.fundingInputs).also { replay ->
+                r7Restore?.let { saved ->
+                    check(saved.getJSONObject("source_digests").toString()==JSONObject(checkNotNull(extendedDigests).toSortedMap()).toString()) { "R7_RESTORE_SOURCE_MISMATCH" }
+                    val operations=saved.getJSONArray("operations")
+                    for(i in 0 until operations.length()) {
+                        val op=operations.getJSONObject(i);val at=op.getLong("at");replay.advanceTo(at)
+                        val params=op.getJSONObject("parameters").let { x -> x.keys().asSequence().associateWith { x.getString(it) } }
+                        if(op.getString("route")=="leverage") {
+                            val symbol=params.getValue("symbol");val leverage=params.getValue("leverage").toInt()
+                            model.leverage(symbol,leverage,at);modeledLeverage[symbol]=leverage
+                        } else {
+                            val result=if(op.getString("route")=="algo") replay.order(op.getString("method"),params) else replay.standardOrder(op.getString("method"),params)
+                            check(result.code==op.getInt("code") && JSONObject(result.body).toString()==op.getJSONObject("response").toString()) { "R7_PEER_RESTORE_RESPONSE_DIVERGENCE_INDEX_$i" }
+                        }
+                        r7Ops.put(op)
+                    }
+                    replay.advanceTo(saved.getLong("at"));modelNow=replay.nowMs
+                    check(r7PeerState(model,modelNow).toString()==saved.getJSONObject("peer").toString()) { "R7_PEER_RESTORE_STATE_DIVERGENCE" }
+                    check(sha(JSONArray(replay.privateFrames().map{JSONObject(it)}).toString().toByteArray())==saved.getString("frames_sha256")) { "R7_PEER_RESTORE_FRAMES_DIVERGENCE" }
+                    val queued=saved.getInt("queued");var skipped=0
+                    replay.flush { if(skipped<queued){skipped++;true}else false }
+                    check(skipped==queued) { "R7_PEER_RESTORE_QUEUE_DIVERGENCE" }
+                    File(app.filesDir,"r7-peer-restored.json").writeText(JSONObject().put("status","PEER_STATE_EXACT_MATCH").put("at",modelNow).put("operations",operations.length()).put("previous_pid",saved.getInt("pid")).put("pid",Process.myPid()).toString())
+                }
+            }
         }
     }
     /** Must be called under the shared transport lock, before any REST/WS
@@ -273,6 +304,33 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
         }
     }
 
+    private fun r7Operation(route:String,method:String,params:Map<String,String>,result:R65PendingExchange.Result) {
+        r7Ops.put(JSONObject().put("at",now()).put("route",route).put("method",method)
+            .put("parameters",JSONObject(params.filterKeys{it !in setOf("signature","timestamp","recvWindow")}))
+            .put("code",result.code).put("response",JSONObject(result.body)))
+    }
+    private fun r7PeerState(model:R65PendingExchange,at:Long):JSONObject = JSONObject()
+        .put("account",JSONObject(model.account(at))).put("positions",JSONArray(model.positions(at).map{JSONObject(it)}))
+        .put("orders",JSONArray(model.all().map{JSONObject(it)})).put("income",JSONArray(model.income(epoch,at).map{JSONObject(it)}))
+        .put("trades",JSONObject(symbols.sorted().associateWith { sym -> JSONArray(model.trades(sym,epoch,at,null).map{JSONObject(it)}) }))
+        .put("events",JSONArray(model.events().map{e->JSONObject().put("seq",e.seq).put("type",e.type).put("symbol",e.symbol).put("client_id",e.clientId).put("at",e.timeMs).put("order_id",e.orderId)}))
+    private fun r7Capture(stage:String,complete:Boolean,model:R65PendingExchange) {
+        val observed=StandaloneRuntime.cockpitSnapshot(app,true,null,false)
+        val dbFile=app.getDatabasePath("williams_futures_execution.sqlite")
+        val states=JSONObject()
+        android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath,null,android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery("PRAGMA quick_check(1)",null).use { check(it.moveToFirst() && it.getString(0)=="ok") }
+            db.rawQuery("SELECT state_key,state_value FROM runtime_state WHERE state_key LIKE 'decision_%' OR state_key LIKE 'futures_%' ORDER BY state_key",null).use { c ->
+                while(c.moveToNext()) states.put(c.getString(0),c.getString(1))
+            }
+        }
+        synchronized(lock) {
+            val row=JSONObject().put("stage",stage).put("complete",complete).put("at",now()).put("pid",Process.myPid())
+                .put("scanner",observed.getJSONObject("scanner")).put("status",observed.getJSONObject("status"))
+                .put("states",states).put("peer",r7PeerState(model,now()))
+            recordSnapshot(row);File(app.filesDir,"r7-$stage.json").writeText(row.toString());report("IN_PROGRESS")
+        }
+    }
     private fun report(status:String) {
         synchronized(lock) {
         check(inFlightJournal==null)
@@ -326,7 +384,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
     fun run() {
         check(Build.HARDWARE in setOf("ranchu","goldfish"))
         if(lifecycle) {
-            check(wallStart in epoch..epoch+15_000L) { "R67_DISPOSABLE_EMULATOR_UTC_NOT_ALIGNED" }
+            check(wallStart in clockTarget..clockTarget+15_000L) { "R67_DISPOSABLE_EMULATOR_UTC_NOT_ALIGNED" }
             check(observationMs in 1_000L..86_400_000L)
         }
         check(!extendedRuntime || (!lifecycle && tape==null && observationMs==180_000L))
@@ -419,6 +477,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                         if(leverage==null || leverage !in 1..125) return@observedResponse reply(r,JSONObject().put("code",-4028),400)
                         val configuredSymbol=checkNotNull(symbol)
                         pendingPeer!!.leverage(configuredSymbol,leverage,now())
+                        if(r7) r7Ops.put(JSONObject().put("at",now()).put("route","leverage").put("parameters",JSONObject(mapOf("symbol" to configuredSymbol,"leverage" to leverage.toString()))))
                         modeledLeverage[configuredSymbol]=leverage
                         return@observedResponse reply(r,JSONObject().put("symbol",symbol).put("leverage",leverage).put("maxNotionalValue","1000000"))
                     }
@@ -428,6 +487,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             .put("order_parameters",JSONObject(p.filterKeys { it in setOf("symbol","side","type","algoType","quantity","triggerPrice","workingType","clientAlgoId","algoId","positionSide","reduceOnly","closePosition","priceProtect","timeInForce") }))
                         if(!authenticated) { forbidden.incrementAndGet();return@observedResponse reply(r,JSONObject().put("msg","HMAC denied"),403) }
                         val result=if(lifecycle) checkNotNull(session).order(r.method,p) else pendingPeer!!.order(r.method,p,now())
+                        if(r7 && r.method!="GET") r7Operation("algo",r.method,p,result)
                         flushPrivate()
                         if(result.code!=200 && r.method!="GET") deniedMutations.incrementAndGet()
                         row.put("http_status",result.code).put("order_response",JSONObject(result.body))
@@ -438,6 +498,7 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
                             .put("order_parameters",JSONObject(p.filterKeys{it in setOf("symbol","side","type","quantity","newClientOrderId","origClientOrderId","orderId","reduceOnly","positionSide","newOrderRespType")}))
                         if(!authenticated) { forbidden.incrementAndGet();return@observedResponse reply(r,JSONObject().put("msg","HMAC denied"),403) }
                         val result=checkNotNull(session).standardOrder(r.method,p)
+                        if(r7 && r.method!="GET") r7Operation("standard",r.method,p,result)
                         flushPrivate()
                         if(result.code!=200 && r.method!="GET")deniedMutations.incrementAndGet()
                         row.put("http_status",result.code).put("order_response",JSONObject(result.body))
@@ -653,8 +714,10 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             val transport=server.javaClass.getDeclaredField("client").apply{isAccessible=true}
             transport.set(server,client)
             check(transport.get(server)===client)
-            val configured=StandaloneRuntime.configureCredentials(app,fakeKey,fakeSecret)
-            check(configured.optString("validation")=="FUTURES_CREDENTIALS_AND_ONE_WAY_MODE_PASS"){configured.toString()}
+            if(r7Restore==null) {
+                val configured=StandaloneRuntime.configureCredentials(app,fakeKey,fakeSecret)
+                check(configured.optString("validation")=="FUTURES_CREDENTIALS_AND_ONE_WAY_MODE_PASS"){configured.toString()}
+            }
             // Same real Android ACTION_START service path used by MainActivity.
             // Instrumentation first pauses entries with the normal operator API.
             // Do not wait on Compose first-draw/permission UI inside instrumentation.
@@ -847,6 +910,37 @@ internal class RuntimeNetworkQualification(private val instrumentation: Instrume
             check(command("/api/v1/control/resume").optBoolean("resumed"))
             val resumed=await("normal_resume_gate",15_000){it.getJSONObject("health").optBoolean("execution_ready")}
             check(resumed.getJSONObject("health").optBoolean("execution_ready")){resumed.toString()}
+            if(r7) {
+                val model=checkNotNull(pendingPeer)
+                val deadline=SystemClock.elapsedRealtime()+95_000L
+                var complete=false
+                do {
+                    pulse()
+                    val scan=StandaloneRuntime.cockpitSnapshot(app,false,null,false).getJSONObject("scanner")
+                    if(!scan.optBoolean("scanning") && scan.optLong("last_scan_at")>scanBeforeResume && scan.optInt("symbols_scanned")==15) { complete=true;break }
+                    Thread.sleep(1000L)
+                } while(SystemClock.elapsedRealtime()<deadline)
+                r7Capture("FIRST_AUTONOMOUS_SCAN",complete,model)
+                check(complete) { "R7_FIRST_POST_RESUME_SCAN_INCOMPLETE" }
+                val stopAt=epoch+if(r7Mode=="checkpoint")300_000L else 600_000L
+                check(now()<stopAt) { "R7_STARTUP_EXCEEDED_CHECKPOINT" }
+                while(now()<stopAt) { pulse();Thread.sleep(500L) }
+                r7Capture("TERMINAL_MARKET_OBSERVATION",true,model)
+                check(forbidden.get()==0) { "R7_FORBIDDEN_ROUTE_OR_SIGNATURE" }
+                // Persist the test peer and stop the process externally, without a manual close or shutdown.
+                synchronized(lock) {
+                    val replay=checkNotNull(session);val checkpoint=JSONObject().put("at",now()).put("pid",Process.myPid())
+                        .put("source_digests",JSONObject(checkNotNull(extendedDigests).toSortedMap())).put("operations",r7Ops)
+                        .put("peer",r7PeerState(model,now())).put("queued",replay.queuedCount())
+                        .put("frames_sha256",sha(JSONArray(replay.privateFrames().map{JSONObject(it)}).toString().toByteArray()))
+                    val tmp=File(r7Checkpoint.path+".tmp");tmp.writeText(checkpoint.toString());check(tmp.renameTo(r7Checkpoint))
+                    terminationReason="R7_BOUNDED_OBSERVATION_ONLY";report("R7_OBSERVED")
+                    File(app.filesDir,"r7-phase-ready.json").writeText(JSONObject().put("pid",Process.myPid()).put("at",now()).put("mode",r7Mode).toString())
+                    // Host must force-stop this disposable process. The transport lock freezes peer mutations.
+                    // No production stop/cancel/order action is invoked by the test at the checkpoint.
+                    while(true) Thread.sleep(1000L)
+                }
+            }
             if(tape!=null) {
                 // No scanner refresh command, no direct writer call, no readiness override.
                 // Wait for the autonomous worker to finish a NEW scan after normal resume.
